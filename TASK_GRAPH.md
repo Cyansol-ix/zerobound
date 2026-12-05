@@ -1,7 +1,7 @@
 # TASK_GRAPH.md — ZeroBound（零界远程）全量任务依赖图（DAG）与验收清单
 
 > **状态图例**：`PENDING`（待执行）| `IN_PROGRESS`（执行中）| `IN_REVIEW`（审查中）| `DONE`（验收通过）| `BLOCKED`（失败/卡点暂停）  
-> **当前全局阶段**：**Milestone 0 已冻结完成（暂停于【卡点 2】等待人工确认进入 Milestone 1）**
+> **当前全局阶段**：**Milestone 1 全部验收通过（暂停于【卡点 3-M1】等待人工确认进入 Milestone 2）**
 
 ---
 
@@ -145,7 +145,7 @@ flowchart TD
 ### Milestone 1：核心链路、信令底座与 1080p60 零拷贝原型
 
 #### `M1-T1` — `zb-proto` Arena Slab (`1536B x 4096`)、无锁 SPSC、线协议编解码与 XOR-FEC
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`crates/zb-proto/src/imp/`, `crates/zb-proto/tests/`
@@ -157,7 +157,7 @@ flowchart TD
   ```
 
 #### `M1-T2` — `zb-crypto` Ed25519 信任库、X25519/SPAKE2/Noise_IK 握手与原地 AEAD
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`crates/zb-crypto/src/imp/`, `crates/zb-crypto/tests/`
@@ -169,7 +169,7 @@ flowchart TD
   ```
 
 #### `M1-T3` — `zb-capture` & `zb-codec` 零拷贝管线调度（DirtyRect、0 B-Frame、Multi-Slice）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`crates/zb-capture/src/imp/`, `crates/zb-capture/tests/`, `crates/zb-codec/src/imp/`, `crates/zb-codec/tests/`
@@ -181,7 +181,7 @@ flowchart TD
   ```
 
 #### `M1-T4` — macOS 原生零拷贝管线（`ScreenCaptureKit` / `VideoToolbox` / `CAMetalLayer`）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`native/macos/src/av/`
@@ -193,7 +193,7 @@ flowchart TD
   ```
 
 #### `M1-T5` — Windows 原生零拷贝管线（DXGI / D3D11 NVENC / DirectComposition / WASAPI）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`native/windows/src/av/`
@@ -205,7 +205,7 @@ flowchart TD
   ```
 
 #### `M1-T6` — Android 原生低延迟管线（NDK `AMediaCodec` 直绑 `ANativeWindow` + `Oboe`）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`native/android/src/av/`
@@ -217,7 +217,7 @@ flowchart TD
   ```
 
 #### `M1-T7` — `zb-audio` Opus `2.5ms/5ms` 低延迟编解码、PLC 与单调时钟 A/V 同步
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`crates/zb-audio/src/imp/`, `crates/zb-audio/tests/`
@@ -229,7 +229,7 @@ flowchart TD
   ```
 
 #### `M1-T8` — `zb-input` HID/Set 1 Scancode 归一化、基础键鼠事件与 `300ms` 防卡键
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M0-T3`
 - **并行组**：`M1-G1`
 - **独占写入目录**：`crates/zb-input/src/imp/`, `crates/zb-input/tests/`
@@ -241,7 +241,7 @@ flowchart TD
   ```
 
 #### `M1-T9` — `services/zb-signal` 9 位设备码注册表、双端口 RFC 5780 STUN、打洞授时与密文微中继
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T1`, `M1-T2`
 - **并行组**：`M1-G2`
 - **独占写入目录**：`services/zb-signal/src/`, `services/zb-signal/tests/`
@@ -253,7 +253,7 @@ flowchart TD
   ```
 
 #### `M1-T10` — `zb-net` mDNS/`47988` 发现、单端口 `47990` 五通道复用、`8KiB` 信令客户端与 Cone 打洞
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T1`, `M1-T2`
 - **并行组**：`M1-G2`
 - **独占写入目录**：`crates/zb-net/src/imp/`, `crates/zb-net/tests/`
@@ -265,7 +265,7 @@ flowchart TD
   ```
 
 #### `M1-T11` — `zb-daemon` 纯原生守护进程、16B IPC 服务与热路径零分配 / `<=15MB` 门禁
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T3`, `M1-T4`, `M1-T5`, `M1-T6`, `M1-T7`, `M1-T8`, `M1-T9`, `M1-T10`
 - **并行组**：`M1-G3`
 - **独占写入目录**：`crates/zb-daemon/src/imp/`, `crates/zb-daemon/tests/`
