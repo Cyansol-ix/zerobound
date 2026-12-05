@@ -1,0 +1,16 @@
+[package]
+name = "zb-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+std = ["alloc", "thiserror/std"]
+alloc = ["zerocopy/alloc"]
+
+[dependencies]
+zerocopy.workspace = true
+thiserror.workspace = true
+bitflags.workspace = true

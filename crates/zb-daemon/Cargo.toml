@@ -1,0 +1,38 @@
+[package]
+name = "zb-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "zb_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zb-agent"
+path = "src/bin/zb_agent.rs"
+
+[[bin]]
+name = "zb-service"
+path = "src/bin/zb_service.rs"
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+zb-crypto = { path = "../zb-crypto" }
+zb-net = { path = "../zb-net" }
+zb-capture = { path = "../zb-capture" }
+zb-codec = { path = "../zb-codec", default-features = false, features = ["host-encode"] }
+zb-audio = { path = "../zb-audio" }
+zb-input = { path = "../zb-input" }
+zb-transfer = { path = "../zb-transfer" }
+tokio.workspace = true
+bytes.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+dhat.workspace = true
+tempfile.workspace = true

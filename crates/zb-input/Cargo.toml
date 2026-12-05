@@ -1,0 +1,24 @@
+[package]
+name = "zb-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+win-vigem = []
+mac-cgevent = []
+android-hid = []
+hud-json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+blake3.workspace = true
+lz4_flex.workspace = true
+bitflags.workspace = true
+bytes.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true

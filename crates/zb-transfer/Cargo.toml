@@ -1,0 +1,20 @@
+[package]
+name = "zb-transfer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+zb-net = { path = "../zb-net" }
+blake3.workspace = true
+memmap2.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

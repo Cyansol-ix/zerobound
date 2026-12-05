@@ -1,0 +1,34 @@
+[package]
+name = "zb-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "zb_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = ["c-abi"]
+c-abi = []
+frb-v2 = ["dep:flutter_rust_bridge"]
+client-decode = ["zb-codec/client-decode"]
+android-hid = ["zb-input/android-hid"]
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+zb-crypto = { path = "../zb-crypto" }
+zb-net = { path = "../zb-net" }
+zb-capture = { path = "../zb-capture" }
+zb-codec = { path = "../zb-codec", default-features = false, features = ["client-decode"] }
+zb-audio = { path = "../zb-audio" }
+zb-input = { path = "../zb-input" }
+zb-transfer = { path = "../zb-transfer" }
+tokio.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true
+flutter_rust_bridge = { workspace = true, optional = true }

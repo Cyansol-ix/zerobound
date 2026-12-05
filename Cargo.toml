@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zb-proto",
+    "crates/zb-crypto",
+    "crates/zb-net",
+    "crates/zb-capture",
+    "crates/zb-codec",
+    "crates/zb-audio",
+    "crates/zb-input",
+    "crates/zb-transfer",
+    "crates/zb-daemon",
+    "crates/zb-ffi",
+    "services/zb-signal",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "Proprietary"
+
+[workspace.dependencies]
+# Core zero-copy & error primitives
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+bitflags = { version = "2.6", default-features = false }
+bytes = "1.8"
+smallvec = "1.13"
+thiserror = { version = "2.0", default-features = false }
+anyhow = "1.0"
+tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+
+# Async runtime & networking
+tokio = { version = "1.41", features = ["rt-multi-thread", "rt", "net", "time", "sync", "io-util", "macros", "fs", "signal"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+socket2 = { version = "0.5", features = ["all"] }
+async-trait = "0.1"
+dashmap = "6.1"
+
+# Cryptography & integrity
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+spake2 = "0.4"
+snow = "0.9"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+blake3 = "1.5"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# Compression, storage, bridge & profiling
+lz4_flex = "0.11"
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flutter_rust_bridge = "=2.6.0"
+dhat = "0.3"
+tempfile = "3.13"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,20 @@
+[package]
+name = "zb-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["host-encode", "client-decode"]
+host-encode = []
+client-decode = []
+yuv444 = []
+av1 = []
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+zb-capture = { path = "../zb-capture" }
+bytes.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true

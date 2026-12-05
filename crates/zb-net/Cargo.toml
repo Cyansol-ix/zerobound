@@ -1,0 +1,25 @@
+[package]
+name = "zb-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["mdns", "fec-simd", "hw-crypto"]
+mdns = []
+fec-simd = []
+hw-crypto = []
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+zb-crypto = { path = "../zb-crypto" }
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+socket2.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true
+rand.workspace = true

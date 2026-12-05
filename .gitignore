@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+.DS_Store
+apps/zb-ui/build/
+apps/zb-ui/.dart_tool/
+native/**/build/
+*.pdb
+*.dSYM/

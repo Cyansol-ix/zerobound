@@ -1,0 +1,20 @@
+[package]
+name = "zb-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+win-dxgi = []
+win-wgc = []
+mac-sck = []
+android-stub = []
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+smallvec.workspace = true
+bytes.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true

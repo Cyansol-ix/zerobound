@@ -1,0 +1,29 @@
+[package]
+name = "zb-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+spake2.workspace = true
+snow.workspace = true
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
+blake2.workspace = true
+blake3.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

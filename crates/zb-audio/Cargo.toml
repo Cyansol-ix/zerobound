@@ -1,0 +1,13 @@
+[package]
+name = "zb-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zb-proto = { path = "../zb-proto" }
+bytes.workspace = true
+smallvec.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tracing.workspace = true
