@@ -9,7 +9,9 @@
 //!    `5 s` after returning to standby (`allocated_pool_bytes() == 0`).
 //! 4. Process RSS telemetry and `scripts/check_sla_footprint.sh --self-test` GA linkage check.
 
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;

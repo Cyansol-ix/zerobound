@@ -21,6 +21,7 @@
 //!      `zb-daemon` (16B UDS IPC + Session 0 UAC + WOL).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
