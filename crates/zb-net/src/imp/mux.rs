@@ -391,6 +391,13 @@ impl SinglePortMux {
                 actual: 0,
             }));
         }
+        let max_wire = slot.buf.len().saturating_sub(SLOT_OUTER_HEADER_OFFSET);
+        if wire_len > max_wire {
+            return Err(MuxError::Proto(ProtoError::PayloadTooLarge {
+                len: wire_len,
+                max: max_wire,
+            }));
+        }
 
         let first_byte = slot.buf[SLOT_OUTER_HEADER_OFFSET];
         let channel = ChannelId::from_u8(first_byte)

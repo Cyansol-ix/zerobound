@@ -321,6 +321,11 @@ impl AudioPacketizer {
             self.prev_frames[0][..primary.len()].copy_from_slice(primary);
             self.prev_lens[0] = primary.len();
             self.history_count = (self.history_count + 1).min(MAX_RED_COUNT);
+        } else {
+            // Defensively clear history when an oversized synthetic frame cannot be cached,
+            // so subsequent packets never emit a stale frame mislabeled as `frame_seq - 1`.
+            self.prev_lens = [0; MAX_RED_COUNT];
+            self.history_count = 0;
         }
 
         self.next_seq = self.next_seq.wrapping_add(1);

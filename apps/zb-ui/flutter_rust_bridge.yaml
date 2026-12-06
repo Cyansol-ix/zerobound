@@ -1,0 +1,12 @@
+# Flutter Rust Bridge v2 codegen configuration for ZeroBound (crates/zb-ffi -> apps/zb-ui).
+# Video frames never cross FRB; only session control, input events, telemetry, and raw native
+# surface pointer addresses (`attach_native_surface_addr`) cross this boundary.
+rust_input: crate::imp::frb_api
+rust_root: ../../crates/zb-ffi
+dart_output: lib/core/frb_generated
+c_output: macos/Runner/ZBFrbGenerated.h
+full_dep: false
+stop_on_error: true
+enable_lifetime: true
+type_64bit_int: false
+dart_entrypoint_class_name: ZbFrbApi

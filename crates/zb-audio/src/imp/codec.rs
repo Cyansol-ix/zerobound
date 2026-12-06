@@ -623,6 +623,16 @@ impl LowDelayAudioCodec {
         self.effective_loss_permille
     }
 
+    /// Returns `true` when LBRR In-Band FEC embedding is active for the current path and loss hint:
+    /// - `PathProfile::Lan` with `0` loss permille: `false` (skip unnecessary LBRR wire overhead).
+    /// - `PathProfile::WanP2p` or `effective_loss_permille > 0` (with `enable_inband_fec`): `true`.
+    #[inline]
+    pub const fn is_inband_fec_active(&self) -> bool {
+        self.config.enable_inband_fec
+            && (matches!(self.path_profile, PathProfile::WanP2p { .. })
+                || self.effective_loss_permille > 0)
+    }
+
     /// Whether the encoder is currently in DTX silence suppression mode.
     #[inline]
     pub const fn is_dtx_active(&self) -> bool {
@@ -685,7 +695,7 @@ impl LowDelayAudioCodec {
             2
         } else if self.config.bitrate_kbps < 96
             || (self.config.frame_duration == AudioFrameDuration::Ms10
-                && self.config.enable_inband_fec
+                && self.is_inband_fec_active()
                 && hi_active)
         {
             3
@@ -1144,6 +1154,9 @@ impl OpusStreamCodec for LowDelayAudioCodec {
             PathProfile::Lan { .. } => packet_loss_permille,
             PathProfile::WanP2p { .. } => packet_loss_permille.max(WAN_P2P_FLOOR_LOSS_PERMILLE),
         };
+        if !self.is_inband_fec_active() {
+            self.prev_lbrr_len = 0;
+        }
         Ok(())
     }
 
@@ -1189,10 +1202,14 @@ impl OpusStreamCodec for LowDelayAudioCodec {
                 out_opus[0] = MAGIC_DTX_BASE | (duration as u8);
                 out_opus[1] = cng_level;
 
-                // Cache 2B DTX frame as previous LBRR so FEC after silence decodes cleanly.
-                self.prev_lbrr_buf[0] = out_opus[0];
-                self.prev_lbrr_buf[1] = out_opus[1];
-                self.prev_lbrr_len = 2;
+                // Cache 2B DTX frame as previous LBRR only when In-Band FEC is active.
+                if self.is_inband_fec_active() {
+                    self.prev_lbrr_buf[0] = out_opus[0];
+                    self.prev_lbrr_buf[1] = out_opus[1];
+                    self.prev_lbrr_len = 2;
+                } else {
+                    self.prev_lbrr_len = 0;
+                }
 
                 self.enc_lo_prev1 = [0.0; 2];
                 self.enc_lo_prev2 = [0.0; 2];
@@ -1365,11 +1382,10 @@ impl OpusStreamCodec for LowDelayAudioCodec {
             }
         }
 
-        // 6. Attach embedded In-Band FEC (LBRR of previous frame) when enabled.
-        let embed_fec = self.config.enable_inband_fec
-            && (self.effective_loss_permille > 0
-                || matches!(self.path_profile, PathProfile::WanP2p { .. })
-                || self.prev_lbrr_len > 0);
+        // 6. Attach embedded In-Band FEC (LBRR of previous frame) ONLY when active:
+        //    skipped on zero-loss LAN for minimal wire overhead; enabled on WanP2p (>=50 permille
+        //    floor) or when packet loss > 0.
+        let embed_fec = self.is_inband_fec_active();
         if embed_fec && self.prev_lbrr_len > 0 {
             let fec_len = self.prev_lbrr_len;
             if cursor + 2 + fec_len > out_opus.len() {
@@ -1383,7 +1399,7 @@ impl OpusStreamCodec for LowDelayAudioCodec {
         }
 
         // 7. Prepare compact LBRR of current frame for embedding into the next packet.
-        if self.config.enable_inband_fec {
+        if embed_fec {
             let next_len = self.encode_lbrr_into_scratch(duration, seed_p1, seed_p2)?;
             self.prev_lbrr_buf[..next_len].copy_from_slice(&self.next_lbrr_scratch[..next_len]);
             self.prev_lbrr_len = next_len;

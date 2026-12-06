@@ -1,7 +1,7 @@
 # TASK_GRAPH.md — ZeroBound（零界远程）全量任务依赖图（DAG）与验收清单
 
 > **状态图例**：`PENDING`（待执行）| `IN_PROGRESS`（执行中）| `IN_REVIEW`（审查中）| `DONE`（验收通过）| `BLOCKED`（失败/卡点暂停）  
-> **当前全局阶段**：**Milestone 1 全部验收通过（暂停于【卡点 3-M1】等待人工确认进入 Milestone 2）**
+> **当前全局阶段**：**Milestone 2 全部验收通过（暂停于【卡点 3-M2】等待人工确认进入 Milestone 3）**
 
 ---
 
@@ -282,7 +282,7 @@ flowchart TD
 ### Milestone 2：完整 6 级 P2P 瀑布流、0fps/高刷画质、游戏外设与按需透明 UI
 
 #### `M2-T1` — 完整 6 级 P2P 瀑布流（IPv6/UPnP/NAT3+4 `64x256` 生日悖论/Relay）、Pacing 与 SIMD RS-FEC
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T11`
 - **并行组**：`M2-G1`
 - **独占写入目录**：`crates/zb-net/src/imp/`, `crates/zb-net/tests/`
@@ -294,7 +294,7 @@ flowchart TD
   ```
 
 #### `M2-T2` — `0fps` 智能降频、`4K@144Hz`/`1080p@240Hz` 高刷、`YUV444` 与 `WanP2p` LTR/Opus FEC 联动
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T11`
 - **并行组**：`M2-G1`
 - **独占写入目录**：`crates/zb-capture/src/imp/`, `crates/zb-codec/src/imp/`, `crates/zb-audio/src/imp/`, `crates/zb-codec/tests/`
@@ -306,7 +306,7 @@ flowchart TD
   ```
 
 #### `M2-T3` — 0ms 硬件光标形状哈希同步、FPS 相对视角锁定与游戏 HUD 映射核心
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T11`
 - **并行组**：`M2-G1`
 - **独占写入目录**：`crates/zb-input/src/imp/`, `crates/zb-input/tests/`
@@ -318,7 +318,7 @@ flowchart TD
   ```
 
 #### `M2-T4` — 三端原生输入、系统托盘与外设震动回传桥接
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M1-T11`
 - **并行组**：`M2-G1`
 - **独占写入目录**：`native/windows/src/sys/`, `native/macos/src/sys/`, `native/android/src/sys/`
@@ -330,7 +330,7 @@ flowchart TD
   ```
 
 #### `M2-T5` — `zb-ffi` 客户端会话控制器、FRB v2 绑定、原生视图直绑与 SPSC 高频输入
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M2-T1`, `M2-T2`, `M2-T3`, `M2-T4`
 - **并行组**：`M2-G2`
 - **独占写入目录**：`crates/zb-ffi/src/imp/`, `crates/zb-ffi/tests/`
@@ -342,7 +342,7 @@ flowchart TD
   ```
 
 #### `M2-T6` — `apps/zb-ui` 按需 Flutter Impeller 客户端、原生视频宿主与 Android 游戏 HUD
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M2-T5`
 - **并行组**：`M2-G3`
 - **独占写入目录**：`apps/zb-ui/`

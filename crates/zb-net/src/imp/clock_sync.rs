@@ -261,7 +261,9 @@ impl ClockSyncTracker {
     /// `OWD_raw = (T_rx_local + Delta_offset(T_rx_local)) - capture_ts_us`.
     pub fn record_owd_sample(&mut self, capture_ts_us: u64, rx_local_us: u64) -> (i64, i32) {
         let offset = self.compensated_offset_us(rx_local_us).round() as i64;
-        let owd_raw = (rx_local_us as i64).saturating_add(offset) - (capture_ts_us as i64);
+        let owd_raw = (rx_local_us as i64)
+            .saturating_add(offset)
+            .saturating_sub(capture_ts_us as i64);
 
         self.min_owd_us = Some(match self.min_owd_us {
             Some(prev) => prev.min(owd_raw),

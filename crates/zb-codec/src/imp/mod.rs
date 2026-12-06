@@ -3,7 +3,9 @@
 pub mod backend_ladder;
 pub mod config_guard;
 pub mod decode_queue;
+pub mod negotiation;
 pub mod scheduler;
+pub mod wan_profile;
 
 pub use backend_ladder::{
     ANDROID_ENCODER_LADDER, BackendLadder, MACOS_ENCODER_LADDER, OTHER_ENCODER_LADDER,
@@ -21,7 +23,17 @@ pub use config_guard::{
 pub use decode_queue::{
     DecodeQueueStats, LatestFrameConsumer, LatestFrameProducer, LatestFrameQueue,
 };
+pub use negotiation::{
+    AV1_REALTIME_MAX_ENCODE_US, CODEC_NEGOTIATION_PRIORITY, CodecNegotiator, HighRefreshPreset,
+    MediaNegotiationRequest, NegotiatedMediaPlan, OFFICE_TEXT_420_FALLBACK_MAX_QP,
+    OFFICE_TEXT_444_MAX_QP, OFFICE_TEXT_MIN_QP, PeerMediaCapabilities, Yuv444NegotiationOutcome,
+};
 pub use scheduler::{
     DEFAULT_LTR_MARK_INTERVAL_FRAMES, EncodePipelineScheduler, LTR_SLOT_COUNT, LtrSlotState,
     LtrStateTracker, RecoveryAction, ScheduledFrameOutcome, SchedulerStats,
+};
+pub use wan_profile::{
+    LAN_AUDIO_JITTER_MAX_MS, LAN_AUDIO_JITTER_MIN_MS, MIN_WAN_UPLINK_CAP_KBPS,
+    PairedAudioProfileDirective, WAN_AUDIO_JITTER_MAX_CEIL_MS, WAN_AUDIO_JITTER_MIN_FLOOR_MS,
+    WAN_AUDIO_LOSS_FLOOR_PERMILLE, WanAvCoordinator, WanTransitionSummary,
 };

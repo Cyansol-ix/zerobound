@@ -7,8 +7,10 @@
 //! - Wakes instantaneously (`< 0.5 ms`, single state transition without encoder
 //!   recreation) back to `ActiveStreaming` on any dirty rect, cursor change, or
 //!   remote input activity.
-//! - Emits periodic `DPB_KEEPALIVE_INTERVAL_MS` (5000 ms) Skip/P-frame refreshes
-//!   and `IDLE_HEARTBEAT_INTERVAL_MS` (200 ms) telemetry ticks during silence.
+//! - Emits periodic `DPB_KEEPALIVE_INTERVAL_MS` (5000 ms) Skip/P-frame refreshes,
+//!   `IDLE_HEARTBEAT_INTERVAL_MS` (200 ms) `0x05` telemetry ticks, and (under
+//!   `PathProfile::WanP2p`) `CGNAT_KEEPALIVE_INTERVAL_SEC` (15 s) NAT pinhole
+//!   keepalive signals during silence while GPU/encoder load stays at `0%`.
 //! - NEVER destroys or tears down the hardware encoder handle on idle transitions.
 
 use crate::contract::{
@@ -16,6 +18,7 @@ use crate::contract::{
     IDLE_HEARTBEAT_INTERVAL_MS, ZeroFpsState,
 };
 use std::time::Duration;
+use zb_proto::{CGNAT_KEEPALIVE_INTERVAL_SEC, PathProfile};
 
 /// Tunable thresholds for [`ZeroFpsController`], defaulting to the locked contract constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,9 @@ pub struct ZeroFpsDecision {
     pub state: ZeroFpsState,
     pub action: FrameEncodeAction,
     pub send_idle_heartbeat: bool,
+    /// `true` when in `Idle0Fps` under `PathProfile::WanP2p` and a `15 s`
+    /// (`CGNAT_KEEPALIVE_INTERVAL_SEC`) NAT pinhole keepalive must be emitted on `0x05`.
+    pub send_cgnat_keepalive: bool,
     pub woke_from_idle: bool,
     /// Invariant: always `true`. The encoder handle must NEVER be destroyed when entering idle.
     pub keep_encoder_alive: bool,
@@ -68,12 +74,14 @@ pub struct ZeroFpsStats {
     pub total_skipped_frames: u64,
     pub total_dpb_keepalives: u64,
     pub total_idle_heartbeats: u64,
+    pub total_cgnat_keepalives: u64,
 }
 
 /// Zero-allocation deterministic state machine governing 0fps static-frame suppression.
 #[derive(Debug, Clone)]
 pub struct ZeroFpsController {
     config: ZeroFpsConfig,
+    path_profile: PathProfile,
     state: ZeroFpsState,
     consecutive_static_frames: u32,
     last_activity_us: u64,
@@ -81,6 +89,8 @@ pub struct ZeroFpsController {
     idle_entered_us: Option<u64>,
     last_dpb_keepalive_us: u64,
     last_idle_heartbeat_us: u64,
+    last_cgnat_keepalive_us: u64,
+    last_wakeup_latency_us: Option<u64>,
     stats: ZeroFpsStats,
 }
 
@@ -90,8 +100,23 @@ impl ZeroFpsController {
     }
 
     pub fn with_config(start_time_us: u64, config: ZeroFpsConfig) -> Self {
+        Self::with_path_profile(
+            start_time_us,
+            config,
+            PathProfile::Lan { fec_ratio_pct: 0 },
+        )
+    }
+
+    /// Creates a path-aware [`ZeroFpsController`] configured for `path_profile`
+    /// (`Lan` vs `WanP2p` with `15 s` CGNAT keepalive).
+    pub fn with_path_profile(
+        start_time_us: u64,
+        config: ZeroFpsConfig,
+        path_profile: PathProfile,
+    ) -> Self {
         Self {
             config,
+            path_profile,
             state: ZeroFpsState::ActiveStreaming,
             consecutive_static_frames: 0,
             last_activity_us: start_time_us,
@@ -99,12 +124,46 @@ impl ZeroFpsController {
             idle_entered_us: None,
             last_dpb_keepalive_us: start_time_us,
             last_idle_heartbeat_us: start_time_us,
+            last_cgnat_keepalive_us: start_time_us,
+            last_wakeup_latency_us: None,
             stats: ZeroFpsStats::default(),
         }
     }
 
     pub const fn state(&self) -> ZeroFpsState {
         self.state
+    }
+
+    pub const fn path_profile(&self) -> PathProfile {
+        self.path_profile
+    }
+
+    /// Updates the active [`PathProfile`] live (e.g. `Lan` <-> `WanP2p` migration).
+    pub fn set_path_profile(&mut self, path_profile: PathProfile, now_us: u64) {
+        let was_wan = matches!(self.path_profile, PathProfile::WanP2p { .. });
+        let is_wan = matches!(path_profile, PathProfile::WanP2p { .. });
+        self.path_profile = path_profile;
+        if is_wan && !was_wan {
+            self.last_cgnat_keepalive_us = now_us;
+        }
+    }
+
+    /// Returns the active CGNAT keepalive interval in microseconds when in `PathProfile::WanP2p`,
+    /// or `None` when in `PathProfile::Lan`.
+    pub const fn cgnat_keepalive_interval_us(&self) -> Option<u64> {
+        match self.path_profile {
+            PathProfile::Lan { .. } => None,
+            PathProfile::WanP2p {
+                nat_keepalive_sec, ..
+            } => {
+                let secs = if nat_keepalive_sec == 0 {
+                    CGNAT_KEEPALIVE_INTERVAL_SEC
+                } else {
+                    nat_keepalive_sec as u64
+                };
+                Some(secs.saturating_mul(1_000_000))
+            }
+        }
     }
 
     pub const fn is_idle(&self) -> bool {
@@ -127,6 +186,11 @@ impl ZeroFpsController {
         self.idle_entered_us
     }
 
+    /// Observed wakeup latency in microseconds for the most recent idle -> active transition.
+    pub const fn last_wakeup_latency_us(&self) -> Option<u64> {
+        self.last_wakeup_latency_us
+    }
+
     /// Processes a newly acquired frame with its dirty-rect and cursor-change flags.
     pub fn on_frame_observed(
         &mut self,
@@ -135,7 +199,7 @@ impl ZeroFpsController {
         cursor_changed: bool,
     ) -> ZeroFpsDecision {
         if has_dirty_rects || cursor_changed {
-            return self.wake_to_active(now_us, FrameEncodeAction::EncodeFrame);
+            return self.wake_to_active(now_us, now_us, FrameEncodeAction::EncodeFrame);
         }
 
         self.consecutive_static_frames = self.consecutive_static_frames.saturating_add(1);
@@ -151,6 +215,7 @@ impl ZeroFpsController {
                         state: self.state,
                         action: FrameEncodeAction::EncodeFrame,
                         send_idle_heartbeat: false,
+                        send_cgnat_keepalive: false,
                         woke_from_idle: false,
                         keep_encoder_alive: true,
                     }
@@ -164,6 +229,7 @@ impl ZeroFpsController {
                         state: self.state,
                         action: FrameEncodeAction::EncodeFrame,
                         send_idle_heartbeat: false,
+                        send_cgnat_keepalive: false,
                         woke_from_idle: false,
                         keep_encoder_alive: true,
                     }
@@ -190,6 +256,7 @@ impl ZeroFpsController {
                         state: self.state,
                         action: FrameEncodeAction::SkipEncode,
                         send_idle_heartbeat: false,
+                        send_cgnat_keepalive: false,
                         woke_from_idle: false,
                         keep_encoder_alive: true,
                     }
@@ -204,6 +271,7 @@ impl ZeroFpsController {
                         state: self.state,
                         action: FrameEncodeAction::SkipEncode,
                         send_idle_heartbeat: false,
+                        send_cgnat_keepalive: false,
                         woke_from_idle: false,
                         keep_encoder_alive: true,
                     }
@@ -216,7 +284,30 @@ impl ZeroFpsController {
     /// Instantaneous wakeup triggered by incoming remote keyboard/mouse/gamepad input
     /// or local cursor motion, ensuring `< 0.5 ms` responsiveness with the live encoder.
     pub fn on_input_activity(&mut self, now_us: u64) -> ZeroFpsDecision {
-        self.wake_to_active(now_us, FrameEncodeAction::SkipEncode)
+        self.wake_to_active(now_us, now_us, FrameEncodeAction::SkipEncode)
+    }
+
+    /// Instantaneous wakeup triggered by a hardware cursor move (`0x03` cursor channel).
+    /// Wakes the capture loop back to `ActiveStreaming` without encoding a duplicate video frame
+    /// until pixels change.
+    pub fn on_cursor_move(&mut self, now_us: u64) -> ZeroFpsDecision {
+        self.wake_to_active(now_us, now_us, FrameEncodeAction::SkipEncode)
+    }
+
+    /// Instantaneous wakeup recording exact latency from `event_origin_us` to `now_us`
+    /// (`now_us - event_origin_us`), while immediately scheduling `action` on the live encoder.
+    pub fn on_activity_wakeup(
+        &mut self,
+        event_origin_us: u64,
+        now_us: u64,
+        encode_immediately: bool,
+    ) -> ZeroFpsDecision {
+        let action = if encode_immediately {
+            FrameEncodeAction::EncodeFrame
+        } else {
+            FrameEncodeAction::SkipEncode
+        };
+        self.wake_to_active(event_origin_us, now_us, action)
     }
 
     /// Recommended OS capture wait timeout: responsive during streaming/cooldown,
@@ -245,6 +336,7 @@ impl ZeroFpsController {
         self.idle_entered_us = Some(now_us);
         self.last_dpb_keepalive_us = now_us;
         self.last_idle_heartbeat_us = now_us;
+        self.last_cgnat_keepalive_us = now_us;
         self.stats.total_idle_entries += 1;
         self.stats.total_skipped_frames += 1;
 
@@ -252,12 +344,18 @@ impl ZeroFpsController {
             state: ZeroFpsState::Idle0Fps,
             action: FrameEncodeAction::SkipEncode,
             send_idle_heartbeat: false,
+            send_cgnat_keepalive: false,
             woke_from_idle: false,
             keep_encoder_alive: true,
         }
     }
 
-    fn wake_to_active(&mut self, now_us: u64, action: FrameEncodeAction) -> ZeroFpsDecision {
+    fn wake_to_active(
+        &mut self,
+        event_origin_us: u64,
+        now_us: u64,
+        action: FrameEncodeAction,
+    ) -> ZeroFpsDecision {
         let woke_from_idle = self.state == ZeroFpsState::Idle0Fps;
         self.state = ZeroFpsState::ActiveStreaming;
         self.consecutive_static_frames = 0;
@@ -266,14 +364,17 @@ impl ZeroFpsController {
         self.idle_entered_us = None;
         self.last_dpb_keepalive_us = now_us;
         self.last_idle_heartbeat_us = now_us;
+        self.last_cgnat_keepalive_us = now_us;
         if woke_from_idle {
             self.stats.total_wakeups += 1;
+            self.last_wakeup_latency_us = Some(now_us.saturating_sub(event_origin_us));
         }
 
         ZeroFpsDecision {
             state: ZeroFpsState::ActiveStreaming,
             action,
             send_idle_heartbeat: false,
+            send_cgnat_keepalive: false,
             woke_from_idle,
             keep_encoder_alive: true,
         }
@@ -304,10 +405,22 @@ impl ZeroFpsController {
             false
         };
 
+        let send_cgnat_keepalive = match self.cgnat_keepalive_interval_us() {
+            Some(cgnat_interval_us)
+                if now_us.saturating_sub(self.last_cgnat_keepalive_us) >= cgnat_interval_us =>
+            {
+                self.last_cgnat_keepalive_us = now_us;
+                self.stats.total_cgnat_keepalives += 1;
+                true
+            }
+            _ => false,
+        };
+
         ZeroFpsDecision {
             state: ZeroFpsState::Idle0Fps,
             action,
             send_idle_heartbeat,
+            send_cgnat_keepalive,
             woke_from_idle: false,
             keep_encoder_alive: true,
         }

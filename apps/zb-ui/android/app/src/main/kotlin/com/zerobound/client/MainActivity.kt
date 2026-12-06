@@ -1,0 +1,603 @@
+package com.zerobound.client
+
+import android.content.Context
+import android.graphics.PixelFormat
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.CombinedVibration
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterSurfaceView
+import io.flutter.embedding.android.RenderMode
+import io.flutter.embedding.android.TransparencyMode
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * ZeroBound Android zero-copy video host Activity.
+ *
+ * View hierarchy inside root [FrameLayout]:
+ * 1. Bottom full-screen native [SurfaceView]: its [Surface] (`ANativeWindow*`) is bound directly
+ *    to NDK `AMediaCodec` (`KEY_LOW_LATENCY = 1`) via JNI for SurfaceFlinger/HWC zero-copy display.
+ * 2. Top transparent [FlutterSurfaceView] (`setZOrderMediaOverlay(true)`, `PixelFormat.TRANSLUCENT`):
+ *    renders purely the `alpha = 0` floating HUD, controls, and link-topology badge.
+ */
+class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListener {
+
+    companion object {
+        private const val SURFACE_CHANNEL = "com.zerobound/native_surface"
+        private const val PERIPHERALS_CHANNEL = "com.zerobound/android_peripherals"
+        private const val GYRO_DEADZONE_RAD_S = 0.015f
+
+        init {
+            try {
+                System.loadLibrary("zb_ffi")
+            } catch (_: UnsatisfiedLinkError) {
+                // Native library is loaded when packaged with arm64-v8a Rust artifacts.
+            }
+        }
+    }
+
+    private external fun nativeAttachSurface(
+        runtimePtr: Long,
+        sessionId: Long,
+        surface: Surface,
+        targetFps: Float
+    ): Int
+
+    private external fun nativeDetachSurface(runtimePtr: Long, sessionId: Long): Int
+
+    private external fun nativePushGamepadState(
+        runtimePtr: Long,
+        sessionId: Long,
+        slotIndex: Int,
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int
+    ): Int
+
+    private external fun nativePushRelativeMouse(
+        runtimePtr: Long,
+        sessionId: Long,
+        dx: Int,
+        dy: Int
+    ): Int
+
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var videoSurfaceView: SurfaceView
+
+    private var surfaceChannel: MethodChannel? = null
+    private var peripheralsChannel: MethodChannel? = null
+
+    private var currentSurface: Surface? = null
+    private var boundRuntimePtr: Long = 0L
+    private var boundSessionId: Long = 0L
+    private var targetStreamFps: Float = 60.0f
+    private var pointerCaptured: Boolean = false
+
+    private var wifiLowLatencyLock: WifiManager.WifiLock? = null
+    private var sensorManager: SensorManager? = null
+    private var gyroSensor: Sensor? = null
+    private var gyroAimEnabled: Boolean = false
+    private var gyroSensitivityYaw: Float = 18.0f
+    private var gyroSensitivityPitch: Float = 14.0f
+    private var gyroSubPxX: Float = 0.0f
+    private var gyroSubPxY: Float = 0.0f
+
+    private var gamepadButtonMask: Int = 0
+    private var lastGamepadLt: Int = 0
+    private var lastGamepadRt: Int = 0
+    private var lastGamepadLx: Int = 0
+    private var lastGamepadLy: Int = 0
+    private var lastGamepadRx: Int = 0
+    private var lastGamepadRy: Int = 0
+
+    override fun getRenderMode(): RenderMode = RenderMode.surface
+
+    override fun getTransparencyMode(): TransparencyMode = TransparencyMode.transparent
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+
+        installZeroCopyVideoSurfaceUnderlay()
+        acquireWifiLowLatencyLock()
+    }
+
+    private fun installZeroCopyVideoSurfaceUnderlay() {
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content) ?: return
+        val existingFlutterHost = if (contentRoot.childCount > 0) contentRoot.getChildAt(0) else null
+
+        rootFrame = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(android.graphics.Color.BLACK)
+        }
+
+        videoSurfaceView = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            holder.addCallback(this@MainActivity)
+            setOnCapturedPointerListener { _, event ->
+                handleCapturedPointerEvent(event)
+            }
+        }
+
+        rootFrame.addView(videoSurfaceView)
+
+        if (existingFlutterHost != null) {
+            contentRoot.removeView(existingFlutterHost)
+            configureTransparentFlutterSurface(existingFlutterHost)
+            rootFrame.addView(existingFlutterHost)
+        }
+
+        contentRoot.addView(rootFrame)
+    }
+
+    private fun configureTransparentFlutterSurface(view: View) {
+        if (view is FlutterSurfaceView) {
+            view.setZOrderMediaOverlay(true)
+            view.holder.setFormat(PixelFormat.TRANSLUCENT)
+            return
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                configureTransparentFlutterSurface(view.getChildAt(i))
+            }
+        }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        surfaceChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SURFACE_CHANNEL
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                handleSurfaceMethodCall(call, result)
+            }
+        }
+
+        peripheralsChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            PERIPHERALS_CHANNEL
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                handlePeripheralsMethodCall(call, result)
+            }
+        }
+    }
+
+    private fun handleSurfaceMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "attachNativeSurface" -> {
+                val runtimeAddr = (call.argument<Number>("runtimeAddr"))?.toLong() ?: 0L
+                val sessionId = (call.argument<Number>("sessionId"))?.toLong() ?: 0L
+                val fps = (call.argument<Number>("targetFps"))?.toFloat() ?: 60.0f
+                boundRuntimePtr = runtimeAddr
+                boundSessionId = sessionId
+                targetStreamFps = fps.coerceIn(30.0f, 240.0f)
+
+                val surface = currentSurface
+                if (surface != null && surface.isValid && boundRuntimePtr != 0L && boundSessionId != 0L) {
+                    applySurfaceFrameRateHint(surface, targetStreamFps)
+                    val status = safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
+                    result.success(status)
+                } else {
+                    result.success(0)
+                }
+            }
+
+            "detachNativeSurface" -> {
+                val status = detachCurrentSurface()
+                setPointerCaptureEnabled(false)
+                setGyroAimActive(false)
+                result.success(status)
+            }
+
+            "setTargetFps" -> {
+                val fps = (call.argument<Number>("targetFps"))?.toFloat() ?: 60.0f
+                targetStreamFps = fps.coerceIn(30.0f, 240.0f)
+                currentSurface?.let { surface ->
+                    if (surface.isValid) {
+                        applySurfaceFrameRateHint(surface, targetStreamFps)
+                    }
+                }
+                result.success(null)
+            }
+
+            "setRelativePointerLock" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                setPointerCaptureEnabled(enabled)
+                result.success(null)
+            }
+
+            "setStreamActive" -> {
+                val active = call.argument<Boolean>("active") ?: false
+                if (active) {
+                    acquireWifiLowLatencyLock()
+                } else {
+                    releaseWifiLowLatencyLock()
+                }
+                result.success(null)
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun handlePeripheralsMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "triggerRumble" -> {
+                val largeMotor = (call.argument<Number>("largeMotor"))?.toInt() ?: 0
+                val smallMotor = (call.argument<Number>("smallMotor"))?.toInt() ?: 0
+                val deviceId = (call.argument<Number>("deviceId"))?.toInt() ?: -1
+                dispatchRumble(deviceId, largeMotor.coerceIn(0, 65535), smallMotor.coerceIn(0, 65535))
+                result.success(null)
+            }
+
+            "setGyroAim" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                val yaw = (call.argument<Number>("sensitivityYaw"))?.toFloat() ?: 18.0f
+                val pitch = (call.argument<Number>("sensitivityPitch"))?.toFloat() ?: 14.0f
+                gyroSensitivityYaw = yaw.coerceIn(1.0f, 60.0f)
+                gyroSensitivityPitch = pitch.coerceIn(1.0f, 60.0f)
+                setGyroAimActive(enabled)
+                result.success(null)
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    // --- SurfaceHolder.Callback (zero-copy ANativeWindow lifecycle) ---
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val surface = holder.surface
+        currentSurface = surface
+        if (surface.isValid) {
+            applySurfaceFrameRateHint(surface, targetStreamFps)
+            if (boundRuntimePtr != 0L && boundSessionId != 0L) {
+                safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
+            }
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val surface = holder.surface
+        currentSurface = surface
+        if (surface.isValid) {
+            applySurfaceFrameRateHint(surface, targetStreamFps)
+        }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        detachCurrentSurface()
+        currentSurface = null
+    }
+
+    private fun applySurfaceFrameRateHint(surface: Surface, fps: Float) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            surface.setFrameRate(
+                fps,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+            )
+        }
+    }
+
+    private fun safeNativeAttach(
+        runtimePtr: Long,
+        sessionId: Long,
+        surface: Surface,
+        fps: Float
+    ): Int {
+        return try {
+            nativeAttachSurface(runtimePtr, sessionId, surface, fps)
+        } catch (_: UnsatisfiedLinkError) {
+            0
+        }
+    }
+
+    private fun detachCurrentSurface(): Int {
+        val runtimePtr = boundRuntimePtr
+        val sessionId = boundSessionId
+        boundRuntimePtr = 0L
+        boundSessionId = 0L
+        gamepadButtonMask = 0
+        lastGamepadLt = 0
+        lastGamepadRt = 0
+        lastGamepadLx = 0
+        lastGamepadLy = 0
+        lastGamepadRx = 0
+        lastGamepadRy = 0
+        if (runtimePtr == 0L || sessionId == 0L) {
+            return 0
+        }
+        return try {
+            nativeDetachSurface(runtimePtr, sessionId)
+        } catch (_: UnsatisfiedLinkError) {
+            0
+        }
+    }
+
+    // --- Wi-Fi Low-Latency Lock ---
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLowLatencyLock() {
+        val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        if (wifiLowLatencyLock == null) {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLowLatencyLock = wifiMgr.createWifiLock(mode, "ZeroBound:LowLatencyStream").apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wifiLowLatencyLock?.isHeld == false) {
+            wifiLowLatencyLock?.acquire()
+        }
+    }
+
+    private fun releaseWifiLowLatencyLock() {
+        if (wifiLowLatencyLock?.isHeld == true) {
+            wifiLowLatencyLock?.release()
+        }
+    }
+
+    // --- External Pointer Capture (FPS Relative Mouse) ---
+
+    private fun setPointerCaptureEnabled(enabled: Boolean) {
+        if (pointerCaptured == enabled) return
+        pointerCaptured = enabled
+        if (enabled) {
+            videoSurfaceView.isFocusable = true
+            videoSurfaceView.isFocusableInTouchMode = true
+            videoSurfaceView.requestFocus()
+            videoSurfaceView.requestPointerCapture()
+        } else {
+            videoSurfaceView.releasePointerCapture()
+        }
+    }
+
+    private fun handleCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (!pointerCaptured || boundRuntimePtr == 0L || boundSessionId == 0L) {
+            return false
+        }
+        if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+            val dx = event.x.roundToInt().coerceIn(-32768, 32767)
+            val dy = event.y.roundToInt().coerceIn(-32768, 32767)
+            if (dx != 0 || dy != 0) {
+                try {
+                    nativePushRelativeMouse(boundRuntimePtr, boundSessionId, dx, dy)
+                } catch (_: UnsatisfiedLinkError) {
+                    // Ignored when native shared library is not loaded in host unit harness.
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    // --- Physical Gamepad Bridge (XInput Normalized Y-Up Convention) ---
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val isJoystick = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        if (isJoystick && event.action == MotionEvent.ACTION_MOVE && boundRuntimePtr != 0L && boundSessionId != 0L) {
+            lastGamepadLx = (event.getAxisValue(MotionEvent.AXIS_X) * 32767.0f).roundToInt().coerceIn(-32768, 32767)
+            // Invert Android Y-down axis to XInput/ViGEm Y-up standard (doc 03 §3.1).
+            lastGamepadLy = (-event.getAxisValue(MotionEvent.AXIS_Y) * 32767.0f).roundToInt().coerceIn(-32768, 32767)
+            lastGamepadRx = (event.getAxisValue(MotionEvent.AXIS_Z) * 32767.0f).roundToInt().coerceIn(-32768, 32767)
+            lastGamepadRy = (-event.getAxisValue(MotionEvent.AXIS_RZ) * 32767.0f).roundToInt().coerceIn(-32768, 32767)
+            lastGamepadLt = (event.getAxisValue(MotionEvent.AXIS_LTRIGGER).coerceIn(0.0f, 1.0f) * 65535.0f).roundToInt()
+            lastGamepadRt = (event.getAxisValue(MotionEvent.AXIS_RTRIGGER).coerceIn(0.0f, 1.0f) * 65535.0f).roundToInt()
+            try {
+                nativePushGamepadState(
+                    boundRuntimePtr,
+                    boundSessionId,
+                    0,
+                    gamepadButtonMask,
+                    lastGamepadLt,
+                    lastGamepadRt,
+                    lastGamepadLx,
+                    lastGamepadLy,
+                    lastGamepadRx,
+                    lastGamepadRy
+                )
+            } catch (_: UnsatisfiedLinkError) {
+                // Native library loaded on target device.
+            }
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val isGamepad = (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (isGamepad && boundRuntimePtr != 0L && boundSessionId != 0L) {
+            val bit = mapAndroidGamepadKeyBit(event.keyCode)
+            if (bit != 0) {
+                gamepadButtonMask = if (event.action == KeyEvent.ACTION_DOWN) {
+                    gamepadButtonMask or bit
+                } else {
+                    gamepadButtonMask and bit.inv()
+                }
+                try {
+                    nativePushGamepadState(
+                        boundRuntimePtr,
+                        boundSessionId,
+                        0,
+                        gamepadButtonMask,
+                        lastGamepadLt,
+                        lastGamepadRt,
+                        lastGamepadLx,
+                        lastGamepadLy,
+                        lastGamepadRx,
+                        lastGamepadRy
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    // Native library loaded on target device.
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun mapAndroidGamepadKeyBit(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_DPAD_UP -> 1 shl 0
+        KeyEvent.KEYCODE_DPAD_DOWN -> 1 shl 1
+        KeyEvent.KEYCODE_DPAD_LEFT -> 1 shl 2
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 1 shl 3
+        KeyEvent.KEYCODE_BUTTON_START -> 1 shl 4
+        KeyEvent.KEYCODE_BUTTON_SELECT -> 1 shl 5
+        KeyEvent.KEYCODE_BUTTON_THUMBL -> 1 shl 6
+        KeyEvent.KEYCODE_BUTTON_THUMBR -> 1 shl 7
+        KeyEvent.KEYCODE_BUTTON_L1 -> 1 shl 8
+        KeyEvent.KEYCODE_BUTTON_R1 -> 1 shl 9
+        KeyEvent.KEYCODE_BUTTON_MODE -> 1 shl 10
+        KeyEvent.KEYCODE_BUTTON_A -> 1 shl 12
+        KeyEvent.KEYCODE_BUTTON_B -> 1 shl 13
+        KeyEvent.KEYCODE_BUTTON_X -> 1 shl 14
+        KeyEvent.KEYCODE_BUTTON_Y -> 1 shl 15
+        else -> 0
+    }
+
+    // --- Rumble Feedback Bridge (External Gamepad VibratorManager + Phone Linear Actuator) ---
+
+    @Suppress("DEPRECATION")
+    private fun dispatchRumble(deviceId: Int, largeMotorU16: Int, smallMotorU16: Int) {
+        val large8 = (largeMotorU16 ushr 8).coerceIn(0, 255)
+        val small8 = (smallMotorU16 ushr 8).coerceIn(0, 255)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && deviceId >= 0) {
+            val device = InputDevice.getDevice(deviceId)
+            val devVibMgr = device?.vibratorManager
+            if (devVibMgr != null && devVibMgr.vibratorIds.isNotEmpty()) {
+                if (large8 == 0 && small8 == 0) {
+                    devVibMgr.cancel()
+                    return
+                }
+                val combined = CombinedVibration.startParallel()
+                    .addVibrator(devVibMgr.vibratorIds[0], VibrationEffect.createOneShot(25, large8.coerceAtLeast(1)))
+                if (devVibMgr.vibratorIds.size > 1) {
+                    combined.addVibrator(
+                        devVibMgr.vibratorIds[1],
+                        VibrationEffect.createOneShot(25, small8.coerceAtLeast(1))
+                    )
+                }
+                devVibMgr.vibrate(combined.combine())
+                return
+            }
+        }
+
+        val phoneVibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+        if (phoneVibrator == null || !phoneVibrator.hasVibrator()) return
+
+        if (large8 == 0 && small8 == 0) {
+            phoneVibrator.cancel()
+            return
+        }
+        val amp = (large8 * 0.7f + small8 * 0.3f).roundToInt().coerceIn(1, 255)
+        phoneVibrator.vibrate(VibrationEffect.createOneShot(25, amp))
+    }
+
+    // --- Gyroscope Aim Assist (TYPE_GYROSCOPE_UNCALIBRATED -> Relative Mouse Delta) ---
+
+    private fun setGyroAimActive(enabled: Boolean) {
+        if (gyroAimEnabled == enabled) return
+        gyroAimEnabled = enabled
+        gyroSubPxX = 0.0f
+        gyroSubPxY = 0.0f
+        val mgr = sensorManager ?: return
+        val sensor = gyroSensor ?: return
+        if (enabled) {
+            mgr.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+        } else {
+            mgr.unregisterListener(this)
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        if (!gyroAimEnabled || boundRuntimePtr == 0L || boundSessionId == 0L) return
+        val biasX = if (event.values.size >= 6) event.values[3] else 0.0f
+        val biasY = if (event.values.size >= 6) event.values[4] else 0.0f
+        val wx = event.values[0] - biasX
+        val wy = event.values[1] - biasY
+
+        val yawRate = if (abs(wy) < GYRO_DEADZONE_RAD_S) 0.0f else -wy
+        val pitchRate = if (abs(wx) < GYRO_DEADZONE_RAD_S) 0.0f else -wx
+
+        gyroSubPxX += yawRate * gyroSensitivityYaw
+        gyroSubPxY += pitchRate * gyroSensitivityPitch
+        val dx = gyroSubPxX.toInt()
+        val dy = gyroSubPxY.toInt()
+        gyroSubPxX -= dx
+        gyroSubPxY -= dy
+
+        if (dx != 0 || dy != 0) {
+            try {
+                nativePushRelativeMouse(boundRuntimePtr, boundSessionId, dx, dy)
+            } catch (_: UnsatisfiedLinkError) {
+                // Native library loaded on target device.
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        // Sensor accuracy notifications do not require state mutation.
+    }
+
+    override fun onPause() {
+        super.onPause()
+        setPointerCaptureEnabled(false)
+        setGyroAimActive(false)
+        surfaceChannel?.invokeMethod("onFocusLostReleaseKeys", null)
+    }
+
+    override fun onDestroy() {
+        setGyroAimActive(false)
+        releaseWifiLowLatencyLock()
+        detachCurrentSurface()
+        super.onDestroy()
+    }
+}

@@ -1,7 +1,10 @@
 use crate::contract::{
-    AudioError, WsolaSyncController, AUDIO_SAMPLE_RATE_HZ, AV_DROP_THRESHOLD_MS,
-    AV_RESAMPLE_ADJUST_MAX_RATIO, AV_SYNC_TOLERANCE_MS,
+    AudioError, AudioFrameDuration, AudioStreamConfig, OpusStreamCodec, WsolaSyncController,
+    AUDIO_SAMPLE_RATE_HZ, AV_DROP_THRESHOLD_MS, AV_RESAMPLE_ADJUST_MAX_RATIO,
+    AV_SYNC_TOLERANCE_MS,
 };
+use crate::imp::codec::LowDelayAudioCodec;
+use crate::imp::packetizer::AudioPacketizer;
 use zb_proto::PathProfile;
 
 /// Pre-allocated ring buffer capacity in stereo frames (`8192 / 48 kHz ~= 170.67 ms`).
@@ -739,5 +742,343 @@ impl WsolaSyncController for AudioJitterSync {
         }
 
         written
+    }
+}
+
+/// Network path update event driving atomic transitions across [`LowDelayAudioCodec`],
+/// [`AudioJitterSync`], and [`AudioPacketizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkPathEvent {
+    pub profile: PathProfile,
+    pub packet_loss_permille: u16,
+    pub measured_rtt_ms: u16,
+}
+
+impl NetworkPathEvent {
+    pub const fn lan(packet_loss_permille: u16, measured_rtt_ms: u16) -> Self {
+        Self {
+            profile: PathProfile::Lan { fec_ratio_pct: 5 },
+            packet_loss_permille,
+            measured_rtt_ms,
+        }
+    }
+
+    pub const fn wan_p2p(packet_loss_permille: u16, measured_rtt_ms: u16) -> Self {
+        Self {
+            profile: PathProfile::WanP2p {
+                jitter_buffer_min_ms: 2,
+                jitter_buffer_max_ms: 15,
+                enable_ltr_frames: true,
+                enable_opus_fec: true,
+                nat_keepalive_sec: zb_proto::CGNAT_KEEPALIVE_INTERVAL_SEC as u16,
+            },
+            packet_loss_permille,
+            measured_rtt_ms,
+        }
+    }
+}
+
+/// Snapshot of synchronized audio codec, packetizer, and jitter-buffer parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioCoupledState {
+    pub profile: PathProfile,
+    pub frame_duration: AudioFrameDuration,
+    pub inband_fec_active: bool,
+    pub effective_loss_permille: u16,
+    pub red_count: u8,
+    pub jitter_min_ms: f32,
+    pub jitter_max_ms: f32,
+    pub jitter_target_ms: f32,
+}
+
+/// Atomically couples [`LowDelayAudioCodec`] (`5 ms` LAN vs `10 ms` WAN + In-Band FEC),
+/// [`AudioJitterSync`] (`0..4 ms` LAN vs `2..15 ms` WAN), and [`AudioPacketizer`] (`red_cnt`)
+/// whenever a [`NetworkPathEvent`] switches [`PathProfile`].
+pub struct AudioPathCoupler {
+    codec: LowDelayAudioCodec,
+    jitter_sync: AudioJitterSync,
+    packetizer: AudioPacketizer,
+    active_profile: PathProfile,
+    transitions: u64,
+}
+
+impl AudioPathCoupler {
+    /// Constructs a new coupler initialized consistently for `initial_profile`.
+    pub fn new(initial_profile: PathProfile) -> Result<Self, AudioError> {
+        let mut codec = LowDelayAudioCodec::new(AudioStreamConfig::default())?;
+        codec.adapt_to_path_profile(initial_profile)?;
+        let jitter_sync = AudioJitterSync::new(initial_profile);
+        let packetizer = AudioPacketizer::new(codec.recommended_red_count());
+        Ok(Self {
+            codec,
+            jitter_sync,
+            packetizer,
+            active_profile: initial_profile,
+            transitions: 0,
+        })
+    }
+
+    /// Constructs a coupler wrapping existing audio components and aligns them to `initial_profile`.
+    pub fn with_components(
+        mut codec: LowDelayAudioCodec,
+        mut jitter_sync: AudioJitterSync,
+        mut packetizer: AudioPacketizer,
+        initial_profile: PathProfile,
+    ) -> Result<Self, AudioError> {
+        codec.adapt_to_path_profile(initial_profile)?;
+        jitter_sync.update_path_profile(initial_profile);
+        packetizer.set_red_count(codec.recommended_red_count());
+        Ok(Self {
+            codec,
+            jitter_sync,
+            packetizer,
+            active_profile: initial_profile,
+            transitions: 0,
+        })
+    }
+
+    /// Atomically applies a [`NetworkPathEvent`] to codec, jitter sync, and packetizer.
+    ///
+    /// Validates `packet_loss_permille <= 1000` before mutating any state so invalid events
+    /// never leave codec and jitter sync out of sync.
+    pub fn on_network_path_event(
+        &mut self,
+        event: NetworkPathEvent,
+    ) -> Result<AudioCoupledState, AudioError> {
+        if event.packet_loss_permille > 1000 {
+            return Err(AudioError::Opus(format!(
+                "network path event packet_loss_permille {} exceeds 1000",
+                event.packet_loss_permille
+            )));
+        }
+
+        // Apply atomically: both calls below are infallible once loss permille is validated.
+        self.codec.adapt_to_path_profile(event.profile)?;
+        self.codec.update_loss_hint(event.packet_loss_permille)?;
+        self.jitter_sync.update_path_profile(event.profile);
+        self.packetizer
+            .set_red_count(self.codec.recommended_red_count());
+        self.active_profile = event.profile;
+        self.transitions = self.transitions.saturating_add(1);
+
+        Ok(self.state_snapshot())
+    }
+
+    /// Convenience helper to switch [`PathProfile`] while retaining the current loss hint.
+    pub fn switch_path_profile(
+        &mut self,
+        profile: PathProfile,
+    ) -> Result<AudioCoupledState, AudioError> {
+        self.codec.adapt_to_path_profile(profile)?;
+        self.jitter_sync.update_path_profile(profile);
+        self.packetizer
+            .set_red_count(self.codec.recommended_red_count());
+        self.active_profile = profile;
+        self.transitions = self.transitions.saturating_add(1);
+        Ok(self.state_snapshot())
+    }
+
+    #[inline]
+    pub const fn active_profile(&self) -> PathProfile {
+        self.active_profile
+    }
+
+    #[inline]
+    pub const fn transitions(&self) -> u64 {
+        self.transitions
+    }
+
+    #[inline]
+    pub const fn codec(&self) -> &LowDelayAudioCodec {
+        &self.codec
+    }
+
+    #[inline]
+    pub fn codec_mut(&mut self) -> &mut LowDelayAudioCodec {
+        &mut self.codec
+    }
+
+    #[inline]
+    pub const fn jitter_sync(&self) -> &AudioJitterSync {
+        &self.jitter_sync
+    }
+
+    #[inline]
+    pub fn jitter_sync_mut(&mut self) -> &mut AudioJitterSync {
+        &mut self.jitter_sync
+    }
+
+    #[inline]
+    pub const fn packetizer(&self) -> &AudioPacketizer {
+        &self.packetizer
+    }
+
+    #[inline]
+    pub fn packetizer_mut(&mut self) -> &mut AudioPacketizer {
+        &mut self.packetizer
+    }
+
+    #[inline]
+    pub const fn state_snapshot(&self) -> AudioCoupledState {
+        AudioCoupledState {
+            profile: self.active_profile,
+            frame_duration: self.codec.config().frame_duration,
+            inband_fec_active: self.codec.is_inband_fec_active(),
+            effective_loss_permille: self.codec.effective_loss_permille(),
+            red_count: self.packetizer.red_count(),
+            jitter_min_ms: self.jitter_sync.min_jitter_ms(),
+            jitter_max_ms: self.jitter_sync.max_jitter_ms(),
+            jitter_target_ms: self.jitter_sync.target_jitter_ms(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imp::codec::{
+        has_embedded_fec, interleaved_samples, WAN_P2P_FLOOR_LOSS_PERMILLE,
+    };
+    use crate::imp::packetizer::{
+        build_audio_codec_flags, unpack_audio_packet, MAX_SINGLE_CODED_FRAME_BYTES,
+    };
+
+    fn make_tone_pcm(duration: AudioFrameDuration, phase_offset: usize) -> Vec<f32> {
+        let n_ch = interleaved_samples(duration) / 2;
+        let mut pcm = vec![0.0f32; n_ch * 2];
+        for i in 0..n_ch {
+            let t = (phase_offset + i) as f32 / AUDIO_SAMPLE_RATE_HZ as f32;
+            let s = 0.35 * (2.0 * core::f32::consts::PI * 440.0 * t).sin();
+            pcm[i * 2] = s;
+            pcm[i * 2 + 1] = s * 0.85;
+        }
+        pcm
+    }
+
+    #[test]
+    fn lan_zero_loss_skips_lbrr_while_wan_and_nonzero_loss_embed_fec() {
+        let mut codec = LowDelayAudioCodec::new(AudioStreamConfig::default()).expect("codec");
+        codec
+            .adapt_to_path_profile(PathProfile::Lan { fec_ratio_pct: 0 })
+            .expect("lan profile");
+        codec.update_loss_hint(0).expect("zero loss");
+        assert!(!codec.is_inband_fec_active());
+
+        let mut pkt_lan_1 = [0u8; 1024];
+        let mut pkt_lan_2 = [0u8; 1024];
+        let pcm_5ms_1 = make_tone_pcm(AudioFrameDuration::Ms5, 0);
+        let pcm_5ms_2 = make_tone_pcm(AudioFrameDuration::Ms5, 240);
+
+        let n1 = codec.encode_f32(&pcm_5ms_1, &mut pkt_lan_1).expect("enc1");
+        let n2 = codec.encode_f32(&pcm_5ms_2, &mut pkt_lan_2).expect("enc2");
+        assert!(!has_embedded_fec(&pkt_lan_1[..n1]));
+        assert!(
+            !has_embedded_fec(&pkt_lan_2[..n2]),
+            "LAN with 0 loss permille MUST skip unnecessary LBRR embedding"
+        );
+
+        // Enabling non-zero loss on LAN activates LBRR embedding.
+        codec.update_loss_hint(20).expect("2% loss");
+        assert!(codec.is_inband_fec_active());
+        let _ = codec.encode_f32(&pcm_5ms_1, &mut pkt_lan_1).expect("enc3");
+        let n4 = codec.encode_f32(&pcm_5ms_2, &mut pkt_lan_2).expect("enc4");
+        assert!(has_embedded_fec(&pkt_lan_2[..n4]));
+        assert!(n4 > n2, "embedded LBRR increases wire size vs zero-loss LAN");
+
+        // Switching to WanP2p with 0 reported loss forces 10 ms + In-Band FEC + >=50 permille floor.
+        codec
+            .adapt_to_path_profile(PathProfile::default())
+            .expect("wan profile");
+        codec.update_loss_hint(0).expect("0 reported on wan");
+        assert_eq!(codec.config().frame_duration, AudioFrameDuration::Ms10);
+        assert!(codec.is_inband_fec_active());
+        assert!(codec.effective_loss_permille() >= WAN_P2P_FLOOR_LOSS_PERMILLE);
+
+        let pcm_10ms_1 = make_tone_pcm(AudioFrameDuration::Ms10, 0);
+        let pcm_10ms_2 = make_tone_pcm(AudioFrameDuration::Ms10, 480);
+        let mut pkt_wan_1 = [0u8; 1024];
+        let mut pkt_wan_2 = [0u8; 1024];
+        let _ = codec.encode_f32(&pcm_10ms_1, &mut pkt_wan_1).expect("wan1");
+        let nw2 = codec.encode_f32(&pcm_10ms_2, &mut pkt_wan_2).expect("wan2");
+        assert!(has_embedded_fec(&pkt_wan_2[..nw2]));
+    }
+
+    #[test]
+    fn audio_path_coupler_switches_lan_and_wan_atomically() {
+        let mut coupler =
+            AudioPathCoupler::new(PathProfile::Lan { fec_ratio_pct: 5 }).expect("coupler");
+        let init = coupler.state_snapshot();
+        assert_eq!(init.frame_duration, AudioFrameDuration::Ms5);
+        assert!(!init.inband_fec_active);
+        assert_eq!(init.jitter_min_ms, 0.0);
+        assert_eq!(init.jitter_max_ms, 4.0);
+        assert_eq!(init.red_count, 0);
+
+        // Transition to WanP2p -> 10 ms + FEC + >=50 permille + 2..15 ms jitter + red_cnt >= 1.
+        let wan_state = coupler
+            .on_network_path_event(NetworkPathEvent::wan_p2p(0, 38))
+            .expect("switch to wan");
+        assert_eq!(wan_state.frame_duration, AudioFrameDuration::Ms10);
+        assert!(wan_state.inband_fec_active);
+        assert_eq!(wan_state.effective_loss_permille, WAN_P2P_FLOOR_LOSS_PERMILLE);
+        assert_eq!(wan_state.jitter_min_ms, 2.0);
+        assert_eq!(wan_state.jitter_max_ms, 15.0);
+        assert_eq!(wan_state.red_count, 1);
+        assert_eq!(coupler.transitions(), 1);
+
+        // Invalid loss permille (>1000) fails atomically without mutating state.
+        let err = coupler
+            .on_network_path_event(NetworkPathEvent::lan(1500, 1))
+            .unwrap_err();
+        assert!(matches!(err, AudioError::Opus(_)));
+        assert_eq!(coupler.state_snapshot(), wan_state);
+        assert_eq!(coupler.transitions(), 1);
+
+        // Clean transition back to LAN with 0 loss -> 5 ms, no LBRR, 0..4 ms jitter.
+        let lan_state = coupler
+            .on_network_path_event(NetworkPathEvent::lan(0, 1))
+            .expect("switch back to lan");
+        assert_eq!(lan_state.frame_duration, AudioFrameDuration::Ms5);
+        assert!(!lan_state.inband_fec_active);
+        assert_eq!(lan_state.effective_loss_permille, 0);
+        assert_eq!(lan_state.jitter_min_ms, 0.0);
+        assert_eq!(lan_state.jitter_max_ms, 4.0);
+        assert_eq!(lan_state.red_count, 0);
+        assert_eq!(coupler.transitions(), 2);
+    }
+
+    #[test]
+    fn packetizer_clears_history_defensively_on_oversized_synthetic_frame() {
+        let mut packetizer = AudioPacketizer::new(2);
+        let flags = build_audio_codec_flags(AudioFrameDuration::Ms10, false, true, true);
+        let mut wire = [0u8; 1408];
+
+        let f0 = [0x11u8; 64];
+        let n0 = packetizer.packetize(10_000, flags, &f0, &mut wire).expect("f0");
+        let p0 = unpack_audio_packet(&wire[..n0]).expect("unpack f0");
+        assert_eq!(p0.header.frame_seq, 0);
+        assert_eq!(p0.redundant_count(), 0);
+
+        // Oversized synthetic frame (> MAX_SINGLE_CODED_FRAME_BYTES = 640B) fits in wire packet
+        // but cannot be cached in redundancy history -> MUST clear history defensively.
+        let oversized = [0x22u8; MAX_SINGLE_CODED_FRAME_BYTES + 32];
+        let n1 = packetizer
+            .packetize(20_000, flags, &oversized, &mut wire)
+            .expect("oversized f1");
+        let p1 = unpack_audio_packet(&wire[..n1]).expect("unpack f1");
+        assert_eq!(p1.header.frame_seq, 1);
+        assert_eq!(p1.redundant_count(), 1);
+        assert_eq!(p1.redundant_frame(0), Some(f0.as_slice()));
+
+        // Next normal frame (seq=2) must NOT mislabel stale f0 as seq-1 (f1)!
+        let f2 = [0x33u8; 64];
+        let n2 = packetizer.packetize(30_000, flags, &f2, &mut wire).expect("f2");
+        let p2 = unpack_audio_packet(&wire[..n2]).expect("unpack f2");
+        assert_eq!(p2.header.frame_seq, 2);
+        assert_eq!(
+            p2.redundant_count(),
+            0,
+            "history must be cleared defensively after oversized synthetic frame"
+        );
     }
 }

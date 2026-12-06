@@ -374,37 +374,48 @@ impl<E: HardwareVideoEncoder> EncodePipelineScheduler<E> {
 
     /// Dynamically switches between `PathProfile::Lan` and `PathProfile::WanP2p`,
     /// adjusting VBV / `max_frame_bytes`, GDR sweep cadence, and LTR activation live.
+    ///
+    /// Strictly atomic: `self.config.path_profile`, GDR, LTR, and `validated_plan` are
+    /// mutated ONLY after both `encoder.switch_path_profile` and `encoder.reconfigure_bitrate`
+    /// succeed. On `reconfigure_bitrate` failure, the encoder is rolled back to the prior profile.
     pub fn switch_path_profile(&mut self, profile: PathProfile) -> Result<(), MediaError> {
-        self.encoder.switch_path_profile(profile)?;
-        self.config.path_profile = profile;
+        let prev_profile = self.config.path_profile;
+        let mut candidate_config = self.config.clone();
+        candidate_config.path_profile = profile;
+        let candidate_plan = validate_low_latency_config(&candidate_config)?;
 
         let (max_frame_bytes, gdr_cycle, enable_ltr) = match profile {
             PathProfile::Lan { .. } => (
                 None,
                 DEFAULT_GDR_CYCLE_FRAMES_LAN,
-                self.config.enable_ltr,
+                candidate_config.enable_ltr,
             ),
             PathProfile::WanP2p {
                 enable_ltr_frames, ..
             } => (
                 Some(compute_wan_max_frame_bytes(
-                    self.config.bitrate_kbps,
-                    self.config.fps,
+                    candidate_config.bitrate_kbps,
+                    candidate_config.fps,
                 )),
                 DEFAULT_GDR_CYCLE_FRAMES_WAN,
                 enable_ltr_frames,
             ),
         };
 
-        self.encoder.reconfigure_bitrate(
-            self.config.bitrate_kbps,
-            self.config.max_bitrate_kbps,
+        self.encoder.switch_path_profile(profile)?;
+        if let Err(err) = self.encoder.reconfigure_bitrate(
+            candidate_config.bitrate_kbps,
+            candidate_config.max_bitrate_kbps,
             max_frame_bytes,
-        )?;
+        ) {
+            let _ = self.encoder.switch_path_profile(prev_profile);
+            return Err(err);
+        }
 
+        self.config.path_profile = profile;
         self.gdr_wave.set_cycle_frames(gdr_cycle);
         self.ltr.set_enabled(enable_ltr);
-        self.validated_plan = validate_low_latency_config(&self.config)?;
+        self.validated_plan = candidate_plan;
         Ok(())
     }
 
@@ -420,6 +431,11 @@ impl<E: HardwareVideoEncoder> EncodePipelineScheduler<E> {
             )));
         }
 
+        let mut candidate_config = self.config.clone();
+        candidate_config.bitrate_kbps = target_kbps;
+        candidate_config.max_bitrate_kbps = max_kbps;
+        let candidate_plan = validate_low_latency_config(&candidate_config)?;
+
         let max_frame_bytes = match self.config.path_profile {
             PathProfile::Lan { .. } => None,
             PathProfile::WanP2p { .. } => {
@@ -431,7 +447,7 @@ impl<E: HardwareVideoEncoder> EncodePipelineScheduler<E> {
             .reconfigure_bitrate(target_kbps, max_kbps, max_frame_bytes)?;
         self.config.bitrate_kbps = target_kbps;
         self.config.max_bitrate_kbps = max_kbps;
-        self.validated_plan = validate_low_latency_config(&self.config)?;
+        self.validated_plan = candidate_plan;
         Ok(())
     }
 

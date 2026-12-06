@@ -168,7 +168,7 @@ pub fn verify_incoming_punch_probe(
 }
 
 #[inline]
-fn tier_hint_for_path(path: NetPathType) -> u8 {
+pub(crate) fn tier_hint_for_path(path: NetPathType) -> u8 {
     match path {
         NetPathType::LanDirect => PUNCH_TIER_LAN,
         NetPathType::WanIpv6Direct => PUNCH_TIER_IPV6,
@@ -180,7 +180,7 @@ fn tier_hint_for_path(path: NetPathType) -> u8 {
 }
 
 #[inline]
-fn path_for_candidate_kind(kind: CandidateKind) -> NetPathType {
+pub(crate) fn path_for_candidate_kind(kind: CandidateKind) -> NetPathType {
     match kind {
         CandidateKind::HostLan => NetPathType::LanDirect,
         CandidateKind::Ipv6Global => NetPathType::WanIpv6Direct,
@@ -191,15 +191,49 @@ fn path_for_candidate_kind(kind: CandidateKind) -> NetPathType {
 }
 
 #[inline]
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[inline]
-fn elapsed_us32(origin: Instant) -> u32 {
+pub(crate) fn elapsed_us32(origin: Instant) -> u32 {
     origin.elapsed().as_micros() as u32
+}
+
+/// Waits until `punch_start_unix_ms` with sub-millisecond alignment (`< 10 ms` spec target),
+/// bounded strictly by a monotonic deadline so wall-clock jumps can never hang the spin loop.
+pub(crate) async fn wait_for_sync_window_until(
+    punch_start_unix_ms: u64,
+    overall_deadline: tokio::time::Instant,
+) {
+    if punch_start_unix_ms == 0 {
+        return;
+    }
+    let now_ms = now_unix_ms();
+    if punch_start_unix_ms <= now_ms {
+        return;
+    }
+    let mono_now = tokio::time::Instant::now();
+    let remaining_budget = overall_deadline
+        .saturating_duration_since(mono_now)
+        .as_millis() as u64;
+    // Never spend more than half the total waterfall budget waiting for a sync timestamp.
+    let wait_ms = (punch_start_unix_ms - now_ms).min(remaining_budget / 2);
+    if wait_ms == 0 {
+        return;
+    }
+    let mono_deadline = (mono_now + Duration::from_millis(wait_ms)).min(overall_deadline);
+    if wait_ms > CONE_SYNC_SPIN_THRESHOLD_MS {
+        let sleep_until =
+            (mono_deadline - Duration::from_millis(CONE_SYNC_SPIN_THRESHOLD_MS)).min(overall_deadline);
+        tokio::time::sleep_until(sleep_until).await;
+    }
+    let target_ms = now_ms.saturating_add(wait_ms);
+    while tokio::time::Instant::now() < mono_deadline && now_unix_ms() < target_ms {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Outcome metadata produced by [`ConeWaterfallConnector::connect_waterfall_on_socket`].
@@ -341,28 +375,10 @@ impl ConeWaterfallConnector {
         punch_start_unix_ms: u64,
         overall_deadline: tokio::time::Instant,
     ) {
-        if punch_start_unix_ms == 0 {
-            return;
-        }
-        let now_ms = now_unix_ms();
-        if punch_start_unix_ms <= now_ms {
-            return;
-        }
-        let remaining_budget = overall_deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .as_millis() as u64;
-        // Never spend more than half the total waterfall budget waiting for a sync timestamp.
-        let wait_ms = (punch_start_unix_ms - now_ms).min(remaining_budget / 2);
-        if wait_ms > CONE_SYNC_SPIN_THRESHOLD_MS {
-            tokio::time::sleep(Duration::from_millis(wait_ms - CONE_SYNC_SPIN_THRESHOLD_MS)).await;
-        }
-        let target_ms = now_ms + wait_ms;
-        while now_unix_ms() < target_ms {
-            tokio::task::yield_now().await;
-        }
+        wait_for_sync_window_until(punch_start_unix_ms, overall_deadline).await;
     }
 
-    async fn probe_lan_happy_eyeballs(
+    pub(crate) async fn probe_lan_happy_eyeballs(
         &self,
         socket: &UdpSocket,
         bundle: &PeerCandidateBundle,
@@ -472,7 +488,7 @@ impl ConeWaterfallConnector {
                     };
 
                     match pkt.msg_kind {
-                        PUNCH_MSG_PROBE => {
+                        PUNCH_MSG_PROBE | PUNCH_MSG_RELAY_UPGRADE => {
                             let ack = build_signed_punch_probe(
                                 &bundle.punch_key,
                                 PUNCH_MSG_ACK,
@@ -527,7 +543,7 @@ impl ConeWaterfallConnector {
         Ok((winner, rejected_forged))
     }
 
-    async fn probe_wan_cone_sync(
+    pub(crate) async fn probe_wan_cone_sync(
         &self,
         socket: &UdpSocket,
         bundle: &PeerCandidateBundle,
@@ -622,7 +638,7 @@ impl ConeWaterfallConnector {
                     };
 
                     match pkt.msg_kind {
-                        PUNCH_MSG_PROBE => {
+                        PUNCH_MSG_PROBE | PUNCH_MSG_RELAY_UPGRADE => {
                             let ack = build_signed_punch_probe(
                                 &bundle.punch_key,
                                 PUNCH_MSG_ACK,

@@ -1,0 +1,665 @@
+import 'dart:async';
+import 'dart:io' show Platform, exit;
+
+import 'package:flutter/foundation.dart';
+
+import 'ffi_bridge.dart';
+import 'hud_models.dart';
+import 'ipc_client.dart';
+
+/// Session lifecycle states for the ZeroBound client UI.
+enum SessionLifecycleState {
+  idle,
+  connecting,
+  streaming,
+  migrating,
+  disconnecting,
+}
+
+/// Android touch interaction modes matching `crates/zb-input/src/contract.rs::TouchInteractionMode`.
+enum TouchInteractionMode {
+  directTouch('直接触屏模式'),
+  trackpadPointer('触控板相对光标');
+
+  const TouchInteractionMode(this.label);
+  final String label;
+}
+
+/// Discovered host entry returned via mDNS (`_zerobound._udp.local.`) or UDP `47988`.
+class DiscoveredHost {
+  const DiscoveredHost({
+    required this.hostId,
+    required this.displayName,
+    required this.address,
+    this.port = 47990,
+    required this.osTag,
+    required this.deviceCode9,
+    this.rttHintMs = 1.2,
+    this.hasIpv6 = false,
+    this.isOnline = true,
+  });
+
+  final String hostId;
+  final String displayName;
+  final String address;
+  final int port;
+  final String osTag;
+  final int deviceCode9;
+  final double rttHintMs;
+  final bool hasIpv6;
+  final bool isOnline;
+
+  String get formattedCode {
+    final s = deviceCode9.toString().padLeft(9, '0');
+    return '${s.substring(0, 3)} ${s.substring(3, 6)} ${s.substring(6, 9)}';
+  }
+}
+
+/// Active or completed file transfer item displayed in `TransferPanel`.
+class FileTransferItem {
+  const FileTransferItem({
+    required this.transferId,
+    required this.sanitizedName,
+    required this.totalBytes,
+    required this.transferredBytes,
+    required this.speedBytesPerSec,
+    required this.isUpload,
+    required this.resumedFromBitmap,
+    required this.completed,
+    this.errorMessage,
+  });
+
+  final int transferId;
+  final String sanitizedName;
+  final int totalBytes;
+  final int transferredBytes;
+  final int speedBytesPerSec;
+  final bool isUpload;
+  final bool resumedFromBitmap;
+  final bool completed;
+  final String? errorMessage;
+
+  double get progress =>
+      totalBytes <= 0 ? 1.0 : (transferredBytes / totalBytes).clamp(0.0, 1.0);
+}
+
+/// Clipboard lazy-fetch synchronization status with loop-suppression sequence tracking.
+class ClipboardSyncState {
+  const ClipboardSyncState({
+    this.enabled = true,
+    this.lastSeq = 0,
+    this.lastFormat = 'Text/UTF-8',
+    this.lastSizeBytes = 0,
+    this.pendingLazyFetch = false,
+    this.echoSuppressedCount = 0,
+    this.imageLimitBytes = 32 * 1024 * 1024, // 32 MB per AGENTS.md §4.5
+  });
+
+  final bool enabled;
+  final int lastSeq;
+  final String lastFormat;
+  final int lastSizeBytes;
+  final bool pendingLazyFetch;
+  final int echoSuppressedCount;
+  final int imageLimitBytes;
+
+  ClipboardSyncState copyWith({
+    bool? enabled,
+    int? lastSeq,
+    String? lastFormat,
+    int? lastSizeBytes,
+    bool? pendingLazyFetch,
+    int? echoSuppressedCount,
+  }) {
+    return ClipboardSyncState(
+      enabled: enabled ?? this.enabled,
+      lastSeq: lastSeq ?? this.lastSeq,
+      lastFormat: lastFormat ?? this.lastFormat,
+      lastSizeBytes: lastSizeBytes ?? this.lastSizeBytes,
+      pendingLazyFetch: pendingLazyFetch ?? this.pendingLazyFetch,
+      echoSuppressedCount: echoSuppressedCount ?? this.echoSuppressedCount,
+    );
+  }
+}
+
+/// Central client session state machine coordinating `ZbFfiBridge`, `NativeSurfaceChannel`,
+/// 16-byte binary `LocalDaemonIpcClient`, anti-stuck-key bitset tracking, and desktop
+/// `<= 1000 ms` `exit(0)` shutdown policy.
+class SessionController extends ChangeNotifier {
+  SessionController({
+    ZbFfiBridge? ffiBridge,
+    NativeSurfaceChannel? surfaceChannel,
+  }) : _ffi = ffiBridge ?? ZbFfiBridge.open() {
+    _surfaceChannel = surfaceChannel ??
+        NativeSurfaceChannel(
+          onFocusLostReleaseKeys: releaseAllKeys,
+          onWindowClosing: () {
+            unawaited(handleDesktopWindowClose());
+          },
+        );
+  }
+
+  final ZbFfiBridge _ffi;
+  late final NativeSurfaceChannel _surfaceChannel;
+
+  SessionLifecycleState _lifecycle = SessionLifecycleState.idle;
+  int _activeSessionId = 0;
+  ZbStreamConfig _streamConfig = const ZbStreamConfig(
+    hostId: 'lan-host-01',
+    targetAddr: '127.0.0.1',
+    port: 47990,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrateKbps: 25000,
+    preferCodec: ZbCodecType.auto,
+    chroma444: false,
+    useVirtualMonitor: false,
+    audioEnabled: true,
+  );
+  ZbSessionMetrics _metrics = ZbSessionMetrics.initial(0);
+  DaemonStatusSnapshot? _localDaemonStatus;
+  bool _daemonConnected = false;
+  String? _lastError;
+
+  bool _relativePointerLocked = false;
+  bool _privacyScreenEnabled = false;
+  bool _hudVisible = Platform.isAndroid;
+  TouchInteractionMode _touchMode = TouchInteractionMode.directTouch;
+  ZbModifierMappingProfile _modifierProfile = ZbModifierMappingProfile.productivitySwap;
+  HudLayoutProfile _activeHudProfile = HudLayoutProfile.presetFpsShooter();
+  GyroAimSettings _gyroSettings = const GyroAimSettings();
+
+  final List<DiscoveredHost> _discoveredHosts = <DiscoveredHost>[];
+  final List<FileTransferItem> _transfers = <FileTransferItem>[];
+  ClipboardSyncState _clipboardState = const ClipboardSyncState();
+
+  /// Local 256-bit HID pressed-key tracker + 8-bit mouse button mask for anti-stuck-key flush.
+  final Set<int> _pressedHidKeys = <int>{};
+  final Set<int> _pressedMouseButtons = <int>{};
+
+  Timer? _metricsTimer;
+  bool _exitInProgress = false;
+  bool _disposed = false;
+  int _nextLocalSessionSeq = 1;
+  int _nextTransferSeq = 1;
+
+  SessionLifecycleState get lifecycle => _lifecycle;
+  bool get isStreaming =>
+      _lifecycle == SessionLifecycleState.streaming ||
+      _lifecycle == SessionLifecycleState.migrating;
+  int get activeSessionId => _activeSessionId;
+  ZbStreamConfig get streamConfig => _streamConfig;
+  ZbSessionMetrics get metrics => _metrics;
+  DaemonStatusSnapshot? get localDaemonStatus => _localDaemonStatus;
+  bool get daemonConnected => _daemonConnected;
+  String? get lastError => _lastError;
+
+  bool get relativePointerLocked => _relativePointerLocked;
+  bool get privacyScreenEnabled => _privacyScreenEnabled;
+  bool get hudVisible => _hudVisible;
+  TouchInteractionMode get touchMode => _touchMode;
+  ZbModifierMappingProfile get modifierProfile => _modifierProfile;
+  HudLayoutProfile get activeHudProfile => _activeHudProfile;
+  GyroAimSettings get gyroSettings => _gyroSettings;
+  List<DiscoveredHost> get discoveredHosts => List<DiscoveredHost>.unmodifiable(_discoveredHosts);
+  List<FileTransferItem> get transfers => List<FileTransferItem>.unmodifiable(_transfers);
+  ClipboardSyncState get clipboardState => _clipboardState;
+  bool get isNativeFfiLoaded => _ffi.isNativeLoaded;
+
+  /// Refreshes local host status (`device_code_9`, `current_pin`, `active_sessions`) over
+  /// strict 16-byte binary IPC (`GetStatusReq -> StatusSnapshot`).
+  Future<void> refreshLocalDaemonStatus({String? customEndpoint}) async {
+    if (Platform.isAndroid) return;
+    LocalDaemonIpcClient? client;
+    try {
+      client = await LocalDaemonIpcClient.connectDefault(customEndpoint: customEndpoint);
+      final status = await client.getStatus();
+      _localDaemonStatus = status;
+      _daemonConnected = true;
+      _lastError = null;
+    } on Object catch (err) {
+      _daemonConnected = false;
+      _lastError = '本地守护进程未连接 ($err)';
+    } finally {
+      await client?.close();
+      notifyListeners();
+    }
+  }
+
+  /// Sends 8-byte binary `StartHostCtrl` over local IPC and updates snapshot.
+  Future<void> applyLocalHostConfig(DaemonHostConfig hostConfig) async {
+    if (Platform.isAndroid) return;
+    LocalDaemonIpcClient? client;
+    try {
+      client = await LocalDaemonIpcClient.connectDefault();
+      _localDaemonStatus = await client.startHostCtrl(hostConfig);
+      _daemonConnected = true;
+      _lastError = null;
+    } on Object catch (err) {
+      _lastError = '更新被控配置失败: $err';
+    } finally {
+      await client?.close();
+      notifyListeners();
+    }
+  }
+
+  /// Responds to an incoming connection authorization prompt via 8-byte binary `SessionDecision`.
+  Future<SessionDecisionAck?> sendIncomingSessionDecision({
+    required int sessionId,
+    required bool accepted,
+    required bool enablePrivacyScreen,
+  }) async {
+    LocalDaemonIpcClient? client;
+    try {
+      client = await LocalDaemonIpcClient.connectDefault();
+      return await client.sendSessionDecision(
+        SessionDecisionPayload(
+          sessionId: sessionId,
+          accepted: accepted,
+          enablePrivacyScreen: enablePrivacyScreen,
+        ),
+      );
+    } on Object catch (err) {
+      _lastError = '发送会话授权决策失败: $err';
+      notifyListeners();
+      return null;
+    } finally {
+      await client?.close();
+    }
+  }
+
+  /// Registers or updates a LAN discovered host (from mDNS / UDP 47988 scan results).
+  void upsertDiscoveredHost(DiscoveredHost host) {
+    final idx = _discoveredHosts.indexWhere((DiscoveredHost h) => h.hostId == host.hostId);
+    if (idx >= 0) {
+      _discoveredHosts[idx] = host;
+    } else {
+      _discoveredHosts.add(host);
+    }
+    notifyListeners();
+  }
+
+  void updateStreamConfig(ZbStreamConfig next) {
+    _streamConfig = next;
+    notifyListeners();
+  }
+
+  void setModifierProfile(ZbModifierMappingProfile profile) {
+    _modifierProfile = profile;
+    notifyListeners();
+  }
+
+  void setTouchMode(TouchInteractionMode mode) {
+    _touchMode = mode;
+    notifyListeners();
+  }
+
+  void setHudVisible(bool visible) {
+    _hudVisible = visible;
+    notifyListeners();
+  }
+
+  void setActiveHudProfile(HudLayoutProfile profile) {
+    profile.validate();
+    _activeHudProfile = profile;
+    notifyListeners();
+  }
+
+  void setGyroSettings(GyroAimSettings settings) {
+    _gyroSettings = settings;
+    notifyListeners();
+  }
+
+  /// Validates a 9-digit device code (`100000000..=999999999`) with optional spaces/dashes.
+  static int? parseDeviceCode9(String raw) {
+    final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.length != 9) return null;
+    final parsed = int.tryParse(digits);
+    if (parsed == null || parsed < 100000000 || parsed > 999999999) {
+      return null;
+    }
+    return parsed;
+  }
+
+  /// Validates a 6-digit dynamic pairing PIN.
+  static bool isValidPin6(String raw) => RegExp(r'^[0-9]{6}$').hasMatch(raw.trim());
+
+  /// Initiates a zero-copy client session, binds the native rendering surface via
+  /// `com.zerobound/native_surface`, and starts wait-free metrics polling.
+  Future<bool> connectToHost({
+    required ZbStreamConfig config,
+    String? pinCode,
+  }) async {
+    if (_lifecycle == SessionLifecycleState.connecting || isStreaming) {
+      return false;
+    }
+    if (pinCode != null && pinCode.isNotEmpty && !isValidPin6(pinCode)) {
+      _lastError = '动态配对 PIN 必须为 6 位数字';
+      notifyListeners();
+      return false;
+    }
+
+    _lastError = null;
+    _streamConfig = config;
+    _lifecycle = SessionLifecycleState.connecting;
+    notifyListeners();
+
+    final sessionId = _nextLocalSessionSeq++;
+    _activeSessionId = sessionId;
+
+    final attachStatus = await _surfaceChannel.attachNativeSurface(
+      runtimeAddr: _ffi.runtimeHandleAddress,
+      sessionId: sessionId,
+      targetFps: config.fps.toDouble(),
+    );
+    if (attachStatus != ZbFfiStatus.ok && _ffi.isNativeLoaded) {
+      _lifecycle = SessionLifecycleState.idle;
+      _activeSessionId = 0;
+      _lastError = '原生零拷贝视频表面绑定失败 (status=$attachStatus)';
+      notifyListeners();
+      return false;
+    }
+
+    await _surfaceChannel.setStreamActive(true);
+    _lifecycle = SessionLifecycleState.streaming;
+    final initial = ZbSessionMetrics.initial(sessionId);
+    _metrics = ZbSessionMetrics(
+      sessionId: initial.sessionId,
+      linkBadge: _inferInitialLinkBadge(config.targetAddr),
+      rttMs: initial.rttMs,
+      pipelineLatencyMs: initial.pipelineLatencyMs,
+      fps: initial.fps,
+      bitrateKbps: initial.bitrateKbps,
+      packetLossPct: initial.packetLossPct,
+    );
+    _startMetricsPolling();
+    notifyListeners();
+    return true;
+  }
+
+  ZbLinkBadge _inferInitialLinkBadge(String targetAddr) {
+    if (targetAddr.contains(':')) {
+      return ZbLinkBadge.ipv6P2p;
+    }
+    if (targetAddr.startsWith('10.') ||
+        targetAddr.startsWith('192.168.') ||
+        targetAddr.startsWith('127.') ||
+        RegExp(r'^172\.(1[6-9]|2[0-9]|3[0-1])\.').hasMatch(targetAddr)) {
+      return ZbLinkBadge.lanDirect;
+    }
+    return ZbLinkBadge.natPunchP2p;
+  }
+
+  void _startMetricsPolling() {
+    _metricsTimer?.cancel();
+    _metricsTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      if (!isStreaming || _activeSessionId == 0) return;
+      final live = _ffi.getSessionMetrics(_activeSessionId);
+      if (live != null) {
+        _metrics = live;
+        notifyListeners();
+      }
+    });
+  }
+
+  /// Disconnects active session, releases all pressed keys (`releaseAllKeys`), detaches
+  /// the native zero-copy surface, and returns to idle state.
+  Future<void> disconnect() async {
+    if (_lifecycle == SessionLifecycleState.idle) return;
+    _lifecycle = SessionLifecycleState.disconnecting;
+    notifyListeners();
+
+    _metricsTimer?.cancel();
+    _metricsTimer = null;
+
+    releaseAllKeys();
+    await setRelativePointerLock(false);
+    await _surfaceChannel.setAndroidGyroAim(enabled: false);
+    await _surfaceChannel.detachNativeSurface();
+    await _surfaceChannel.setStreamActive(false);
+
+    if (_activeSessionId != 0) {
+      _ffi.disconnectHost(_activeSessionId);
+      _ffi.detachNativeWindow(_activeSessionId);
+    }
+
+    _activeSessionId = 0;
+    _privacyScreenEnabled = false;
+    _lifecycle = SessionLifecycleState.idle;
+    notifyListeners();
+  }
+
+  /// Toggles FPS raw relative mouse capture via native host MethodChannel.
+  Future<void> setRelativePointerLock(bool enabled) async {
+    if (_relativePointerLocked == enabled) return;
+    _relativePointerLocked = enabled;
+    await _surfaceChannel.setRelativePointerLock(enabled);
+    notifyListeners();
+  }
+
+  void togglePrivacyScreen() {
+    _privacyScreenEnabled = !_privacyScreenEnabled;
+    notifyListeners();
+  }
+
+  // --- Hot-Path Input Dispatch with Local Anti-Stuck-Key Bitset Tracking ---
+
+  void sendMouseAbs(int normX, int normY) {
+    if (!isStreaming) return;
+    _ffi.pushMouseAbs(_activeSessionId, normX, normY);
+  }
+
+  void sendMouseRel(int dx, int dy) {
+    if (!isStreaming) return;
+    _ffi.pushMouseRel(_activeSessionId, dx, dy);
+  }
+
+  void sendMouseButton(int button, bool pressed) {
+    if (!isStreaming) return;
+    if (pressed) {
+      _pressedMouseButtons.add(button);
+    } else {
+      _pressedMouseButtons.remove(button);
+    }
+    _ffi.pushMouseButton(_activeSessionId, button, pressed);
+  }
+
+  void sendKey(int hidScancode, bool pressed, {int modifiers = 0}) {
+    if (!isStreaming) return;
+    if (pressed) {
+      _pressedHidKeys.add(hidScancode);
+    } else {
+      _pressedHidKeys.remove(hidScancode);
+    }
+    _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
+  }
+
+  void sendGamepad({
+    required int slotIndex,
+    required int buttons,
+    required int lt,
+    required int rt,
+    required int lx,
+    required int ly,
+    required int rx,
+    required int ry,
+  }) {
+    if (!isStreaming) return;
+    _ffi.pushGamepad(
+      sessionId: _activeSessionId,
+      slotIndex: slotIndex,
+      buttons: buttons,
+      lt: lt,
+      rt: rt,
+      lx: lx,
+      ly: ly,
+      rx: rx,
+      ry: ry,
+    );
+  }
+
+  /// Sends `Ctrl+Alt+Del` SAS sequence or triggers remote shortcut via `0x03`/`0x04`.
+  void sendShortcutCombo(List<int> hidCodes) {
+    if (!isStreaming) return;
+    for (final code in hidCodes) {
+      sendKey(code, true);
+    }
+    for (final code in hidCodes.reversed) {
+      sendKey(code, false);
+    }
+  }
+
+  void setGyroAimActive(bool enabled) {
+    if (!Platform.isAndroid || !_gyroSettings.enabled) return;
+    unawaited(
+      _surfaceChannel.setAndroidGyroAim(
+        enabled: enabled,
+        sensitivityYaw: _gyroSettings.sensitivityYaw,
+        sensitivityPitch: _gyroSettings.sensitivityPitch,
+      ),
+    );
+  }
+
+  /// Anti-stuck-key guarantee (AGENTS.md §4.5): immediately flushes KeyUp/MouseUp for every
+  /// tracked pressed key/button upon focus loss, escape chord, or disconnect.
+  void releaseAllKeys() {
+    if (_activeSessionId != 0) {
+      for (final hid in List<int>.from(_pressedHidKeys).reversed) {
+        _ffi.pushKey(_activeSessionId, hid, false);
+      }
+      for (final btn in List<int>.from(_pressedMouseButtons)) {
+        _ffi.pushMouseButton(_activeSessionId, btn, false);
+      }
+    }
+    _pressedHidKeys.clear();
+    _pressedMouseButtons.clear();
+  }
+
+  // --- File Transfer Path Sanitization & Clipboard State ---
+
+  /// Sanitizes cross-platform filenames and blocks `../` path traversal per AGENTS.md §4.5.
+  static String sanitizeTransferFilename(String rawName) {
+    final trimmed = rawName.trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('..') ||
+        trimmed.startsWith('/') ||
+        trimmed.startsWith('\\') ||
+        RegExp(r'^[a-zA-Z]:').hasMatch(trimmed)) {
+      throw const FormatException('拦截非法路径穿越文件名');
+    }
+    final cleaned = trimmed.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_');
+    if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+      throw const FormatException('文件名清洗后为空');
+    }
+    return cleaned;
+  }
+
+  void enqueueTransfer({
+    required String rawFilename,
+    required int totalBytes,
+    required bool isUpload,
+    bool resumedFromBitmap = false,
+  }) {
+    final safeName = sanitizeTransferFilename(rawFilename);
+    final id = _nextTransferSeq++;
+    _transfers.insert(
+      0,
+      FileTransferItem(
+        transferId: id,
+        sanitizedName: safeName,
+        totalBytes: totalBytes,
+        transferredBytes: resumedFromBitmap ? (totalBytes ~/ 2) : 0,
+        speedBytesPerSec: 0,
+        isUpload: isUpload,
+        resumedFromBitmap: resumedFromBitmap,
+        completed: false,
+      ),
+    );
+    notifyListeners();
+  }
+
+  void setClipboardSyncEnabled(bool enabled) {
+    _clipboardState = _clipboardState.copyWith(enabled: enabled);
+    notifyListeners();
+  }
+
+  void recordClipboardOffer({
+    required int seq,
+    required String format,
+    required int sizeBytes,
+    required bool isImage,
+  }) {
+    if (seq <= _clipboardState.lastSeq) {
+      _clipboardState = _clipboardState.copyWith(
+        echoSuppressedCount: _clipboardState.echoSuppressedCount + 1,
+      );
+      notifyListeners();
+      return;
+    }
+    if (isImage && sizeBytes > _clipboardState.imageLimitBytes) {
+      _lastError = '剪贴板图片超过 32 MB 上限，已拦截同步';
+      notifyListeners();
+      return;
+    }
+    _clipboardState = _clipboardState.copyWith(
+      lastSeq: seq,
+      lastFormat: format,
+      lastSizeBytes: sizeBytes,
+      pendingLazyFetch: sizeBytes > 4096,
+    );
+    notifyListeners();
+  }
+
+  // --- Desktop Window-Close <= 1000 ms Exit Coordinator (AGENTS.md §1.3) ---
+
+  Future<void> handleDesktopWindowClose({int exitDeadlineMs = 1000}) async {
+    if (!Platform.isWindows && !Platform.isMacOS) return;
+    if (_exitInProgress) return;
+    _exitInProgress = true;
+
+    final clampedDeadline = exitDeadlineMs.clamp(100, 1000);
+    // Hard safety watchdog guaranteeing exit(0) <= 1000 ms under all conditions.
+    Timer(Duration(milliseconds: clampedDeadline - 80), () {
+      exit(0);
+    });
+
+    if (isStreaming) {
+      await disconnect();
+    }
+
+    LocalDaemonIpcClient? client;
+    try {
+      client = await LocalDaemonIpcClient.connectDefault()
+          .timeout(const Duration(milliseconds: 250));
+      await client
+          .sendUiDetach(exitDeadlineMs: clampedDeadline)
+          .timeout(const Duration(milliseconds: 250));
+    } on Object {
+      // Proceed to immediate process exit even if zb-agent is not running locally.
+    } finally {
+      await client?.close();
+    }
+
+    await _surfaceChannel.requestImmediateExit(exitDeadlineMs: clampedDeadline);
+    dispose();
+    exit(0);
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _metricsTimer?.cancel();
+    releaseAllKeys();
+    _surfaceChannel.dispose();
+    _ffi.dispose();
+    super.dispose();
+  }
+}
