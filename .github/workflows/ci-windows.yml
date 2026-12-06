@@ -20,6 +20,10 @@ jobs:
     name: Windows x64 MSVC, /DELAYLOAD, Native C++, IDD & Installers
     runs-on: windows-latest
     steps:
+      - name: Disable Git CRLF conversion on Windows
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
