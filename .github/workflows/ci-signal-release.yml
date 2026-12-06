@@ -1,0 +1,61 @@
+name: CI Signal Service & Distroless Release
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  MAX_IMAGE_BYTES: "20971520"
+
+jobs:
+  signal-bench-and-docker-gate:
+    name: zb-signal 100k Concurrency Gate & Distroless Image <= 20 MB
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Milestone 0 contract lock SHA256
+        run: shasum -a 256 -c .contract-lock.sha256
+
+      - name: Run zb-signal Clippy & unit/concurrency benchmark tests
+        run: |
+          cargo clippy -p zb-signal --all-targets -- -D warnings
+          cargo test -p zb-signal --release -- --nocapture
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build zb-signal Distroless Docker image
+        run: |
+          docker build \
+            -f services/zb-signal/Dockerfile \
+            -t zerobound/zb-signal:ci \
+            .
+
+      - name: Enforce Distroless Docker image size <= 20 MB gate
+        run: |
+          IMAGE_BYTES="$(docker image inspect --format='{{.Size}}' zerobound/zb-signal:ci)"
+          IMAGE_MB="$(awk "BEGIN { printf \"%.2f\", ${IMAGE_BYTES} / (1024 * 1024) }")"
+          echo "zb-signal Distroless image size: ${IMAGE_MB} MB (${IMAGE_BYTES} bytes; budget <= 20.00 MB)"
+          if (( IMAGE_BYTES > MAX_IMAGE_BYTES )); then
+            echo "ERROR: Docker image size ${IMAGE_MB} MB exceeds 20.00 MB SLA budget!" >&2
+            exit 1
+          fi

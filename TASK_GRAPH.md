@@ -1,7 +1,7 @@
 # TASK_GRAPH.md — ZeroBound（零界远程）全量任务依赖图（DAG）与验收清单
 
 > **状态图例**：`PENDING`（待执行）| `IN_PROGRESS`（执行中）| `IN_REVIEW`（审查中）| `DONE`（验收通过）| `BLOCKED`（失败/卡点暂停）  
-> **当前全局阶段**：**Milestone 3 全部验收通过（暂停于【卡点 3-M3】等待人工确认进入 Milestone 4）**
+> **当前全局阶段**：**Milestone 4 全部验收通过（暂停于【卡点 3-M4】等待最终 GA 确认）**
 
 ---
 
@@ -424,7 +424,7 @@ flowchart TD
 ### Milestone 4：SLA 审计、测试台架与全端构建打包发布
 
 #### `M4-T1` — `services/zb-signal` 容器化（`<=20MB`）、systemd/sysctl 与 10 万并发压测
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M3-T5`
 - **并行组**：`M4-G1`
 - **独占写入目录**：`services/zb-signal/Dockerfile`, `services/zb-signal/deploy/`, `services/zb-signal/benches/`
@@ -436,7 +436,7 @@ flowchart TD
   ```
 
 #### `M4-T2` — Hamming(7,4) `4x16` 微秒条码延迟台架与极限规格基准门禁
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M3-T5`
 - **并行组**：`M4-G1`
 - **独占写入目录**：`crates/zb-codec/benches/`, `crates/zb-proto/benches/`
@@ -448,7 +448,7 @@ flowchart TD
   ```
 
 #### `M4-T3` — 三端安装包、防火墙放行规则、构建脚手架、SLA 内存巡检与 CI/CD 流水线
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M3-T5`
 - **并行组**：`M4-G1`
 - **独占写入目录**：`installers/`, `scripts/`, `.github/workflows/`
@@ -460,7 +460,7 @@ flowchart TD
   ```
 
 #### `M4-T4` — GA 准出全栈回归、待机 `<=15MB / <0.1% CPU` 实测审计与无泄漏烤机门禁
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M4-T1`, `M4-T2`, `M4-T3`
 - **并行组**：`M4-G2`
 - **独占写入目录**：`crates/zb-daemon/benches/`, `crates/zb-daemon/tests/`

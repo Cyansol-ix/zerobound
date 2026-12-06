@@ -1,0 +1,67 @@
+# =============================================================================
+# ZeroBound zb-signal Production Docker Compose
+# Single 2C / 512 MiB container serving 100,000+ standby devices,
+# dual-port RFC 5780 STUN, and Tier 5 zero-decrypt micro-relay.
+# =============================================================================
+
+services:
+  zb-signal:
+    build:
+      context: ../../..
+      dockerfile: services/zb-signal/Dockerfile
+    image: zerobound/zb-signal:latest
+    container_name: zb-signal
+    restart: unless-stopped
+
+    # Resource ceiling matching AGENTS.md §2.3 (2C4G host, < 400 MB RAM for 100k standby)
+    cpus: 2.0
+    mem_limit: 512m
+    memswap_limit: 512m
+
+    # Hardened Distroless runtime constraints
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # High-concurrency file descriptor & memory lock limits
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+      memlock:
+        soft: -1
+        hard: -1
+
+    environment:
+      RUST_LOG: "${ZB_SIGNAL_LOG:-info}"
+
+    command:
+      - "--listen-ws"
+      - "0.0.0.0:8443"
+      - "--stun-bind"
+      - "0.0.0.0"
+      - "--stun-ports"
+      - "3478,3479"
+      - "--relay-udp"
+      - "0.0.0.0:47991"
+      - "--relay-ttl-secs"
+      - "${ZB_RELAY_TTL_SECS:-300}"
+      - "--relay-rate-cap"
+      - "${ZB_RELAY_RATE_CAP:-6250000}"
+
+    ports:
+      - "8443:8443/tcp"
+      - "3478:3478/udp"
+      - "3479:3479/udp"
+      - "47991:47991/udp"
+
+    stop_signal: SIGINT
+    stop_grace_period: 15s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"

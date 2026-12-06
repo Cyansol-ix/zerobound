@@ -1,0 +1,199 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="ZeroBound Remote Desktop"
+      Manufacturer="ZeroBound"
+      Version="0.1.0.0"
+      UpgradeCode="8F4B9E2A-6C3D-4B18-9A72-5E1C8D4F2091"
+      Scope="perMachine"
+      Compressed="yes"
+      InstallerVersion="500">
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+        Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="INSTALL_VIGEMBUS" Value="0" />
+    <SetProperty Id="POWERSHELLEXE" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe" Before="CostFinalize" Sequence="execute" />
+    <SetProperty Id="PNPUTILEXE" Value="[System64Folder]pnputil.exe" Before="CostFinalize" Sequence="execute" />
+    <SetProperty Id="MSIEXECEXE" Value="[System64Folder]msiexec.exe" Before="CostFinalize" Sequence="execute" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ZeroBound">
+        <Directory Id="DriversFolder" Name="drivers" />
+        <Directory Id="ScriptsFolder" Name="scripts" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="ZeroBoundDataFolder" Name="ZeroBound" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="CoreBinaries" Directory="INSTALLFOLDER">
+      <Component Id="ZbServiceComponent" Guid="1A2C4E68-9B3D-4F12-A7C5-8E0D1F2A3B4C" Bitness="always64">
+        <File
+            Id="ZbServiceExe"
+            Name="zb-service.exe"
+            Source="$(var.BinDir)\zb-service.exe"
+            KeyPath="yes" />
+        <ServiceInstall
+            Id="ZeroBoundServiceInstall"
+            Name="ZeroBoundService"
+            DisplayName="ZeroBound Remote Desktop Service"
+            Description="ZeroBound Session 0 system service for secure desktop capture, UAC injection, privacy screen watchdog, and P2P standby signaling."
+            Type="ownProcess"
+            Start="auto"
+            Account="LocalSystem"
+            ErrorControl="normal"
+            Vital="yes" />
+        <ServiceControl
+            Id="ZeroBoundServiceControl"
+            Name="ZeroBoundService"
+            Start="install"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
+      </Component>
+
+      <Component Id="ZbAgentComponent" Guid="2B3D5F79-AC4E-4023-B8D6-9F1E203B4C5D" Bitness="always64">
+        <File
+            Id="ZbAgentExe"
+            Name="zb-agent.exe"
+            Source="$(var.BinDir)\zb-agent.exe"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="ZbUiComponent" Guid="3C4E608A-BD5F-4134-C9E7-A02F314C5D6E" Bitness="always64">
+        <File
+            Id="ZbUiExe"
+            Name="zb-ui.exe"
+            Source="$(var.BinDir)\zb-ui.exe"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="ZbFfiComponent" Guid="4D5F719B-CE60-4245-DAF8-B130425D6E7F" Bitness="always64">
+        <File
+            Id="ZbFfiDll"
+            Name="zb_ffi.dll"
+            Source="$(var.BinDir)\zb_ffi.dll"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="SasPolicyRegistry" Guid="5E6082AC-DF71-4356-EB09-C241536E7F80" Bitness="always64">
+        <RegistryKey
+            Root="HKLM"
+            Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System">
+          <RegistryValue
+              Name="SoftwareSASGeneration"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="FirewallScripts" Directory="ScriptsFolder">
+      <Component Id="FirewallScriptComponent" Guid="6F7193BD-E082-4467-FC1A-D352647F8091" Bitness="always64">
+        <File
+            Id="FirewallRulesPs1"
+            Name="firewall_rules.ps1"
+            Source="firewall_rules.ps1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="IddDriverFiles" Directory="DriversFolder">
+      <Component Id="ZeroBoundIddInfComponent" Guid="7082A4CE-F193-4578-0D2B-E463758091A2" Bitness="always64">
+        <File
+            Id="ZeroBoundIddInf"
+            Name="ZeroBoundIdd.inf"
+            Source="$(var.DriverDir)\ZeroBoundIdd.inf"
+            KeyPath="yes" />
+        <File
+            Id="ZeroBoundIddDll"
+            Name="ZeroBoundIdd.dll"
+            Source="$(var.DriverDir)\ZeroBoundIdd.dll" />
+        <File
+            Id="ZeroBoundIddCat"
+            Name="ZeroBoundIdd.cat"
+            Source="$(var.DriverDir)\ZeroBoundIdd.cat" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ViGEmOptionalFiles" Directory="DriversFolder">
+      <Component Id="ViGEmMsiComponent" Guid="8193B5DF-02A4-4689-1E3C-F5748691A2B3" Bitness="always64" Condition="INSTALL_VIGEMBUS = 1">
+        <File
+            Id="ViGEmBusMsi"
+            Name="ViGEmBus_Setup_x64.msi"
+            Source="$(var.DriverDir)\ViGEmBus_Setup_x64.msi"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DataDirectoryGroup" Directory="ZeroBoundDataFolder">
+      <Component Id="ZeroBoundDataDirComponent" Guid="92A4C6E0-13B5-479A-2F4D-068597A2B3C4" Bitness="always64">
+        <CreateFolder />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="ZeroBound Core" Level="1">
+      <ComponentGroupRef Id="CoreBinaries" />
+      <ComponentGroupRef Id="FirewallScripts" />
+      <ComponentGroupRef Id="IddDriverFiles" />
+      <ComponentGroupRef Id="DataDirectoryGroup" />
+      <Feature Id="ViGEmFeature" Title="ViGEmBus Virtual Gamepad Driver" Level="2">
+        <ComponentGroupRef Id="ViGEmOptionalFiles" />
+      </Feature>
+    </Feature>
+
+    <CustomAction
+        Id="InstallIddDriver"
+        Property="PNPUTILEXE"
+        ExeCommand='/add-driver "[DriversFolder]ZeroBoundIdd.inf" /install'
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
+    <CustomAction
+        Id="UninstallIddDriver"
+        Property="PNPUTILEXE"
+        ExeCommand='/delete-driver "[DriversFolder]ZeroBoundIdd.inf" /uninstall /force'
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
+    <CustomAction
+        Id="InstallViGEmBus"
+        Property="MSIEXECEXE"
+        ExeCommand='/i "[DriversFolder]ViGEmBus_Setup_x64.msi" /qn /norestart'
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
+    <CustomAction
+        Id="InstallFirewallRules"
+        Property="POWERSHELLEXE"
+        ExeCommand='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[ScriptsFolder]firewall_rules.ps1" -Action Install -InstallDir "[INSTALLFOLDER]"'
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+
+    <CustomAction
+        Id="UninstallFirewallRules"
+        Property="POWERSHELLEXE"
+        ExeCommand='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[ScriptsFolder]firewall_rules.ps1" -Action Uninstall -InstallDir "[INSTALLFOLDER]"'
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="InstallIddDriver" After="InstallFiles" Condition="NOT Installed" />
+      <Custom Action="InstallViGEmBus" After="InstallIddDriver" Condition="NOT Installed AND INSTALL_VIGEMBUS = 1" />
+      <Custom Action="InstallFirewallRules" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="UninstallFirewallRules" Before="RemoveFiles" Condition='REMOVE="ALL"' />
+      <Custom Action="UninstallIddDriver" Before="RemoveFiles" Condition='REMOVE="ALL"' />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

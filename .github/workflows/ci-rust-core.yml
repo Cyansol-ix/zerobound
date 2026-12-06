@@ -1,0 +1,68 @@
+name: CI Rust Core
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-core-gates:
+    name: Contracts, Isolation, Tests, Clippy & DHAT Zero-Alloc Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Milestone 0 locked contracts & isolation boundaries
+        run: bash scripts/verify_contracts_and_isolation.sh
+
+      - name: Verify zb-proto no_std compilation
+        run: cargo check -p zb-proto --no-default-features
+
+      - name: Verify zb-daemon dependency isolation
+        run: |
+          tree_out="$(cargo tree -p zb-daemon --edges normal)"
+          if echo "${tree_out}" | grep -Eiq '(zb-ffi|flutter|dart|skia|impeller|webview)'; then
+            echo "zb-daemon dependency isolation violation!" >&2
+            exit 1
+          fi
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Test zb-input with hud-json feature
+        run: cargo test -p zb-input --features hud-json
+
+      - name: Test zb-ffi with frb-v2 feature
+        run: cargo test -p zb-ffi --features frb-v2
+
+      - name: Run Clippy with -D warnings across all targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run hot-path zero-heap-allocation gate (dhat)
+        run: |
+          cargo test -p zb-proto --release
+          cargo test -p zb-crypto --release
+          cargo test -p zb-net --release
+          cargo test -p zb-daemon --release
+
+      - name: Run SLA footprint script self-test
+        run: bash scripts/check_sla_footprint.sh --self-test

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.zerobound.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/ZeroBound.app/Contents/MacOS/zb-agent</string>
+        <string>--agent-mode</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>Aqua</string>
+        <string>LoginWindow</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>Nice</key>
+    <integer>0</integer>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/ZeroBound/com.zerobound.agent.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/ZeroBound/com.zerobound.agent.err.log</string>
+</dict>
+</plist>

@@ -1,0 +1,59 @@
+[Unit]
+Description=ZeroBound Signaling, Dual-Port RFC 5780 STUN & Zero-Decrypt Micro-Relay
+Documentation=https://zerobound.dev/docs/signal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zerobound
+Group=zerobound
+
+# Single binary serving WS signaling (:8443/tcp), dual-port STUN (:3478,:3479/udp),
+# and Tier 5 zero-decrypt micro-relay (:47991/udp).
+ExecStart=/usr/local/bin/zb-signal \
+    --listen-ws 0.0.0.0:8443 \
+    --stun-bind 0.0.0.0 \
+    --stun-ports 3478,3479 \
+    --relay-udp 0.0.0.0:47991 \
+    --relay-ttl-secs 300 \
+    --relay-rate-cap 6250000
+
+Environment=RUST_LOG=info
+
+# Capacity limits for 100,000+ concurrent standby WebSocket connections on 2C4G hosts.
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+LimitNPROC=65536
+TasksMax=65536
+MemoryMax=512M
+
+# Graceful drain via SIGINT (handled by tokio::signal::ctrl_c() in zb-signal).
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=2
+
+# Strict least-privilege sandboxing (no keys stored on disk, no shell access).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

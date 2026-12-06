@@ -1,0 +1,113 @@
+name: CI Windows Desktop & Drivers
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-build-and-gates:
+    name: Windows x64 MSVC, /DELAYLOAD, Native C++, IDD & Installers
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1 toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Milestone 0 contract lock SHA256
+        shell: bash
+        run: shasum -a 256 -c .contract-lock.sha256
+
+      - name: Build Windows Rust release binaries (zb-service, zb-agent, zb-ffi)
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p zb-daemon -p zb-ffi
+
+      - name: Run Clippy on Windows daemon & FFI crates
+        shell: pwsh
+        run: |
+          cargo clippy --target x86_64-pc-windows-msvc -p zb-daemon -p zb-ffi --all-targets -- -D warnings
+
+      - name: Configure and build native/windows C++20 static library
+        shell: pwsh
+        run: |
+          cmake -S native/windows -B native/windows/build -A x64
+          cmake --build native/windows/build --config Release --parallel
+
+      - name: Validate drivers/windows-idd sources and INF metadata
+        shell: pwsh
+        run: |
+          if (Test-Path "drivers/windows-idd/CMakeLists.txt") {
+            Write-Output "Detected drivers/windows-idd CMake project."
+          }
+          $infFiles = Get-ChildItem -Path "drivers/windows-idd" -Filter "*.inf" -Recurse -ErrorAction SilentlyContinue
+          if (-not $infFiles) {
+            Write-Error "Missing ZeroBoundIdd INF descriptor in drivers/windows-idd"
+            exit 1
+          }
+          Write-Output "Validated IDD INF files: $($infFiles.Name -join ', ')"
+
+      - name: Verify /DELAYLOAD import table & Windows SLA script self-test
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_sla_footprint.ps1 -SelfTest
+          powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+            "$out = & dumpbin /dependents target\x86_64-pc-windows-msvc\release\zb-service.exe | Out-String; $eager = ($out -split 'delay load dependencies:')[0]; foreach ($d in @('d3d11.dll','dxgi.dll','nvencodeapi64.dll','amfrt64.dll')) { if ($eager -match [regex]::Escape($d)) { Write-Error ('Eager import violation: ' + $d); exit 1 } }; Write-Output 'PASS: zb-service.exe has zero eager heavy GPU/codec DLL imports.'"
+
+      - name: Validate Windows firewall script & installer definitions (WiX v4 & NSIS)
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "installers/windows/firewall_rules.ps1"),
+            [ref]$null,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            Write-Error "PowerShell syntax error in firewall_rules.ps1: $errors"
+            exit 1
+          }
+          [xml](Get-Content -Raw "installers/windows/zerobound.wxs") | Out-Null
+          if (-not (Test-Path "installers/windows/zerobound.nsi")) {
+            Write-Error "Missing installers/windows/zerobound.nsi"
+            exit 1
+          }
+          Write-Output "Validated firewall_rules.ps1, zerobound.wxs, and zerobound.nsi."
+
+      - name: Verify Windows release binary footprint budget (<= 28 MB core)
+        shell: pwsh
+        run: |
+          $binDir = "target/x86_64-pc-windows-msvc/release"
+          $total = 0
+          foreach ($f in @("zb-service.exe", "zb-agent.exe", "zb_ffi.dll")) {
+            $p = Join-Path $binDir $f
+            if (Test-Path $p) {
+              $sz = (Get-Item $p).Length
+              $total += $sz
+              Write-Output ("{0}: {1:N2} MB" -f $f, ($sz / 1MB))
+            }
+          }
+          $maxBytes = 28 * 1024 * 1024
+          if ($total -gt $maxBytes) {
+            Write-Error ("Combined core Windows binaries ({0:N2} MB) exceed 28 MB budget!" -f ($total / 1MB))
+            exit 1
+          }
