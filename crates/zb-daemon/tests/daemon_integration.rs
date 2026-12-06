@@ -27,6 +27,7 @@ use zb_crypto::{
     CipherSuite, InMemoryTrustStore, LocalDeviceKeypair, NoiseHandshakeSession, NoiseIkSession,
     Spake2Pairer, Spake2PairingSession, TrustStore, TrustedPeerRecord,
 };
+#[cfg_attr(not(unix), allow(unused_imports))]
 use zb_daemon::{
     DaemonIpcServer, DaemonRole, DesktopKind, HostConfig, HostDesktopBridge, IPC_HEADER_BYTES,
     LocalIpcServer, PrivacyRestoreReason, PrivacyScreenWatchdog, PrivacyWatchdogConfig,
@@ -42,6 +43,7 @@ use zb_input::{
     WatchdogAction,
 };
 use zb_net::{ClockSyncTracker, DscpClass, MuxCryptoSession, MuxEvent, SinglePortMux};
+#[cfg_attr(not(unix), allow(unused_imports))]
 use zb_proto::{
     ArenaSlabPool, AudioPacketHeader, ChannelId, ColorSpace, ControlFrameType, ControlStreamHeader,
     DeviceCode9, DeviceId, FrameTimestamp, HardwareBackend, IPC_MAX_PAYLOAD_BYTES, IPC_VERSION,
@@ -58,6 +60,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(unix)]
+#[cfg_attr(not(unix), allow(unused_imports))]
 use zb_daemon::{extract_unix_peer_credentials, unix_ipc_roundtrip};
 
 // ============================================================================

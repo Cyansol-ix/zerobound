@@ -31,6 +31,7 @@ use zb_crypto::{
     NoiseIkSession, SessionAead, Spake2Pairer, Spake2PairingSession, TrustStore, TrustedPeerRecord,
     ZbAeadCipher,
 };
+#[cfg_attr(not(unix), allow(unused_imports))]
 use zb_daemon::{
     DaemonIpcServer, DaemonRole, DesktopKind, HostDesktopBridge, IPC_HEADER_BYTES, LocalIpcServer,
     ObservedDesktop, PRIVACY_FORCE_RESTORE_MAX_MS, PRIVACY_HEARTBEAT_TIMEOUT_MS,
@@ -71,6 +72,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(unix)]
+#[cfg_attr(not(unix), allow(unused_imports))]
 use zb_daemon::{extract_unix_peer_credentials, unix_ipc_roundtrip};
 
 const VIRTUAL_HOURS: usize = 72;
