@@ -163,16 +163,16 @@ mod win_sas {
     /// Dynamically loads `sas.dll` and invokes Windows `SendSAS(FALSE)` (requires `zb-service`
     /// running in Session 0 with `SoftwareSASGeneration` enabled).
     pub fn invoke_send_sas() -> Result<(), DaemonError> {
-        // SAFETY: `LoadLibraryA` receives a static NUL-terminated ASCII module name `"sas.dll\0"`.
-        let module = unsafe { LoadLibraryA(b"sas.dll\0".as_ptr()) };
+        // SAFETY: `LoadLibraryA` receives a static NUL-terminated ASCII module name `c"sas.dll"`.
+        let module = unsafe { LoadLibraryA(c"sas.dll".as_ptr().cast::<u8>()) };
         if module.is_null() {
             return Err(DaemonError::PrivilegeError(
                 "failed to load sas.dll for Windows SendSAS".into(),
             ));
         }
         // SAFETY: `module` is a valid non-null HMODULE returned by `LoadLibraryA`, and
-        // `"SendSAS\0"` is a valid NUL-terminated export symbol name.
-        let proc = unsafe { GetProcAddress(module, b"SendSAS\0".as_ptr()) };
+        // `c"SendSAS"` is a valid NUL-terminated export symbol name.
+        let proc = unsafe { GetProcAddress(module, c"SendSAS".as_ptr().cast::<u8>()) };
         if proc.is_null() {
             // SAFETY: `module` was returned by `LoadLibraryA` and has not yet been freed.
             unsafe {

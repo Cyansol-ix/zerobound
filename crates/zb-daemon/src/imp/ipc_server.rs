@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use zb_proto::{
     DEFAULT_MEDIA_UDP_PORT, DeviceCode9, DeviceId, IPC_MAX_PAYLOAD_BYTES, IpcMsgType,
-    MAC_IPC_SOCK_PREFIX, NetPathType, ProtoError, SliceReader, SliceWriter, ZbIpcHeader,
-    parse_ipc_header, write_ipc_frame,
+    NetPathType, ProtoError, SliceReader, SliceWriter, ZbIpcHeader, write_ipc_frame,
 };
+
+#[cfg(unix)]
+use zb_proto::{MAC_IPC_SOCK_PREFIX, parse_ipc_header};
 
 #[cfg(target_os = "windows")]
 use zb_proto::{WIN_IPC_PIPE_NAME, WIN_SVC_PIPE_NAME};
