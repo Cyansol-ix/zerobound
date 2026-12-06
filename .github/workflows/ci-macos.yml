@@ -5,6 +5,7 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,3 +64,12 @@ jobs:
 
       - name: Run macOS SLA footprint self-test
         run: bash scripts/check_sla_footprint.sh --self-test
+
+      - name: Upload macOS Universal DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerobound-macos-universal-dmg
+          path: |
+            dist/macos/ZeroBound-*-universal.dmg
+            native/macos/build/
+          if-no-files-found: error

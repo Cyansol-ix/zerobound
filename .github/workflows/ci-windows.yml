@@ -5,6 +5,7 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -111,3 +112,16 @@ jobs:
             Write-Error ("Combined core Windows binaries ({0:N2} MB) exceed 28 MB budget!" -f ($total / 1MB))
             exit 1
           }
+
+      - name: Package Windows binaries & upload GitHub Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerobound-windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/zb-service.exe
+            target/x86_64-pc-windows-msvc/release/zb-agent.exe
+            target/x86_64-pc-windows-msvc/release/zb_ffi.dll
+            native/windows/build/Release/
+            drivers/windows-idd/
+            installers/windows/
+          if-no-files-found: warn
