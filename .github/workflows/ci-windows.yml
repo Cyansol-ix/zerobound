@@ -39,7 +39,12 @@ jobs:
 
       - name: Verify Milestone 0 contract lock SHA256
         shell: bash
-        run: shasum -a 256 -c .contract-lock.sha256
+        run: |
+          if command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 -c .contract-lock.sha256
+          else
+            sha256sum -c .contract-lock.sha256
+          fi
 
       - name: Build Windows Rust release binaries (zb-service, zb-agent, zb-ffi)
         shell: pwsh
@@ -73,7 +78,8 @@ jobs:
       - name: Verify /DELAYLOAD import table & Windows SLA script self-test
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%i"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_sla_footprint.ps1 -SelfTest
           powershell -NoProfile -ExecutionPolicy Bypass -Command ^
             "$out = & dumpbin /dependents target\x86_64-pc-windows-msvc\release\zb-service.exe | Out-String; $eager = ($out -split 'delay load dependencies:')[0]; foreach ($d in @('d3d11.dll','dxgi.dll','nvencodeapi64.dll','amfrt64.dll')) { if ($eager -match [regex]::Escape($d)) { Write-Error ('Eager import violation: ' + $d); exit 1 } }; Write-Output 'PASS: zb-service.exe has zero eager heavy GPU/codec DLL imports.'"
