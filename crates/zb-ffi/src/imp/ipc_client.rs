@@ -7,7 +7,9 @@
 //! - macOS/Unix: `tokio::net::UnixStream` at `$TMPDIR/zb-agent-<uid>.sock` (custom path supported).
 //! - Windows: `tokio::net::windows::named_pipe::ClientOptions` at `\\.\pipe\zerobound-ipc-v1`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::path::Path;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zb_proto::{
