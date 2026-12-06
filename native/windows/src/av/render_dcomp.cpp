@@ -1138,7 +1138,7 @@ struct ZbWinRendererContext {
                 pp->log2_min_luma_coding_block_size_minus3 = 0;
                 pp->log2_diff_max_min_luma_coding_block_size = 3;
                 pp->log2_min_transform_block_size_minus2 = 0;
-                pp->log2_diff_max_transform_block_size = 3;
+                pp->log2_diff_max_min_transform_block_size = 3;
                 pp->max_transform_hierarchy_depth_inter = 2;
                 pp->max_transform_hierarchy_depth_intra = 2;
                 pp->IntraPicFlag = parsed_au.is_idr ? 1 : 0;
