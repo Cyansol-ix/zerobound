@@ -568,6 +568,7 @@ private:
     static HANDLE open_idd_device() noexcept {
         struct DevInfoGuard {
             HDEVINFO handle = INVALID_HANDLE_VALUE;
+            explicit DevInfoGuard(HDEVINFO h) noexcept : handle(h) {}
             ~DevInfoGuard() noexcept {
                 if (handle != INVALID_HANDLE_VALUE) {
                     SetupDiDestroyDeviceInfoList(handle);

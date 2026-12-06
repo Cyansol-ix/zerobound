@@ -201,7 +201,7 @@ ZbWinStatus zb_win_tray_create(
         return ZB_WIN_ERR_INTERNAL;
     }
 
-    ctx->icon = LoadIconW(nullptr, IDI_APPLICATION);
+    ctx->icon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
     ctx->nid.cbSize = sizeof(NOTIFYICONDATAW);
     ctx->nid.hWnd = ctx->hwnd;
     ctx->nid.uID = zb::win_tray::kTrayIconId;
