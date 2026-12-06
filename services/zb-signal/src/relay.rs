@@ -30,8 +30,14 @@ pub const MAX_RELAY_DATAGRAM_LEN: usize = OUTER_HEADER_LEN + PACKET_MAX_PAYLOAD_
 /// learned on first packet: `b"ZBRB" (4B) || session_id (4B LE) || role (1B: 0=A,1=B) || token (16B)`.
 pub const RELAY_BIND_MAGIC: &[u8; 4] = b"ZBRB";
 pub const RELAY_BIND_ACK_MAGIC: &[u8; 4] = b"ZBRA";
+/// Authenticated relay-release control frame emitted when a session upgrades 0-RTT from
+/// Tier 5 Relay back to direct P2P: `b"ZBRU" (4B) || session_id (4B LE) || role (1B) || token (16B)`.
+pub const RELAY_RELEASE_MAGIC: &[u8; 4] = b"ZBRU";
+pub const RELAY_RELEASE_ACK_MAGIC: &[u8; 4] = b"ZBRK";
 pub const RELAY_BIND_FRAME_LEN: usize = 25;
 pub const RELAY_BIND_ACK_LEN: usize = 9;
+pub const RELAY_RELEASE_FRAME_LEN: usize = 25;
+pub const RELAY_RELEASE_ACK_LEN: usize = 9;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RelayError {
@@ -129,11 +135,46 @@ impl RelayBinding {
     }
 }
 
+/// Summary returned when a Tier 5 relay binding is explicitly released (e.g. after 0-RTT
+/// Relay-to-P2P upgrade), allowing signaling to notify the counterpart owner and reclaim state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayReleaseInfo {
+    pub session_id: u32,
+    pub owner_a: DeviceId,
+    pub owner_b: DeviceId,
+    pub packets_forwarded: u64,
+    pub bytes_forwarded: u64,
+}
+
+impl RelayReleaseInfo {
+    #[inline]
+    pub fn counterpart_of(&self, requester: DeviceId) -> Option<DeviceId> {
+        if requester == self.owner_a {
+            Some(self.owner_b)
+        } else if requester == self.owner_b {
+            Some(self.owner_a)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn counterpart_for_role(&self, role: u8) -> Option<DeviceId> {
+        match role {
+            0 => Some(self.owner_b),
+            1 => Some(self.owner_a),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RelayMetrics {
     pub packets_forwarded: AtomicU64,
     pub bytes_forwarded: AtomicU64,
     pub bind_acks_sent: AtomicU64,
+    pub release_acks_sent: AtomicU64,
+    pub bindings_released_on_upgrade: AtomicU64,
     pub dropped_malformed: AtomicU64,
     pub dropped_unknown_session: AtomicU64,
     pub dropped_unauthorized: AtomicU64,
@@ -145,6 +186,7 @@ pub struct RelayMetrics {
 pub enum ForwardDecision {
     ForwardTo(SocketAddr),
     SendBindAck { to: SocketAddr, session_id: u32, role: u8 },
+    SendReleaseAck { to: SocketAddr, session_id: u32, role: u8 },
     DropMalformed,
     DropUnknownSession,
     DropUnauthorized,
@@ -190,6 +232,22 @@ pub fn encode_relay_bind_frame(session_id: u32, role: u8, bind_token: &[u8; 16])
     let mut frame = [0u8; RELAY_BIND_FRAME_LEN];
     let mut slice = &mut frame[..];
     slice.put_slice(RELAY_BIND_MAGIC);
+    slice.put_u32_le(session_id);
+    slice.put_u8(role);
+    slice.put_slice(bind_token);
+    frame
+}
+
+/// Encodes an authenticated `ZBRU` relay-release control frame sent after a 0-RTT P2P upgrade.
+#[allow(dead_code)]
+pub fn encode_relay_release_frame(
+    session_id: u32,
+    role: u8,
+    bind_token: &[u8; 16],
+) -> [u8; RELAY_RELEASE_FRAME_LEN] {
+    let mut frame = [0u8; RELAY_RELEASE_FRAME_LEN];
+    let mut slice = &mut frame[..];
+    slice.put_slice(RELAY_RELEASE_MAGIC);
     slice.put_u32_le(session_id);
     slice.put_u8(role);
     slice.put_slice(bind_token);
@@ -307,22 +365,98 @@ impl RelayTable {
         Ok(new_exp)
     }
 
+    /// Releases a relay binding only if `requester` is one of the two participating owners,
+    /// returning metadata so signaling can notify the peer counterpart and reclaim state.
+    pub fn remove_by_owner_with_info(
+        &self,
+        session_id: u32,
+        requester: DeviceId,
+    ) -> Result<Option<RelayReleaseInfo>, RelayError> {
+        let is_owner = match self.bindings.get(&session_id) {
+            Some(entry) => entry.is_owner(requester),
+            None => return Ok(None),
+        };
+        if !is_owner {
+            return Err(RelayError::Unauthorized);
+        }
+        let removed = self
+            .bindings
+            .remove_if(&session_id, |_, entry| entry.is_owner(requester));
+        if let Some((_, entry)) = removed {
+            self.metrics
+                .bindings_released_on_upgrade
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(Some(RelayReleaseInfo {
+                session_id: entry.session_id,
+                owner_a: entry.owner_a,
+                owner_b: entry.owner_b,
+                packets_forwarded: entry.packets_forwarded,
+                bytes_forwarded: entry.bytes_forwarded,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Atomically verifies `(session_id, role, bind_token)` in constant time and removes the
+    /// Tier 5 relay binding, returning [`RelayReleaseInfo`] so signaling can notify the peer.
+    ///
+    /// - Returns `Ok(None)` if no binding exists for `session_id`.
+    /// - Returns `Err(RelayError::Unauthorized)` if `role` is invalid or `bind_token` mismatches
+    ///   (without mutating or releasing the binding).
+    pub fn remove_by_bind_token_with_info(
+        &self,
+        session_id: u32,
+        role: u8,
+        bind_token: &[u8; 16],
+    ) -> Result<Option<RelayReleaseInfo>, RelayError> {
+        let authorized = match self.bindings.get(&session_id) {
+            Some(binding) => match role {
+                0 => constant_time_eq_16(&binding.bind_token_a, bind_token),
+                1 => constant_time_eq_16(&binding.bind_token_b, bind_token),
+                _ => false,
+            },
+            None => return Ok(None),
+        };
+
+        if !authorized {
+            self.metrics
+                .dropped_unauthorized
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(RelayError::Unauthorized);
+        }
+
+        let removed = self.bindings.remove_if(&session_id, |_, binding| match role {
+            0 => constant_time_eq_16(&binding.bind_token_a, bind_token),
+            1 => constant_time_eq_16(&binding.bind_token_b, bind_token),
+            _ => false,
+        });
+
+        if let Some((_, entry)) = removed {
+            self.metrics
+                .bindings_released_on_upgrade
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(Some(RelayReleaseInfo {
+                session_id: entry.session_id,
+                owner_a: entry.owner_a,
+                owner_b: entry.owner_b,
+                packets_forwarded: entry.packets_forwarded,
+                bytes_forwarded: entry.bytes_forwarded,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Releases a relay binding only if `requester` is one of the two participating owners.
+    #[allow(dead_code)]
     pub fn remove_by_owner(
         &self,
         session_id: u32,
         requester: DeviceId,
     ) -> Result<bool, RelayError> {
-        let is_owner = match self.bindings.get(&session_id) {
-            Some(entry) => entry.is_owner(requester),
-            None => return Ok(false),
-        };
-        if !is_owner {
-            return Err(RelayError::Unauthorized);
-        }
         Ok(self
-            .bindings
-            .remove_if(&session_id, |_, entry| entry.is_owner(requester))
+            .remove_by_owner_with_info(session_id, requester)?
             .is_some())
     }
 
@@ -355,6 +489,11 @@ impl RelayTable {
         // 1. Authenticated NAT endpoint bind frame (`ZBRB`).
         if packet.len() == RELAY_BIND_FRAME_LEN && &packet[0..4] == RELAY_BIND_MAGIC {
             return self.handle_bind_frame(packet, src_addr, now_ms);
+        }
+
+        // 1b. Authenticated Relay-to-P2P upgrade release frame (`ZBRU`).
+        if packet.len() == RELAY_RELEASE_FRAME_LEN && &packet[0..4] == RELAY_RELEASE_MAGIC {
+            return self.handle_release_frame(packet, src_addr);
         }
 
         // 2. Standard encrypted media/input/control datagram (`OuterHeader + Ciphertext + 16B Tag`).
@@ -467,6 +606,34 @@ impl RelayTable {
             role,
         }
     }
+
+    fn handle_release_frame(&self, packet: &[u8], src_addr: SocketAddr) -> ForwardDecision {
+        let session_id = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let role = packet[8];
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&packet[9..25]);
+
+        match self.remove_by_bind_token_with_info(session_id, role, &token) {
+            Ok(Some(_)) => {
+                self.metrics
+                    .release_acks_sent
+                    .fetch_add(1, Ordering::Relaxed);
+                ForwardDecision::SendReleaseAck {
+                    to: src_addr,
+                    session_id,
+                    role,
+                }
+            }
+            Ok(None) => {
+                self.metrics
+                    .dropped_unknown_session
+                    .fetch_add(1, Ordering::Relaxed);
+                ForwardDecision::DropUnknownSession
+            }
+            Err(RelayError::Unauthorized) => ForwardDecision::DropUnauthorized,
+            Err(_) => ForwardDecision::DropMalformed,
+        }
+    }
 }
 
 #[inline]
@@ -478,7 +645,7 @@ fn constant_time_eq_16(a: &[u8; 16], b: &[u8]) -> bool {
     for i in 0..16 {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// UDP zero-decrypt micro-relay server loop.
@@ -508,6 +675,8 @@ impl MicroRelayServer {
         let mut buf = [0u8; 2048];
         let mut ack_buf = [0u8; RELAY_BIND_ACK_LEN];
         ack_buf[0..4].copy_from_slice(RELAY_BIND_ACK_MAGIC);
+        let mut rel_ack_buf = [0u8; RELAY_RELEASE_ACK_LEN];
+        rel_ack_buf[0..4].copy_from_slice(RELAY_RELEASE_ACK_MAGIC);
 
         debug!(addr = %self.local_addr, "Tier 5 zero-decrypt micro-relay listening");
 
@@ -534,6 +703,13 @@ impl MicroRelayServer {
                                     ack_buf[8] = role;
                                     if let Err(err) = self.socket.send_to(&ack_buf, to).await {
                                         warn!(%to, error = %err, "relay bind ack send_to failed");
+                                    }
+                                }
+                                ForwardDecision::SendReleaseAck { to, session_id, role } => {
+                                    rel_ack_buf[4..8].copy_from_slice(&session_id.to_le_bytes());
+                                    rel_ack_buf[8] = role;
+                                    if let Err(err) = self.socket.send_to(&rel_ack_buf, to).await {
+                                        warn!(%to, error = %err, "relay release ack send_to failed");
                                     }
                                 }
                                 decision => {
@@ -722,6 +898,98 @@ mod tests {
         .expect("recv a");
         assert_eq!(from_a, relay_addr);
         assert_eq!(&rx_a[..na], reply.as_slice());
+
+        let _ = tx_shutdown.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn udp_zbru_release_reclaims_binding_and_rejects_bad_token() {
+        let table = Arc::new(RelayTable::new());
+        let server = MicroRelayServer::bind(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            Arc::clone(&table),
+        )
+        .expect("bind micro-relay");
+        let relay_addr = server.local_addr();
+
+        let (tx_shutdown, rx_shutdown) = watch::channel(false);
+        let handle = tokio::spawn(server.run(rx_shutdown));
+
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind a");
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind b");
+        let sid = 0x55AA_1122u32;
+
+        let alloc = table
+            .allocate(
+                sid,
+                RelayPeers {
+                    owner_a: DeviceId([0x11; 16]),
+                    owner_b: DeviceId([0x22; 16]),
+                    addr_a: Some(peer_a.local_addr().expect("addr a")),
+                    addr_b: Some(peer_b.local_addr().expect("addr b")),
+                },
+                120,
+                DEFAULT_RELAY_RATE_CAP_BYTES_PER_SEC,
+                current_unix_ms(),
+            )
+            .expect("allocate");
+        assert_eq!(table.active_session_count(), 1);
+
+        // Wrong bind_token MUST be rejected and binding MUST remain active.
+        let forged_release = encode_relay_release_frame(sid, 0, &[0xFF; 16]);
+        peer_a
+            .send_to(&forged_release, relay_addr)
+            .await
+            .expect("send forged release");
+        let mut rx = [0u8; 64];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), peer_a.recv_from(&mut rx))
+                .await
+                .is_err(),
+            "forged ZBRU must not receive ACK"
+        );
+        assert_eq!(table.active_session_count(), 1);
+
+        // Valid ZBRU release frame with authentic bind_token_a MUST reclaim binding immediately.
+        let valid_release = encode_relay_release_frame(sid, 0, &alloc.bind_token_a);
+        peer_a
+            .send_to(&valid_release, relay_addr)
+            .await
+            .expect("send valid release");
+        let (n, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_a.recv_from(&mut rx),
+        )
+        .await
+        .expect("release ack timeout")
+        .expect("release ack recv");
+        assert_eq!(from, relay_addr);
+        assert_eq!(n, RELAY_RELEASE_ACK_LEN);
+        assert_eq!(&rx[0..4], RELAY_RELEASE_ACK_MAGIC);
+        assert_eq!(u32::from_le_bytes([rx[4], rx[5], rx[6], rx[7]]), sid);
+        assert_eq!(rx[8], 0);
+        assert_eq!(table.active_session_count(), 0);
+        assert_eq!(
+            table
+                .metrics()
+                .bindings_released_on_upgrade
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // Subsequent media datagrams for the reclaimed session MUST be dropped.
+        let stale_pkt = build_encrypted_datagram(sid, 99, b"after-p2p-upgrade");
+        peer_a
+            .send_to(&stale_pkt, relay_addr)
+            .await
+            .expect("send stale");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), peer_b.recv_from(&mut rx))
+                .await
+                .is_err(),
+            "reclaimed relay binding must not forward further datagrams"
+        );
 
         let _ = tx_shutdown.send(true);
         let _ = handle.await;

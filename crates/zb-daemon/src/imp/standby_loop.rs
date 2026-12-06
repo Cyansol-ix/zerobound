@@ -6,16 +6,21 @@ use crate::contract::{
 };
 use crate::imp::desktop_bridge::HostDesktopBridge;
 use crate::imp::ipc_server::LocalIpcServer;
+use crate::imp::wol::{WolBurstReport, WolError, WolTargetEntry, WolTargetRegistry};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zb_input::{
+    FreezeFlushSummary, FreezeSubmitOutcome, FreezeTickOutcome, InputError, InputEvent,
+    InputInjector, InputWatchdog, InputWatchdogPolicy, MigrationInputFreezeBuffer,
+};
 use zb_net::{
-    DscpClass, STANDBY_HEARTBEAT_FRAME_BYTES, SinglePortMux, StandbyHeartbeatFrame,
-    StandbySignalClient,
+    DscpClass, NetworkPathEvent, STANDBY_HEARTBEAT_FRAME_BYTES, SinglePortMux,
+    StandbyHeartbeatFrame, StandbySignalClient,
 };
 use zb_proto::{
-    ArenaSlabPool, DEFAULT_MEDIA_UDP_PORT, MAX_MEDIA_UDP_PORT, ProtoError,
+    ArenaSlabPool, DEFAULT_MEDIA_UDP_PORT, DeviceId, MAX_MEDIA_UDP_PORT, PathState, ProtoError,
     SIGNAL_HEARTBEAT_INTERVAL_SEC,
 };
 
@@ -264,12 +269,137 @@ pub fn build_standby_runtime() -> Result<tokio::runtime::Runtime, DaemonError> {
         .map_err(DaemonError::Io)
 }
 
+/// Coordinates `InputWatchdog` (`300 ms` Active) and `MigrationInputFreezeBuffer` (`600 ms`
+/// 0-RTT migration hold) with zero dynamic heap allocation inside `zb-daemon`.
+#[derive(Debug, Clone)]
+pub struct HostMigrationInputGuard {
+    watchdog: InputWatchdog,
+    freeze_buffer: MigrationInputFreezeBuffer,
+    migrating_session_id: Option<u32>,
+}
+
+impl Default for HostMigrationInputGuard {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl HostMigrationInputGuard {
+    #[inline]
+    pub const fn new(now_ms: u64) -> Self {
+        Self {
+            watchdog: InputWatchdog::new(
+                InputWatchdogPolicy {
+                    active_timeout_ms: zb_input::STUCK_KEY_TIMEOUT_MS,
+                    migration_hold_ms: zb_input::MIGRATION_HOLD_MS,
+                    path_state: PathState::Active,
+                },
+                now_ms,
+            ),
+            freeze_buffer: MigrationInputFreezeBuffer::new(),
+            migrating_session_id: None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_frozen(&self) -> bool {
+        self.freeze_buffer.is_frozen()
+    }
+
+    #[inline]
+    pub const fn migrating_session_id(&self) -> Option<u32> {
+        self.migrating_session_id
+    }
+
+    #[inline]
+    pub const fn watchdog(&self) -> &InputWatchdog {
+        &self.watchdog
+    }
+
+    #[inline]
+    pub const fn freeze_buffer(&self) -> &MigrationInputFreezeBuffer {
+        &self.freeze_buffer
+    }
+
+    /// Enters the `600 ms` 0-RTT migration input protection window for `session_id`.
+    #[inline]
+    pub fn on_migration_start(&mut self, session_id: u32, path_state: PathState, now_ms: u64) {
+        self.migrating_session_id = Some(session_id);
+        self.freeze_buffer
+            .begin_freeze_with_watchdog(&mut self.watchdog, path_state, now_ms);
+    }
+
+    /// Submits an incoming [`InputEvent`] through the freeze buffer & anti-stuck-key watchdog.
+    #[inline]
+    pub fn submit_input(
+        &mut self,
+        event: InputEvent,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> Result<FreezeSubmitOutcome, InputError> {
+        let outcome = self
+            .freeze_buffer
+            .submit(event, now_ms, &mut self.watchdog, injector)?;
+        if matches!(outcome, FreezeSubmitOutcome::TimedOutReleased { .. }) {
+            self.migrating_session_id = None;
+        }
+        Ok(outcome)
+    }
+
+    /// Completes 0-RTT migration, flushing FIFO discrete keys, coalesced relative mouse deltas,
+    /// and the latest deduplicated absolute cursor position (or releasing all keys if `>= 600 ms`).
+    #[inline]
+    pub fn on_migration_complete(
+        &mut self,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> Result<FreezeFlushSummary, InputError> {
+        let summary =
+            self.freeze_buffer
+                .on_migration_complete(now_ms, &mut self.watchdog, injector)?;
+        self.migrating_session_id = None;
+        Ok(summary)
+    }
+
+    /// Reacts to a transport [`NetworkPathEvent`], completing an active 0-RTT migration freeze
+    /// only when the event matches `migrating_session_id` (preventing cross-session interference).
+    #[inline]
+    pub fn on_network_path_event(
+        &mut self,
+        event: &NetworkPathEvent,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> Result<Option<FreezeFlushSummary>, InputError> {
+        if event.is_zero_rtt_migration
+            && self.freeze_buffer.is_frozen()
+            && self
+                .migrating_session_id
+                .is_none_or(|id| id == event.session_id)
+        {
+            let summary = self.on_migration_complete(now_ms, injector)?;
+            return Ok(Some(summary));
+        }
+        Ok(None)
+    }
+
+    /// Evaluates either the `600 ms` migration freeze deadline or the `300 ms` active watchdog.
+    #[inline]
+    pub fn tick(&mut self, now_ms: u64, injector: &dyn InputInjector) -> FreezeTickOutcome {
+        let outcome = self.freeze_buffer.tick(now_ms, &mut self.watchdog, injector);
+        if matches!(outcome, FreezeTickOutcome::TimeoutReleased { .. }) {
+            self.migrating_session_id = None;
+        }
+        outcome
+    }
+}
+
 /// Pure-native standby daemon controller multiplexing:
 /// 1. Local 16B binary IPC server (`LocalIpcServer`)
 /// 2. Zero-allocation `45s` coalesced standby signaling heartbeat (`StandbySignalClient` + 8 KiB ring)
 /// 3. Single-port UDP `47990` wake listener (`SinglePortMux`)
 /// 4. Lazy 6.0 MiB `ArenaSlabPool` allocation on session start & OS reclamation 5s after standby
 /// 5. `PrivacyScreenWatchdog` hardware safety sentinel
+/// 6. `HostMigrationInputGuard` (`600 ms` 0-RTT freeze buffer) & `WolTargetRegistry` control plane
 pub struct StandbyDaemonController {
     role: DaemonRole,
     ipc_server: Arc<LocalIpcServer>,
@@ -277,6 +407,8 @@ pub struct StandbyDaemonController {
     desktop_bridge: Arc<HostDesktopBridge>,
     privacy_watchdog: Arc<PrivacyScreenWatchdog>,
     resources: Mutex<LazySessionResources>,
+    migration_input_guard: Mutex<HostMigrationInputGuard>,
+    wol_registry: WolTargetRegistry,
     udp_listen_port: u16,
     heartbeat_ticks: AtomicU64,
     wake_packets_rx: AtomicU64,
@@ -320,6 +452,8 @@ impl StandbyDaemonController {
             desktop_bridge,
             privacy_watchdog,
             resources: Mutex::new(LazySessionResources::new(reclaim_delay_ms)),
+            migration_input_guard: Mutex::new(HostMigrationInputGuard::new(0)),
+            wol_registry: WolTargetRegistry::new(),
             udp_listen_port,
             heartbeat_ticks: AtomicU64::new(0),
             wake_packets_rx: AtomicU64::new(0),
@@ -361,6 +495,103 @@ impl StandbyDaemonController {
         self.wake_packets_rx.load(Ordering::Relaxed)
     }
 
+    /// Accesses the daemon's Wake-on-LAN control-plane target registry.
+    #[inline]
+    pub fn wol_registry(&self) -> &WolTargetRegistry {
+        &self.wol_registry
+    }
+
+    /// Registers a validated offline host MAC & broadcast address for Wake-on-LAN control-plane wake.
+    pub fn register_wol_target(
+        &self,
+        device_id: DeviceId,
+        mac: [u8; 6],
+        broadcast_addr: Option<SocketAddr>,
+    ) -> Result<WolTargetEntry, WolError> {
+        self.wol_registry.register(device_id, mac, broadcast_addr)
+    }
+
+    /// Triggers a 3-packet Wake-on-LAN magic burst for a registered `device_id`.
+    pub fn trigger_wol_burst(
+        &self,
+        device_id: &DeviceId,
+        interval: Duration,
+    ) -> Result<WolBurstReport, WolError> {
+        self.wol_registry.trigger_for_device(device_id, interval)
+    }
+
+    /// Enters the `600 ms` 0-RTT migration input freeze window for `session_id`.
+    pub fn on_migration_start(&self, session_id: u32, path_state: PathState, now_ms: u64) {
+        let mut guard = self
+            .migration_input_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.on_migration_start(session_id, path_state, now_ms);
+    }
+
+    /// Submits an [`InputEvent`] through the daemon's `MigrationInputFreezeBuffer` & watchdog.
+    pub fn submit_session_input(
+        &self,
+        event: InputEvent,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> Result<FreezeSubmitOutcome, InputError> {
+        let mut guard = self
+            .migration_input_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.submit_input(event, now_ms, injector)
+    }
+
+    /// Completes 0-RTT migration, flushing buffered keys/deltas or releasing all keys on timeout.
+    pub fn on_migration_complete(
+        &self,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> Result<FreezeFlushSummary, InputError> {
+        let mut guard = self
+            .migration_input_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.on_migration_complete(now_ms, injector)
+    }
+
+    /// Applies a transport [`NetworkPathEvent`] to the daemon's 0-RTT migration input guard.
+    pub fn on_network_path_event(
+        &self,
+        event: &NetworkPathEvent,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> Result<Option<FreezeFlushSummary>, InputError> {
+        let mut guard = self
+            .migration_input_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.on_network_path_event(event, now_ms, injector)
+    }
+
+    /// Ticks the `600 ms` migration freeze deadline or `300 ms` active watchdog.
+    pub fn tick_migration_input(
+        &self,
+        now_ms: u64,
+        injector: &dyn InputInjector,
+    ) -> FreezeTickOutcome {
+        let mut guard = self
+            .migration_input_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.tick(now_ms, injector)
+    }
+
+    /// Returns `true` while 0-RTT migration input freeze protection is active.
+    pub fn is_input_migration_frozen(&self) -> bool {
+        let guard = self
+            .migration_input_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.is_frozen()
+    }
+
     /// Returns `true` if the 6.0 MiB `ArenaSlabPool` is currently mapped in memory.
     pub fn has_allocated_session_pool(&self) -> bool {
         self.resources
@@ -400,7 +631,7 @@ impl StandbyDaemonController {
     /// Lazily allocates the 6.0 MiB `ArenaSlabPool` when a streaming session begins.
     /// Returns the allocated pool size in bytes (`ArenaSlabPool::TOTAL_BYTES`).
     pub fn on_session_start(&self, _session_id: u32, _now_ms: u64) -> usize {
-        let mut res = self.resources.lock().expect("session resources lock");
+        let mut res = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         res.active_sessions = res.active_sessions.saturating_add(1);
         res.standby_entered_at_ms = None;
         if res.slab_pool.is_none() {
@@ -420,7 +651,7 @@ impl StandbyDaemonController {
     /// Marks a streaming session ended. Once active sessions reach `0`, arms the 5-second standby
     /// reclamation timer and immediately releases privacy screen if active.
     pub fn on_session_end(&self, _session_id: u32, now_ms: u64) -> u32 {
-        let mut res = self.resources.lock().expect("session resources lock");
+        let mut res = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         res.active_sessions = res.active_sessions.saturating_sub(1);
         let active = res.active_sessions;
         if active == 0 {
@@ -438,7 +669,7 @@ impl StandbyDaemonController {
     /// Drops and returns the 6.0 MiB `ArenaSlabPool` to the OS once the daemon has remained idle
     /// in standby for at least `reclaim_delay_ms` (default `5000 ms`).
     pub fn reclaim_if_idle(&self, now_ms: u64) -> bool {
-        let mut res = self.resources.lock().expect("session resources lock");
+        let mut res = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         if res.active_sessions > 0 || res.slab_pool.is_none() {
             return false;
         }
@@ -459,7 +690,7 @@ impl StandbyDaemonController {
 
     /// Immediately reclaims any idle session slab pool (used during graceful shutdown).
     pub fn force_reclaim_now(&self) -> bool {
-        let mut res = self.resources.lock().expect("session resources lock");
+        let mut res = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         if res.slab_pool.is_some() {
             res.slab_pool = None;
             res.standby_entered_at_ms = None;

@@ -1,7 +1,7 @@
 # TASK_GRAPH.md — ZeroBound（零界远程）全量任务依赖图（DAG）与验收清单
 
 > **状态图例**：`PENDING`（待执行）| `IN_PROGRESS`（执行中）| `IN_REVIEW`（审查中）| `DONE`（验收通过）| `BLOCKED`（失败/卡点暂停）  
-> **当前全局阶段**：**Milestone 2 全部验收通过（暂停于【卡点 3-M2】等待人工确认进入 Milestone 3）**
+> **当前全局阶段**：**Milestone 3 全部验收通过（暂停于【卡点 3-M3】等待人工确认进入 Milestone 4）**
 
 ---
 
@@ -359,7 +359,7 @@ flowchart TD
 ### Milestone 3：0-RTT 迁移、弱网抗损伤、虚拟屏/隐私屏、UAC 穿透与文件协同
 
 #### `M3-T1` — 0-RTT 连接迁移、30s Relay 升级、GCC-lite 拥塞控制与 `NAT-T09~T10` / `P1~P6` 矩阵
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M2-T6`
 - **并行组**：`M3-G1`
 - **独占写入目录**：`crates/zb-net/src/imp/`, `crates/zb-net/tests/`, `services/zb-signal/src/`
@@ -371,7 +371,7 @@ flowchart TD
   ```
 
 #### `M3-T2` — 多厂商硬编（AMF/VPL/MF/末级限流软编）、HDR->SDR 色调映射、TDR 自愈与热重置
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M2-T6`
 - **并行组**：`M3-G1`
 - **独占写入目录**：`crates/zb-codec/src/imp/`, `crates/zb-codec/tests/`, `native/windows/src/av/`, `native/macos/src/av/`, `native/android/src/av/`
@@ -383,7 +383,7 @@ flowchart TD
   ```
 
 #### `M3-T3` — `zb-transfer` 双向剪贴板去重同步与 `0x04` Blake3 断点续传文件引擎
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M2-T6`
 - **并行组**：`M3-G1`
 - **独占写入目录**：`crates/zb-transfer/src/imp/`, `crates/zb-transfer/tests/`
@@ -395,7 +395,7 @@ flowchart TD
   ```
 
 #### `M3-T4` — 无头虚拟屏（UMDF2 IDD + `CGVirtualDisplay`）、双层隐私屏与 `5s` 看门狗
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M2-T6`
 - **并行组**：`M3-G1`
 - **独占写入目录**：`drivers/windows-idd/`, `native/windows/src/sys/`, `native/macos/src/sys/`
@@ -407,7 +407,7 @@ flowchart TD
   ```
 
 #### `M3-T5` — Windows Session 0 UAC 穿透、`600ms` 迁移输入冻结、WOL 唤醒与 UI 联调
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **前置依赖**：`M3-T1`, `M3-T2`, `M3-T3`, `M3-T4`
 - **并行组**：`M3-G2`
 - **独占写入目录**：`crates/zb-daemon/src/imp/`, `crates/zb-daemon/tests/`, `crates/zb-input/src/imp/`, `apps/zb-ui/lib/features/`

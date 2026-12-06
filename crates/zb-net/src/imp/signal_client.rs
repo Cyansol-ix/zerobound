@@ -25,6 +25,19 @@ pub const WS_OP_EXCHANGE_CANDIDATES_REQ: u8 = 0x11;
 pub const WS_OP_EXCHANGE_CANDIDATES_RESP: u8 = 0x12;
 pub const WS_OP_FORWARD_FRAME: u8 = 0x13;
 pub const WS_OP_ACK: u8 = 0x14;
+pub const WS_OP_RELEASE_RELAY: u8 = 0x15;
+pub const WS_OP_RELAY_UPGRADED: u8 = 0x16;
+pub const WS_OP_ERR: u8 = 0x1F;
+/// Exact wire size of an authenticated binary `WS_OP_RELEASE_RELAY` frame:
+/// `header(4B) || session_id(4B) || role(1B) || new_path_tier(1B) || bind_token(16B) = 26B`.
+pub const RELEASE_RELAY_FRAME_BYTES: usize = 26;
+
+/// Magic bytes for UDP zero-decrypt micro-relay binding (`ZBRB`) and release (`ZBRU`) frames.
+pub const RELAY_UDP_BIND_MAGIC: &[u8; 4] = b"ZBRB";
+pub const RELAY_UDP_RELEASE_MAGIC: &[u8; 4] = b"ZBRU";
+pub const RELAY_UDP_RELEASE_ACK_MAGIC: &[u8; 4] = b"ZBRK";
+pub const RELAY_UDP_CTRL_FRAME_BYTES: usize = 25;
+pub const RELAY_UDP_CTRL_ACK_BYTES: usize = 9;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,6 +543,69 @@ pub fn encode_ack_frame() -> [u8; 4] {
     [m[0], m[1], SIGNAL_FRAME_VERSION, WS_OP_ACK]
 }
 
+/// Encodes an authenticated 26-byte binary `WS_OP_RELEASE_RELAY` frame:
+/// `header(4B) || session_id(4B LE) || role(1B) || new_path_tier(1B) || bind_token(16B)`.
+pub fn encode_release_relay_frame(
+    session_id: u32,
+    role: u8,
+    new_path_tier: u8,
+    bind_token: &[u8; 16],
+) -> [u8; RELEASE_RELAY_FRAME_BYTES] {
+    let mut out = [0u8; RELEASE_RELAY_FRAME_BYTES];
+    let m = SIGNAL_FRAME_MAGIC.to_le_bytes();
+    out[0] = m[0];
+    out[1] = m[1];
+    out[2] = SIGNAL_FRAME_VERSION;
+    out[3] = WS_OP_RELEASE_RELAY;
+    out[4..8].copy_from_slice(&session_id.to_le_bytes());
+    out[8] = role;
+    out[9] = new_path_tier;
+    out[10..26].copy_from_slice(bind_token);
+    out
+}
+
+/// Decodes an authenticated 26-byte `WS_OP_RELEASE_RELAY` frame into
+/// `(session_id, role, new_path_tier, bind_token)`.
+pub fn decode_release_relay_frame(raw: &[u8]) -> Result<(u32, u8, u8, [u8; 16]), NetError> {
+    let mut cur = raw;
+    check_ws_header(&mut cur, WS_OP_RELEASE_RELAY)?;
+    if cur.len() < RELEASE_RELAY_FRAME_BYTES - 4 {
+        return Err(NetError::Signaling("truncated release_relay frame".into()));
+    }
+    let session_id = cur.get_u32_le();
+    let role = cur.get_u8();
+    let new_path_tier = cur.get_u8();
+    let mut bind_token = [0u8; 16];
+    cur.copy_to_slice(&mut bind_token);
+    Ok((session_id, role, new_path_tier, bind_token))
+}
+
+/// Encodes a 25-byte zero-allocation UDP `ZBRU` authenticated relay-release control frame
+/// matching `services/zb-signal/src/relay.rs` (contains bind token only; zero media keys).
+#[inline]
+pub fn encode_udp_relay_release_frame(
+    session_id: u32,
+    role: u8,
+    bind_token: &[u8; 16],
+) -> [u8; RELAY_UDP_CTRL_FRAME_BYTES] {
+    let mut out = [0u8; RELAY_UDP_CTRL_FRAME_BYTES];
+    out[0..4].copy_from_slice(RELAY_UDP_RELEASE_MAGIC);
+    out[4..8].copy_from_slice(&session_id.to_le_bytes());
+    out[8] = role;
+    out[9..25].copy_from_slice(bind_token);
+    out
+}
+
+/// Parses a 9-byte UDP `ZBRK` relay-release acknowledgement frame into `(session_id, role)`.
+#[inline]
+pub fn decode_udp_relay_release_ack(raw: &[u8]) -> Option<(u32, u8)> {
+    if raw.len() != RELAY_UDP_CTRL_ACK_BYTES || &raw[0..4] != RELAY_UDP_RELEASE_ACK_MAGIC {
+        return None;
+    }
+    let session_id = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    Some((session_id, raw[8]))
+}
+
 // ============================================================================
 // StandbySignalClient (`SignalingTransport` + 8 KiB Zero-Alloc Heartbeat Ring)
 // ============================================================================
@@ -655,6 +731,22 @@ impl StandbySignalClient {
         self.feed_rx_bytes(&rx_raw)?;
         self.poll_rx_heartbeat()?
             .ok_or_else(|| NetError::Signaling("incomplete standby heartbeat frame".into()))
+    }
+
+    /// Notifies `zb-signal` with the authenticated `(session_id, role, bind_token)` that a
+    /// Tier 5 Relay session upgraded 0-RTT to direct P2P (`new_path_tier`) so the server can
+    /// verify ownership and immediately tear down and reclaim the Relay binding.
+    pub async fn notify_relay_released(
+        &self,
+        session_id: u32,
+        role: u8,
+        new_path_tier: u8,
+        bind_token: &[u8; 16],
+    ) -> Result<(), NetError> {
+        let req = encode_release_relay_frame(session_id, role, new_path_tier, bind_token).to_vec();
+        let resp = self.ws_roundtrip(req).await?;
+        let mut cur = resp.as_slice();
+        check_ws_header(&mut cur, WS_OP_ACK)
     }
 
     async fn ws_roundtrip(&self, outbound: Vec<u8>) -> Result<Vec<u8>, NetError> {

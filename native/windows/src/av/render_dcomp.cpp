@@ -57,25 +57,107 @@ Texture2DArray<float>  texY  : register(t0);
 Texture2DArray<float2> texUV : register(t1);
 SamplerState           samp  : register(s0);
 
+cbuffer ToneMapCb : register(b0) {
+    uint  is_hdr_pq;
+    uint  tonemap_op;      // 0 = bypass/passthrough, 1 = ACES Filmic, 2 = Extended Reinhard
+    float sdr_target_nits; // e.g. 203.0
+    float source_peak_nits;// e.g. 1000.0
+};
+
 struct PsIn {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
 };
 
+float3 PqEotfNits(float3 pq) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 e = saturate(pq);
+    float3 ep = pow(max(e, 1e-6), 1.0 / m2);
+    float3 num = max(ep - c1, 0.0);
+    float3 den = max(c2 - c3 * ep, 1e-6);
+    float3 lin = pow(num / den, 1.0 / m1);
+    return clamp(lin * 10000.0, 0.0, 10000.0);
+}
+
+float3 Bt2020ToBt709Linear(float3 rgb2020) {
+    float3 r;
+    r.x =  1.6604910 * rgb2020.x - 0.5876411 * rgb2020.y - 0.0728499 * rgb2020.z;
+    r.y = -0.1245505 * rgb2020.x + 1.1328999 * rgb2020.y - 0.0083494 * rgb2020.z;
+    r.z = -0.0181508 * rgb2020.x - 0.1005789 * rgb2020.y + 1.1187297 * rgb2020.z;
+    return max(r, 0.0);
+}
+
+float3 ToneMapAcesFilmic(float3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 ToneMapReinhard(float3 x, float white_point) {
+    float wp = max(white_point, 1.0);
+    float inv_wp2 = 1.0 / (wp * wp);
+    return saturate((x * (1.0 + x * inv_wp2)) / (1.0 + x));
+}
+
+float3 LinearToBt709Oetf(float3 lin) {
+    float3 c = saturate(lin);
+    float3 lo = 4.5 * c;
+    float3 hi = 1.099 * pow(max(c, 1e-6), 0.45) - 0.099;
+    return saturate(lerp(hi, lo, step(c, float3(0.018, 0.018, 0.018))));
+}
+
 float4 main(PsIn input) : SV_TARGET {
     float3 uvw = float3(input.uv, 0.0);
     float y    = texY.Sample(samp, uvw);
     float2 uv  = texUV.Sample(samp, uvw);
-    // BT.709 limited-range YUV -> RGB
+
     float yc = 1.16438356 * (y - 0.06274510);
     float u  = uv.x - 0.5;
     float v  = uv.y - 0.5;
+
+    if (is_hdr_pq != 0u) {
+        // BT.2020 limited-range YCbCr -> PQ RGB2020
+        float3 pq_rgb = saturate(float3(
+            yc + 1.6786741 * v,
+            yc - 0.1873261 * u - 0.6504243 * v,
+            yc + 2.1417723 * u
+        ));
+        if (tonemap_op == 0u) {
+            // Native HDR10 P010 passthrough to BT.2020 PQ swapchain
+            return float4(pq_rgb, 1.0);
+        }
+        float sdr_ref = max(sdr_target_nits, 80.0);
+        float3 lin2020 = PqEotfNits(pq_rgb) / sdr_ref;
+        float3 lin709 = Bt2020ToBt709Linear(lin2020);
+        float3 mapped = (tonemap_op == 2u)
+            ? ToneMapReinhard(lin709, max(source_peak_nits / sdr_ref, 1.0))
+            : ToneMapAcesFilmic(lin709);
+        return float4(LinearToBt709Oetf(mapped), 1.0);
+    }
+
+    // BT.709 limited-range YUV -> RGB
     float r = yc + 1.79274107 * v;
     float g = yc - 0.21324861 * u - 0.53290933 * v;
     float b = yc + 2.11240179 * u;
     return float4(saturate(float3(r, g, b)), 1.0);
 }
 )";
+
+struct alignas(16) ToneMapCbData {
+    uint32_t is_hdr_pq = 0;
+    uint32_t tonemap_op = 1;  // 0 = bypass, 1 = ACES Filmic, 2 = Reinhard
+    float sdr_target_nits = 203.0f;
+    float source_peak_nits = 1000.0f;
+};
+
+constexpr uint32_t kMaxConsecutiveTdrRebuilds = 3;
 
 struct NalSliceRange {
     uint32_t offset;
@@ -89,7 +171,264 @@ struct ParsedAccessUnit {
     bool is_idr = false;
     bool has_sps = false;
     bool has_pps = false;
+    bool sps_is_10bit = false;
+    bool sps_is_hdr_pq = false;
 };
+
+// Zero-allocation Annex-B RBSP bit reader (strips 0x00 0x00 0x03 emulation prevention bytes).
+class ZbRbspBitReader {
+public:
+    ZbRbspBitReader(const uint8_t* data, size_t len) noexcept : data_(data), len_(len) {}
+
+    bool ReadBit(uint32_t& out) noexcept {
+        if (bit_rem_ == 0) {
+            if (!LoadNextByte()) {
+                return false;
+            }
+        }
+        --bit_rem_;
+        out = (cur_byte_ >> bit_rem_) & 1u;
+        return true;
+    }
+
+    bool ReadBits(uint32_t n, uint32_t& out) noexcept {
+        out = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t b = 0;
+            if (!ReadBit(b)) {
+                return false;
+            }
+            out = (out << 1) | b;
+        }
+        return true;
+    }
+
+    bool SkipBits(uint32_t n) noexcept {
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t b = 0;
+            if (!ReadBit(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ReadUe(uint32_t& out) noexcept {
+        uint32_t leading_zeros = 0;
+        uint32_t b = 0;
+        while (ReadBit(b) && b == 0) {
+            ++leading_zeros;
+            if (leading_zeros > 31) {
+                return false;
+            }
+        }
+        if (b == 0) {
+            return false;
+        }
+        uint32_t suffix = 0;
+        if (leading_zeros > 0 && !ReadBits(leading_zeros, suffix)) {
+            return false;
+        }
+        out = ((1u << leading_zeros) - 1u) + suffix;
+        return true;
+    }
+
+    bool SkipUe() noexcept {
+        uint32_t dummy = 0;
+        return ReadUe(dummy);
+    }
+
+private:
+    bool LoadNextByte() noexcept {
+        while (pos_ < len_) {
+            const uint8_t byte = data_[pos_++];
+            if (zero_run_ >= 2 && byte == 0x03) {
+                zero_run_ = 0;
+                continue;
+            }
+            zero_run_ = (byte == 0x00) ? (zero_run_ + 1u) : 0u;
+            cur_byte_ = byte;
+            bit_rem_ = 8;
+            return true;
+        }
+        return false;
+    }
+
+    const uint8_t* data_ = nullptr;
+    size_t len_ = 0;
+    size_t pos_ = 0;
+    uint32_t zero_run_ = 0;
+    uint8_t cur_byte_ = 0;
+    uint32_t bit_rem_ = 0;
+};
+
+// Parses HEVC SPS RBSP for Main10 (general_profile_idc == 2 / bit_depth >= 10) and VUI
+// BT.2020 (colour_primaries == 9) / ST.2084 PQ (transfer_characteristics == 16).
+void ParseHevcSpsHdrMetadata(const uint8_t* nal_ptr, size_t nal_len, bool& out_is_10bit, bool& out_is_hdr_pq) noexcept {
+    if (nal_ptr == nullptr || nal_len <= 4) {
+        return;
+    }
+    // Skip 2-byte HEVC NAL unit header.
+    ZbRbspBitReader br(nal_ptr + 2, nal_len - 2);
+    uint32_t vps_id = 0, max_sub_layers_m1 = 0, temporal_nesting = 0;
+    if (!br.ReadBits(4, vps_id) || !br.ReadBits(3, max_sub_layers_m1) || !br.ReadBit(temporal_nesting)) {
+        return;
+    }
+    if (max_sub_layers_m1 > 6) {
+        return;
+    }
+
+    // profile_tier_level(1, max_sub_layers_m1)
+    uint32_t prof_space = 0, tier_flag = 0, profile_idc = 0, compat_flags = 0;
+    if (!br.ReadBits(2, prof_space) || !br.ReadBit(tier_flag) || !br.ReadBits(5, profile_idc) ||
+        !br.ReadBits(32, compat_flags) || !br.SkipBits(48) || !br.SkipBits(8)) {
+        return;
+    }
+    bool is_main10 = (profile_idc == 2u) || (((compat_flags >> 29) & 1u) != 0u && profile_idc != 1u);
+
+    std::array<uint32_t, 8> sub_prof{};
+    std::array<uint32_t, 8> sub_lvl{};
+    for (uint32_t i = 0; i < max_sub_layers_m1; ++i) {
+        if (!br.ReadBit(sub_prof[i]) || !br.ReadBit(sub_lvl[i])) {
+            return;
+        }
+    }
+    if (max_sub_layers_m1 > 0) {
+        if (!br.SkipBits(2u * (8u - max_sub_layers_m1))) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < max_sub_layers_m1; ++i) {
+        if (sub_prof[i] != 0 && !br.SkipBits(88)) {
+            return;
+        }
+        if (sub_lvl[i] != 0 && !br.SkipBits(8)) {
+            return;
+        }
+    }
+
+    uint32_t sps_id = 0, chroma_fmt = 0, pic_w = 0, pic_h = 0, conf_win = 0;
+    if (!br.ReadUe(sps_id) || !br.ReadUe(chroma_fmt)) {
+        return;
+    }
+    if (chroma_fmt == 3u && !br.SkipBits(1)) {
+        return;
+    }
+    if (!br.ReadUe(pic_w) || !br.ReadUe(pic_h) || !br.ReadBit(conf_win)) {
+        return;
+    }
+    if (conf_win != 0) {
+        if (!br.SkipUe() || !br.SkipUe() || !br.SkipUe() || !br.SkipUe()) {
+            return;
+        }
+    }
+
+    uint32_t bd_luma_m8 = 0, bd_chroma_m8 = 0;
+    if (!br.ReadUe(bd_luma_m8) || !br.ReadUe(bd_chroma_m8)) {
+        return;
+    }
+    out_is_10bit = is_main10 || (bd_luma_m8 >= 2u) || (bd_chroma_m8 >= 2u);
+    out_is_hdr_pq = out_is_10bit;
+
+    // Best-effort walk to VUI colour_primaries / transfer_characteristics (Ref ITU-T H.265 7.3.2.2.1).
+    uint32_t log2_max_poc_m4 = 0, sub_layer_ordering = 0;
+    if (!br.ReadUe(log2_max_poc_m4) || !br.ReadBit(sub_layer_ordering)) {
+        return;
+    }
+    const uint32_t start_i = sub_layer_ordering ? 0u : max_sub_layers_m1;
+    for (uint32_t i = start_i; i <= max_sub_layers_m1; ++i) {
+        if (!br.SkipUe() || !br.SkipUe() || !br.SkipUe()) {
+            return;
+        }
+    }
+    // log2_min_luma_cb..max_transform_hierarchy_depth_intra (6 ue(v)) + scaling_list_enabled_flag
+    uint32_t scaling_list_en = 0;
+    for (uint32_t k = 0; k < 6; ++k) {
+        if (!br.SkipUe()) {
+            return;
+        }
+    }
+    if (!br.ReadBit(scaling_list_en)) {
+        return;
+    }
+    if (scaling_list_en != 0) {
+        uint32_t scaling_list_present = 0;
+        if (!br.ReadBit(scaling_list_present) || scaling_list_present != 0) {
+            return;  // Custom scaling lists: keep conservative Main10 detection above.
+        }
+    }
+    uint32_t amp_en = 0, sao_en = 0, pcm_en = 0;
+    if (!br.ReadBit(amp_en) || !br.ReadBit(sao_en) || !br.ReadBit(pcm_en)) {
+        return;
+    }
+    if (pcm_en != 0) {
+        if (!br.SkipBits(8) || !br.SkipUe() || !br.SkipUe() || !br.SkipBits(1)) {
+            return;
+        }
+    }
+    uint32_t num_st_rps = 0;
+    if (!br.ReadUe(num_st_rps) || num_st_rps > 0u) {
+        // Short-term RPS arrays vary; preserve Main10 detection if present.
+        return;
+    }
+    uint32_t ltr_present = 0;
+    if (!br.ReadBit(ltr_present)) {
+        return;
+    }
+    if (ltr_present != 0) {
+        uint32_t num_ltr = 0;
+        if (!br.ReadUe(num_ltr)) {
+            return;
+        }
+        for (uint32_t i = 0; i < num_ltr; ++i) {
+            if (!br.SkipBits(log2_max_poc_m4 + 4u + 1u)) {
+                return;
+            }
+        }
+    }
+    uint32_t tmpp_en = 0, strong_intra = 0, vui_present = 0;
+    if (!br.ReadBit(tmpp_en) || !br.ReadBit(strong_intra) || !br.ReadBit(vui_present) || vui_present == 0) {
+        return;
+    }
+
+    // VUI parameters: aspect_ratio, overscan, video_signal_type
+    uint32_t ar_present = 0;
+    if (!br.ReadBit(ar_present)) {
+        return;
+    }
+    if (ar_present != 0) {
+        uint32_t ar_idc = 0;
+        if (!br.ReadBits(8, ar_idc)) {
+            return;
+        }
+        if (ar_idc == 255u && !br.SkipBits(32)) {
+            return;
+        }
+    }
+    uint32_t overscan_present = 0;
+    if (!br.ReadBit(overscan_present)) {
+        return;
+    }
+    if (overscan_present != 0 && !br.SkipBits(1)) {
+        return;
+    }
+    uint32_t video_sig_present = 0;
+    if (!br.ReadBit(video_sig_present) || video_sig_present == 0) {
+        return;
+    }
+    uint32_t vid_fmt = 0, full_rng = 0, colour_desc_present = 0;
+    if (!br.ReadBits(3, vid_fmt) || !br.ReadBit(full_rng) || !br.ReadBit(colour_desc_present) ||
+        colour_desc_present == 0) {
+        return;
+    }
+    uint32_t colour_primaries = 0, transfer_chars = 0, matrix_coeffs = 0;
+    if (!br.ReadBits(8, colour_primaries) || !br.ReadBits(8, transfer_chars) ||
+        !br.ReadBits(8, matrix_coeffs)) {
+        return;
+    }
+    // ITU-T H.273: transfer_characteristics == 16 (SMPTE ST 2084 PQ), colour_primaries == 9 (BT.2020)
+    out_is_hdr_pq = (transfer_chars == 16u) || (colour_primaries == 9u && out_is_10bit);
+}
 
 bool IsStartCode(const uint8_t* p, size_t rem, size_t& sc_len) noexcept {
     if (rem >= 3 && p[0] == 0x00 && p[1] == 0x00 && p[2] == 0x01) {
@@ -108,6 +447,8 @@ void ParseAnnexBAccessUnit(uint8_t codec, const uint8_t* data, size_t len, Parse
     out.is_idr = false;
     out.has_sps = false;
     out.has_pps = false;
+    out.sps_is_10bit = false;
+    out.sps_is_hdr_pq = false;
 
     size_t pos = 0;
     size_t current_nal_start = 0;
@@ -118,7 +459,9 @@ void ParseAnnexBAccessUnit(uint8_t codec, const uint8_t* data, size_t len, Parse
         if (!in_nal || current_nal_start + current_sc_len >= end_pos) {
             return;
         }
-        const uint8_t hdr = data[current_nal_start + current_sc_len];
+        const uint8_t* nal_ptr = data + current_nal_start + current_sc_len;
+        const size_t nal_len = end_pos - (current_nal_start + current_sc_len);
+        const uint8_t hdr = nal_ptr[0];
         bool is_vcl = false;
         uint8_t nal_type = 0;
         if (codec == ZB_WIN_CODEC_H264) {
@@ -129,7 +472,10 @@ void ParseAnnexBAccessUnit(uint8_t codec, const uint8_t* data, size_t len, Parse
             is_vcl = (nal_type >= 1 && nal_type <= 5);
         } else {
             nal_type = (hdr >> 1) & 0x3Fu;
-            if (nal_type == 33) out.has_sps = true;
+            if (nal_type == 33) {
+                out.has_sps = true;
+                ParseHevcSpsHdrMetadata(nal_ptr, nal_len, out.sps_is_10bit, out.sps_is_hdr_pq);
+            }
             if (nal_type == 34) out.has_pps = true;
             if (nal_type == 19 || nal_type == 20) out.is_idr = true;
             is_vcl = (nal_type <= 31);
@@ -162,13 +508,14 @@ void ParseAnnexBAccessUnit(uint8_t codec, const uint8_t* data, size_t len, Parse
     }
 }
 
-bool SelectDecoderProfileGuid(uint8_t codec, GUID& out_guid) noexcept {
+bool SelectDecoderProfileGuid(uint8_t codec, bool is_10bit, GUID& out_guid) noexcept {
     switch (codec) {
         case ZB_WIN_CODEC_H264:
             out_guid = D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
             return true;
         case ZB_WIN_CODEC_HEVC:
-            out_guid = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+            out_guid = is_10bit ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10
+                                : D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
             return true;
         default:
             return false;
@@ -188,6 +535,7 @@ struct ZbWinRendererContext {
     ZbComPtr<IDXGISwapChain3> swap_chain;
     HANDLE waitable_object = nullptr;
     UINT swap_chain_flags = 0;
+    DXGI_FORMAT swap_chain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
     bool tearing_supported = false;
 
     ZbComPtr<IDCompositionDevice> dcomp_device;
@@ -195,11 +543,19 @@ struct ZbWinRendererContext {
     ZbComPtr<IDCompositionVisual> video_visual;
     ZbComPtr<ID3D11RenderTargetView> backbuffer_rtv;
 
-    // Zero-copy NV12 -> RGBA shader pipeline
+    // Zero-copy NV12/P010 -> RGBA + HDR10->SDR (ACES/Reinhard) shader pipeline
     HMODULE d3dcompiler_dll = nullptr;
     ZbComPtr<ID3D11VertexShader> vs;
     ZbComPtr<ID3D11PixelShader> ps;
     ZbComPtr<ID3D11SamplerState> linear_sampler;
+    ZbComPtr<ID3D11Buffer> tonemap_cb;
+    ToneMapCbData tonemap_params{};
+    bool display_supports_hdr10 = false;
+    bool swap_chain_hdr_colorspace_active = false;
+    bool stream_is_10bit = false;
+    bool stream_is_10bit_hdr = false;
+    bool active_dec_is_10bit = false;
+    uint32_t consecutive_tdr_rebuilds = 0;
 
     // D3D11VA hardware decoder + DPB texture array (DEPTH <= 1 present queue)
     ZbComPtr<ID3D11VideoDevice> video_device;
@@ -254,6 +610,7 @@ struct ZbWinRendererContext {
     void Shutdown() noexcept {
         ReleaseDecoder();
         ReleaseBackbuffer();
+        tonemap_cb.Reset();
         linear_sampler.Reset();
         ps.Reset();
         vs.Reset();
@@ -362,7 +719,42 @@ struct ZbWinRendererContext {
         sdesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
         sdesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sdesc.MaxLOD = D3D11_FLOAT32_MAX;
-        return SUCCEEDED(device->CreateSamplerState(&sdesc, linear_sampler.Put()));
+        if (FAILED(device->CreateSamplerState(&sdesc, linear_sampler.Put()))) {
+            return false;
+        }
+
+        D3D11_BUFFER_DESC cb_desc{};
+        cb_desc.ByteWidth = sizeof(ToneMapCbData);
+        cb_desc.Usage = D3D11_USAGE_DEFAULT;
+        cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        return SUCCEEDED(device->CreateBuffer(&cb_desc, nullptr, tonemap_cb.Put()));
+    }
+
+    bool IsDeviceLost() const noexcept {
+        if (!device) {
+            return true;
+        }
+        return FAILED(device->GetDeviceRemovedReason());
+    }
+
+    ZbWinStatus RecoverFromDeviceLost() noexcept {
+        if (consecutive_tdr_rebuilds >= kMaxConsecutiveTdrRebuilds || hwnd == nullptr) {
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
+        ++consecutive_tdr_rebuilds;
+        const HWND saved_hwnd = hwnd;
+        const uint32_t saved_w = width;
+        const uint32_t saved_h = height;
+        // Phase 1 & 2: Release all dirty GPU/DComp/SwapChain/Decoder objects with zero leaks.
+        Shutdown();
+        // Phase 3: Rebuild D3D11 device, DirectComposition tree, Waitable SwapChain, and Shaders.
+        const HRESULT hr = Init(saved_hwnd, saved_w, saved_h);
+        if (FAILED(hr)) {
+            // Ensure no half-initialized COM resources remain on failed rebuild.
+            Shutdown();
+            return ZbHresultToStatus(hr);
+        }
+        return ZB_WIN_OK;
     }
 
     HRESULT Init(HWND target_hwnd, uint32_t w, uint32_t h) noexcept {
@@ -423,10 +815,35 @@ struct ZbWinRendererContext {
             }
         }
 
+        // Query output HDR10 capability (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) via IDXGIOutput6.
+        display_supports_hdr10 = false;
+        const HMONITOR target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        ZbComPtr<IDXGIOutput> cand_out;
+        for (UINT oi = 0; dxgi_adapter->EnumOutputs(oi, cand_out.Put()) != DXGI_ERROR_NOT_FOUND; ++oi) {
+            DXGI_OUTPUT_DESC odesc{};
+            const bool is_match = (SUCCEEDED(cand_out->GetDesc(&odesc)) && odesc.Monitor == target_mon) ||
+                                  (target_mon == nullptr && oi == 0);
+            if (is_match) {
+                ZbComPtr<IDXGIOutput6> out6;
+                if (SUCCEEDED(cand_out->QueryInterface(IID_PPV_ARGS(out6.Put())))) {
+                    DXGI_OUTPUT_DESC1 desc1{};
+                    if (SUCCEEDED(out6->GetDesc1(&desc1))) {
+                        display_supports_hdr10 =
+                            (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    }
+                }
+                break;
+            }
+            cand_out.Reset();
+        }
+
+        swap_chain_format =
+            display_supports_hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+
         DXGI_SWAP_CHAIN_DESC1 sc_desc{};
         sc_desc.Width = width;
         sc_desc.Height = height;
-        sc_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sc_desc.Format = swap_chain_format;
         sc_desc.SampleDesc.Count = 1;
         sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sc_desc.BufferCount = 2;
@@ -440,6 +857,14 @@ struct ZbWinRendererContext {
         ZbComPtr<IDXGISwapChain1> sc1;
         hr = dxgi_factory->CreateSwapChainForComposition(
             device.Get(), &sc_desc, nullptr, sc1.Put());
+        if (FAILED(hr) && display_supports_hdr10) {
+            // Fall back to 8-bit SDR swapchain and engage HLSL GPU HDR10->SDR tone mapping.
+            display_supports_hdr10 = false;
+            swap_chain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sc_desc.Format = swap_chain_format;
+            hr = dxgi_factory->CreateSwapChainForComposition(
+                device.Get(), &sc_desc, nullptr, sc1.Put());
+        }
         if (FAILED(hr) && tearing_supported) {
             tearing_supported = false;
             swap_chain_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -454,6 +879,17 @@ struct ZbWinRendererContext {
         hr = sc1->QueryInterface(IID_PPV_ARGS(swap_chain.Put()));
         if (FAILED(hr)) {
             return hr;
+        }
+        swap_chain_hdr_colorspace_active = false;
+        if (display_supports_hdr10) {
+            UINT cs_support = 0;
+            if (SUCCEEDED(swap_chain->CheckColorSpaceSupport(
+                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &cs_support)) &&
+                (cs_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0) {
+                (void)swap_chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            } else {
+                display_supports_hdr10 = false;
+            }
         }
         (void)swap_chain->SetMaximumFrameLatency(1);
         waitable_object = swap_chain->GetFrameLatencyWaitableObject();
@@ -489,7 +925,9 @@ struct ZbWinRendererContext {
     }
 
     ZbWinStatus EnsureDecoder(uint8_t codec, uint32_t w, uint32_t h) noexcept {
-        if (video_decoder && active_codec == codec && dec_width == w && dec_height == h) {
+        const bool want_10bit = (codec == ZB_WIN_CODEC_HEVC) && stream_is_10bit;
+        if (video_decoder && active_codec == codec && dec_width == w && dec_height == h &&
+            active_dec_is_10bit == want_10bit) {
             return ZB_WIN_OK;
         }
         ReleaseDecoder();
@@ -498,8 +936,9 @@ struct ZbWinRendererContext {
             return ZB_WIN_ERR_DECODER_UNAVAILABLE;
         }
 
+        bool dec_10bit = want_10bit;
         GUID wanted{};
-        if (!SelectDecoderProfileGuid(codec, wanted)) {
+        if (!SelectDecoderProfileGuid(codec, dec_10bit, wanted)) {
             return ZB_WIN_ERR_DECODER_UNAVAILABLE;
         }
         const UINT profile_count = video_device->GetVideoDecoderProfileCount();
@@ -511,15 +950,30 @@ struct ZbWinRendererContext {
                 break;
             }
         }
+        if (!supported && dec_10bit && codec == ZB_WIN_CODEC_HEVC) {
+            // Gracefully fall back to 8-bit Main profile if Main10 is not exposed by driver.
+            dec_10bit = false;
+            stream_is_10bit = false;
+            stream_is_10bit_hdr = false;
+            wanted = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+            for (UINT i = 0; i < profile_count; ++i) {
+                GUID p{};
+                if (SUCCEEDED(video_device->GetVideoDecoderProfile(i, &p)) && p == wanted) {
+                    supported = true;
+                    break;
+                }
+            }
+        }
         if (!supported) {
             return ZB_WIN_ERR_DECODER_UNAVAILABLE;
         }
 
+        const DXGI_FORMAT dpb_fmt = dec_10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
         D3D11_VIDEO_DECODER_DESC dec_desc{};
         dec_desc.Guid = wanted;
         dec_desc.SampleWidth = w;
         dec_desc.SampleHeight = h;
-        dec_desc.OutputFormat = DXGI_FORMAT_NV12;
+        dec_desc.OutputFormat = dpb_fmt;
 
         UINT cfg_count = 0;
         HRESULT hr = video_device->GetVideoDecoderConfigCount(&dec_desc, &cfg_count);
@@ -554,7 +1008,7 @@ struct ZbWinRendererContext {
         tdesc.Height = h;
         tdesc.MipLevels = 1;
         tdesc.ArraySize = kDpbPoolSize;
-        tdesc.Format = DXGI_FORMAT_NV12;
+        tdesc.Format = dpb_fmt;
         tdesc.SampleDesc.Count = 1;
         tdesc.Usage = D3D11_USAGE_DEFAULT;
         tdesc.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
@@ -592,7 +1046,7 @@ struct ZbWinRendererContext {
             }
 
             D3D11_SHADER_RESOURCE_VIEW_DESC ysrv{};
-            ysrv.Format = DXGI_FORMAT_R8_UNORM;
+            ysrv.Format = dec_10bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
             ysrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
             ysrv.Texture2DArray.MipLevels = 1;
             ysrv.Texture2DArray.FirstArraySlice = i;
@@ -600,7 +1054,7 @@ struct ZbWinRendererContext {
             (void)device->CreateShaderResourceView(dpb_array_tex.Get(), &ysrv, y_srvs[i].Put());
 
             D3D11_SHADER_RESOURCE_VIEW_DESC uvsrv{};
-            uvsrv.Format = DXGI_FORMAT_R8G8_UNORM;
+            uvsrv.Format = dec_10bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
             uvsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
             uvsrv.Texture2DArray.MipLevels = 1;
             uvsrv.Texture2DArray.FirstArraySlice = i;
@@ -620,6 +1074,7 @@ struct ZbWinRendererContext {
         dec_width = w;
         dec_height = h;
         dec_profile = wanted;
+        active_dec_is_10bit = dec_10bit;
         return ZB_WIN_OK;
     }
 
@@ -675,6 +1130,9 @@ struct ZbWinRendererContext {
                 std::memset(pp, 0, sizeof(*pp));
                 pp->PicWidthInMinCbsY = static_cast<USHORT>(dec_width / 8);
                 pp->PicHeightInMinCbsY = static_cast<USHORT>(dec_height / 8);
+                pp->chroma_format_idc = 1;
+                pp->bit_depth_luma_minus8 = active_dec_is_10bit ? 2 : 0;
+                pp->bit_depth_chroma_minus8 = active_dec_is_10bit ? 2 : 0;
                 pp->CurrPic.bPicEntry = static_cast<UCHAR>(dst_slot & 0x7Fu);
                 pp->sps_max_dec_pic_buffering_minus1 = 1;
                 pp->log2_min_luma_coding_block_size_minus3 = 0;
@@ -828,6 +1286,15 @@ struct ZbWinRendererContext {
             context->VSSetShader(vs.Get(), nullptr, 0);
             context->PSSetShader(ps.Get(), nullptr, 0);
 
+            if (tonemap_cb) {
+                tonemap_params.is_hdr_pq = stream_is_10bit_hdr ? 1u : 0u;
+                tonemap_params.tonemap_op =
+                    (stream_is_10bit_hdr && !swap_chain_hdr_colorspace_active) ? 1u : 0u;
+                context->UpdateSubresource(tonemap_cb.Get(), 0, nullptr, &tonemap_params, 0, 0);
+                ID3D11Buffer* cb = tonemap_cb.Get();
+                context->PSSetConstantBuffers(0, 1, &cb);
+            }
+
             ID3D11ShaderResourceView* srvs[2] = {y_srvs[slot_idx].Get(), uv_srvs[slot_idx].Get()};
             context->PSSetShaderResources(0, 2, srvs);
             ID3D11SamplerState* samp = linear_sampler.Get();
@@ -882,17 +1349,56 @@ ZbWinStatus zb_win_renderer_decode_and_present(
         return ZB_WIN_ERR_INVALID_ARG;
     }
     auto* ctx = static_cast<ZbWinRendererContext*>(handle);
+    if (!ctx->swap_chain || ctx->IsDeviceLost()) {
+        ZbWinStatus rec = ctx->RecoverFromDeviceLost();
+        if (rec != ZB_WIN_OK) {
+            return rec;
+        }
+    }
+    if (!ctx->swap_chain) {
+        return ZB_WIN_ERR_DEVICE_LOST;
+    }
+
+    // Parse Annex-B AU before EnsureDecoder so HEVC Main10 / HDR10 SPS transitions trigger
+    // P010 <-> NV12 DPB + SRV rebuild immediately before submitting the frame.
+    ParseAnnexBAccessUnit(codec, au_data, au_len, ctx->parsed_au);
+    if (ctx->parsed_au.has_sps) {
+        ctx->stream_is_10bit = (codec == ZB_WIN_CODEC_HEVC) && ctx->parsed_au.sps_is_10bit;
+        ctx->stream_is_10bit_hdr = (codec == ZB_WIN_CODEC_HEVC) && ctx->parsed_au.sps_is_hdr_pq;
+        if (ctx->display_supports_hdr10 && ctx->swap_chain) {
+            const bool want_hdr_cs = ctx->stream_is_10bit_hdr;
+            if (want_hdr_cs != ctx->swap_chain_hdr_colorspace_active) {
+                const DXGI_COLOR_SPACE_TYPE target_cs =
+                    want_hdr_cs ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                if (SUCCEEDED(ctx->swap_chain->SetColorSpace1(target_cs))) {
+                    ctx->swap_chain_hdr_colorspace_active = want_hdr_cs;
+                }
+            }
+        }
+    }
 
     ZbWinStatus dec_init = ctx->EnsureDecoder(codec, ctx->width, ctx->height);
     if (dec_init != ZB_WIN_OK) {
-        return dec_init;
+        if (dec_init == ZB_WIN_ERR_DEVICE_LOST || ctx->IsDeviceLost()) {
+            ZbWinStatus rec = ctx->RecoverFromDeviceLost();
+            if (rec == ZB_WIN_OK) {
+                dec_init = ctx->EnsureDecoder(codec, ctx->width, ctx->height);
+            }
+        }
+        if (dec_init != ZB_WIN_OK) {
+            return dec_init;
+        }
     }
 
-    ParseAnnexBAccessUnit(codec, au_data, au_len, ctx->parsed_au);
     const uint32_t slot_idx = static_cast<uint32_t>(frame_seq % kDpbPoolSize);
 
     ZbWinStatus dec_st = ctx->SubmitD3D11VaFrame(codec, au_data, au_len, frame_seq, slot_idx);
     if (dec_st != ZB_WIN_OK) {
+        if (dec_st == ZB_WIN_ERR_DEVICE_LOST || ctx->IsDeviceLost()) {
+            (void)ctx->RecoverFromDeviceLost();
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
         return dec_st;
     }
 
@@ -902,12 +1408,21 @@ ZbWinStatus zb_win_renderer_decode_and_present(
 
     ctx->RenderSlotToBackbuffer(slot_idx);
 
+    if (!ctx->swap_chain) {
+        return ZB_WIN_ERR_DEVICE_LOST;
+    }
     const UINT sync_interval = 0;
     const UINT present_flags = (allow_tearing && ctx->tearing_supported) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     HRESULT hr = ctx->swap_chain->Present(sync_interval, present_flags);
     if (FAILED(hr)) {
-        return ZbHresultToStatus(hr);
+        const ZbWinStatus pst = ZbHresultToStatus(hr);
+        if (pst == ZB_WIN_ERR_DEVICE_LOST || ctx->IsDeviceLost()) {
+            (void)ctx->RecoverFromDeviceLost();
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
+        return pst;
     }
+    ctx->consecutive_tdr_rebuilds = 0;
     return ZB_WIN_OK;
 }
 
@@ -916,6 +1431,11 @@ ZbWinStatus zb_win_renderer_resize(void* handle, uint32_t width, uint32_t height
         return ZB_WIN_ERR_INVALID_ARG;
     }
     auto* ctx = static_cast<ZbWinRendererContext*>(handle);
+    if (!ctx->swap_chain || ctx->IsDeviceLost()) {
+        ctx->width = width;
+        ctx->height = height;
+        return ctx->RecoverFromDeviceLost();
+    }
     if (ctx->width == width && ctx->height == height) {
         return ZB_WIN_OK;
     }
@@ -925,10 +1445,16 @@ ZbWinStatus zb_win_renderer_resize(void* handle, uint32_t width, uint32_t height
         2,
         width,
         height,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
+        ctx->swap_chain_format,
         ctx->swap_chain_flags);
     if (FAILED(hr)) {
-        return ZbHresultToStatus(hr);
+        const ZbWinStatus rst = ZbHresultToStatus(hr);
+        if (rst == ZB_WIN_ERR_DEVICE_LOST || ctx->IsDeviceLost()) {
+            ctx->width = width;
+            ctx->height = height;
+            return ctx->RecoverFromDeviceLost();
+        }
+        return rst;
     }
     ctx->width = width;
     ctx->height = height;

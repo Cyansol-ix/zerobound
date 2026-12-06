@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <new>
 
 namespace {
@@ -942,6 +943,562 @@ using PfnMfCreateMemoryBuffer = HRESULT(WINAPI*)(DWORD, IMFMediaBuffer**);
 using PfnMfCreateDxgiSurfaceBuffer = HRESULT(WINAPI*)(REFIID, IUnknown*, UINT, BOOL, IMFMediaBuffer**);
 
 // ============================================================================
+// AMD AMF 1.4.x Dynamic Runtime ABI Declarations (amfrt64.dll via LoadLibraryW)
+// ============================================================================
+
+using AMF_RESULT = int32_t;
+constexpr AMF_RESULT AMF_OK = 0;
+constexpr AMF_RESULT AMF_REPEAT = 24;
+constexpr AMF_RESULT AMF_NEED_MORE_INPUT = 44;
+
+constexpr uint64_t kAmfFullVersion = (1ULL << 48) | (4ULL << 32) | (30ULL << 16) | 0ULL;
+
+enum AMF_SURFACE_FORMAT : int32_t {
+    AMF_SURFACE_UNKNOWN = 0,
+    AMF_SURFACE_NV12 = 1,
+    AMF_SURFACE_BGRA = 3,
+    AMF_SURFACE_RGBA = 5,
+    AMF_SURFACE_P010 = 10,
+};
+
+enum AMF_MEMORY_TYPE : int32_t {
+    AMF_MEMORY_UNKNOWN = 0,
+    AMF_MEMORY_DX11 = 3,
+};
+
+enum AMF_DX_VERSION : int32_t {
+    AMF_DX11_0 = 110,
+    AMF_DX11_1 = 111,
+};
+
+enum AMF_VARIANT_TYPE : int32_t {
+    AMF_VARIANT_EMPTY = 0,
+    AMF_VARIANT_BOOL = 1,
+    AMF_VARIANT_INT64 = 2,
+    AMF_VARIANT_DOUBLE = 3,
+    AMF_VARIANT_RECT = 4,
+    AMF_VARIANT_SIZE = 5,
+    AMF_VARIANT_POINT = 6,
+    AMF_VARIANT_RATE = 7,
+};
+
+struct AMFSize {
+    int32_t width;
+    int32_t height;
+};
+
+struct AMFRate {
+    uint32_t num;
+    uint32_t den;
+};
+
+struct AMFRect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+struct AMFVariantStruct {
+    AMF_VARIANT_TYPE type;
+    union {
+        bool boolValue;
+        int64_t int64Value;
+        double doubleValue;
+        AMFRect rectValue;
+        AMFSize sizeValue;
+        AMFRate rateValue;
+    };
+};
+
+inline AMFVariantStruct AmfVarInt64(int64_t v) noexcept {
+    AMFVariantStruct s{};
+    s.type = AMF_VARIANT_INT64;
+    s.int64Value = v;
+    return s;
+}
+
+inline AMFVariantStruct AmfVarBool(bool v) noexcept {
+    AMFVariantStruct s{};
+    s.type = AMF_VARIANT_BOOL;
+    s.boolValue = v;
+    return s;
+}
+
+inline AMFVariantStruct AmfVarSize(int32_t w, int32_t h) noexcept {
+    AMFVariantStruct s{};
+    s.type = AMF_VARIANT_SIZE;
+    s.sizeValue = AMFSize{w, h};
+    return s;
+}
+
+inline AMFVariantStruct AmfVarRate(uint32_t num, uint32_t den) noexcept {
+    AMFVariantStruct s{};
+    s.type = AMF_VARIANT_RATE;
+    s.rateValue = AMFRate{num, den};
+    return s;
+}
+
+struct AMFGuid {
+    uint32_t data1;
+    uint16_t data2;
+    uint16_t data3;
+    uint8_t data41;
+    uint8_t data42;
+    uint8_t data43;
+    uint8_t data44;
+    uint8_t data45;
+    uint8_t data46;
+    uint8_t data47;
+    uint8_t data48;
+};
+
+constexpr AMFGuid kAmfIidBuffer = {
+    0xB04B7248, 0xB6F0, 0x4321, 0xB6, 0x91, 0xBA, 0xA4, 0x74, 0x0F, 0x9F, 0xCB
+};
+
+struct AMFInterface {
+    virtual int64_t STDMETHODCALLTYPE Acquire() = 0;
+    virtual int64_t STDMETHODCALLTYPE Release() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE QueryInterface(const AMFGuid& interfaceID, void** ppInterface) = 0;
+};
+
+struct AMFPropertyStorage : AMFInterface {
+    virtual AMF_RESULT STDMETHODCALLTYPE SetProperty(const wchar_t* name, AMFVariantStruct value) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE GetProperty(const wchar_t* name, AMFVariantStruct* pValue) const = 0;
+    virtual bool STDMETHODCALLTYPE HasProperty(const wchar_t* name) const = 0;
+    virtual size_t STDMETHODCALLTYPE GetPropertyCount() const = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE GetPropertyAt(size_t index, wchar_t* name, size_t nameSize, AMFVariantStruct* pValue) const = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Clear() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE AddTo(AMFPropertyStorage* pDest, bool overwrite, bool deep) const = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE CopyTo(AMFPropertyStorage* pDest, bool deep) const = 0;
+    virtual void STDMETHODCALLTYPE AddObserver(void* pObserver) = 0;
+    virtual void STDMETHODCALLTYPE RemoveObserver(void* pObserver) = 0;
+};
+
+struct AMFData : AMFPropertyStorage {
+    virtual AMF_MEMORY_TYPE STDMETHODCALLTYPE GetMemoryType() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Duplicate(AMF_MEMORY_TYPE type, AMFData** ppData) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Convert(AMF_MEMORY_TYPE type) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Interop(AMF_MEMORY_TYPE type) = 0;
+    virtual int32_t STDMETHODCALLTYPE GetDataType() = 0;
+    virtual bool STDMETHODCALLTYPE IsReusable() = 0;
+    virtual void STDMETHODCALLTYPE SetPts(int64_t pts) = 0;
+    virtual int64_t STDMETHODCALLTYPE GetPts() = 0;
+    virtual void STDMETHODCALLTYPE SetDuration(int64_t duration) = 0;
+    virtual int64_t STDMETHODCALLTYPE GetDuration() = 0;
+};
+
+struct AMFBuffer : AMFData {
+    virtual AMF_RESULT STDMETHODCALLTYPE SetSize(size_t newSize) = 0;
+    virtual size_t STDMETHODCALLTYPE GetSize() = 0;
+    virtual void* STDMETHODCALLTYPE GetNative() = 0;
+};
+
+struct AMFSurface : AMFData {};
+
+struct AMFComponent : AMFPropertyStorage {
+    virtual AMF_RESULT STDMETHODCALLTYPE Init(AMF_SURFACE_FORMAT format, int32_t width, int32_t height) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE ReInit(int32_t width, int32_t height) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Terminate() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Drain() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Flush() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE SubmitInput(AMFData* pData) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE QueryOutput(AMFData** ppData) = 0;
+    virtual void* STDMETHODCALLTYPE GetContext() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE SetOutputDataAllocatorCB(void* callback) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE GetCaps(void** ppCaps) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE Optimize(void* pCallback) = 0;
+};
+
+struct AMFContext : AMFPropertyStorage {
+    virtual AMF_RESULT STDMETHODCALLTYPE Terminate() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitDX9(void* pDX9Device) = 0;
+    virtual void* STDMETHODCALLTYPE GetDX9Device(AMF_DX_VERSION dxVersionRequired) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE LockDX9() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE UnlockDX9() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitDX11(void* pDX11Device, AMF_DX_VERSION dxVersionRequired) = 0;
+    virtual void* STDMETHODCALLTYPE GetDX11Device(AMF_DX_VERSION dxVersionRequired) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE LockDX11() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE UnlockDX11() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitOpenCL(void* pCommandQueue) = 0;
+    virtual void* STDMETHODCALLTYPE GetOpenCLContext() = 0;
+    virtual void* STDMETHODCALLTYPE GetOpenCLCommandQueue() = 0;
+    virtual void* STDMETHODCALLTYPE GetOpenCLDeviceID() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE GetOpenCLComputeFactory(void** ppFactory) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitOpenCLEx(void* pDevice) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE LockOpenCL() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE UnlockOpenCL() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitOpenGL(void* hOpenGLContext, void* hWindow, void* hDC) = 0;
+    virtual void* STDMETHODCALLTYPE GetOpenGLContext() = 0;
+    virtual void* STDMETHODCALLTYPE GetOpenGLDrawable() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE LockOpenGL() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE UnlockOpenGL() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitXV(void* pXVDevice) = 0;
+    virtual void* STDMETHODCALLTYPE GetXVDevice() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE LockXV() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE UnlockXV() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE InitGralloc(void* pGrallocDevice) = 0;
+    virtual void* STDMETHODCALLTYPE GetGrallocDevice() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE LockGralloc() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE UnlockGralloc() = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE AllocBuffer(AMF_MEMORY_TYPE type, size_t size, AMFBuffer** ppBuffer) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE AllocSurface(AMF_MEMORY_TYPE type, AMF_SURFACE_FORMAT format, int32_t width, int32_t height, AMFSurface** ppSurface) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE AllocAudioBuffer(AMF_MEMORY_TYPE type, int32_t format, int32_t samples, int32_t sampleRate, int32_t channels, void** ppAudioBuffer) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE CreateBufferFromHostNative(void* pHostBuffer, size_t size, AMFBuffer** ppBuffer, void* pObserver) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE CreateSurfaceFromHostNative(AMF_SURFACE_FORMAT format, int32_t width, int32_t height, int32_t hPitch, int32_t vPitch, void* pData, AMFSurface** ppSurface, void* pObserver) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE CreateSurfaceFromDX9Native(void* pDX9Surface, AMFSurface** ppSurface, void* pObserver) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE CreateSurfaceFromDX11Native(void* pDX11Surface, AMFSurface** ppSurface, void* pObserver) = 0;
+};
+
+struct AMFFactory {
+    virtual AMF_RESULT STDMETHODCALLTYPE CreateContext(AMFContext** ppContext) = 0;
+    virtual AMF_RESULT STDMETHODCALLTYPE CreateComponent(AMFContext* pContext, const wchar_t* id, AMFComponent** ppComponent) = 0;
+};
+
+using PfnAmfInit = AMF_RESULT(__cdecl*)(uint64_t version, AMFFactory** ppFactory);
+
+// ============================================================================
+// Intel oneVPL / MFX 2.x Dynamic Runtime ABI Declarations (libvpl.dll)
+// ============================================================================
+
+using mfxStatus = int32_t;
+using mfxSession = void*;
+using mfxLoader = void*;
+using mfxConfig = void*;
+using mfxSyncPoint = void*;
+using mfxHDL = void*;
+using mfxMemId = void*;
+
+constexpr mfxStatus MFX_ERR_NONE = 0;
+constexpr mfxStatus MFX_ERR_UNSUPPORTED = -3;
+constexpr mfxStatus MFX_ERR_MEMORY_ALLOC = -4;
+constexpr mfxStatus MFX_ERR_MORE_DATA = -10;
+constexpr mfxStatus MFX_ERR_DEVICE_LOST = -17;
+constexpr mfxStatus MFX_WRN_IN_EXECUTION = 1;
+constexpr mfxStatus MFX_WRN_DEVICE_BUSY = 2;
+
+constexpr uint32_t MFX_CODEC_AVC = 0x20435641u;   // 'AVC '
+constexpr uint32_t MFX_CODEC_HEVC = 0x43564548u;  // 'HEVC'
+constexpr uint32_t MFX_CODEC_AV1 = 0x20315641u;   // 'AV1 '
+constexpr uint32_t MFX_FOURCC_NV12 = 0x3231564Eu; // 'NV12'
+constexpr uint32_t MFX_FOURCC_P010 = 0x30313050u; // 'P010'
+
+constexpr uint16_t MFX_IOPATTERN_IN_VIDEO_MEMORY = 0x01;
+constexpr uint16_t MFX_CODINGOPTION_ON = 0x10;
+constexpr uint16_t MFX_CODINGOPTION_OFF = 0x20;
+constexpr uint16_t MFX_RATECONTROL_CBR = 1;
+constexpr uint16_t MFX_TARGETUSAGE_BEST_SPEED = 7;
+constexpr uint16_t MFX_CHROMAFORMAT_YUV420 = 1;
+constexpr uint16_t MFX_PICSTRUCT_PROGRESSIVE = 0x01;
+constexpr uint16_t MFX_FRAMETYPE_IDR = 0x0040;
+constexpr uint16_t MFX_FRAMETYPE_I = 0x0001;
+constexpr uint16_t MFX_FRAMETYPE_REF = 0x0020;
+constexpr uint16_t MFX_REFRESH_HORIZONTAL = 2;
+constexpr uint32_t MFX_HANDLE_D3D11_DEVICE = 3;
+constexpr uint32_t MFX_ACCEL_MODE_VIA_D3D11 = 0x0300u;
+constexpr uint32_t kMaxVplBusyRetries = 50;
+
+constexpr uint32_t MFX_EXTBUFF_CODING_OPTION2 = 0x324F4443u;  // 'CDO2'
+constexpr uint32_t MFX_EXTBUFF_CODING_OPTION3 = 0x334F4443u;  // 'CDO3'
+
+enum mfxVariantType : uint32_t {
+    MFX_VARIANT_TYPE_U32 = 5,
+};
+
+struct mfxVariant {
+    struct {
+        uint16_t Minor;
+        uint16_t Major;
+    } Version;
+    mfxVariantType Type;
+    union {
+        uint32_t U32;
+        uint64_t U64;
+        void* Ptr;
+    } Data;
+};
+
+struct mfxHDLPair {
+    mfxHDL first;
+    mfxHDL second;
+};
+
+struct mfxExtBuffer {
+    uint32_t BufferId;
+    uint32_t BufferSz;
+};
+
+struct mfxExtCodingOption2 {
+    mfxExtBuffer Header;
+    uint16_t IntRefType;
+    uint16_t IntRefCycleSize;
+    int16_t IntRefQPDelta;
+    uint32_t MaxFrameSize;
+    uint32_t MaxSliceSize;
+    uint16_t BitrateLimit;
+    uint16_t MBBRC;
+    uint16_t ExtBRC;
+    uint16_t LookAheadDepth;
+    uint16_t Trellis;
+    uint16_t RepeatPPS;
+    uint16_t BRefType;
+    uint16_t AdaptiveI;
+    uint16_t AdaptiveB;
+    uint16_t LookAheadDS;
+    uint16_t NumMbPerSlice;
+    uint16_t SkipFrame;
+    uint8_t MinQPI;
+    uint8_t MaxQPI;
+    uint8_t MinQPP;
+    uint8_t MaxQPP;
+    uint8_t MinQPB;
+    uint8_t MaxQPB;
+    uint16_t FixedFrameRate;
+    uint16_t DisableDeblockingIdc;
+    uint16_t DisableVUI;
+    uint16_t BufferingPeriodSEI;
+    uint16_t EnableMAD;
+    uint16_t UseRawRef;
+    uint16_t reserved[8];
+};
+
+struct mfxExtCodingOption3 {
+    mfxExtBuffer Header;
+    uint16_t NumSliceI;
+    uint16_t NumSliceP;
+    uint16_t NumSliceB;
+    uint16_t WinBRCMaxAvgKbps;
+    uint16_t WinBRCSize;
+    uint16_t QVBRQuality;
+    uint16_t EnableMBQP;
+    uint16_t IntRefCycleDist;
+    uint16_t DirectBiasAdjustment;
+    uint16_t GlobalMotionBiasAdjustment;
+    uint16_t MVCostScalingFactor;
+    uint16_t MBDisableSkipMap;
+    uint16_t WeightedPred;
+    uint16_t WeightedBiPred;
+    uint16_t AspectRatioInfoPresent;
+    uint16_t OverscanInfoPresent;
+    uint16_t OverscanAppropriate;
+    uint16_t TimingInfoPresent;
+    uint16_t BitstreamRestriction;
+    uint16_t LowDelayHrd;
+    uint16_t MotionVectorsOverPicBoundaries;
+    uint16_t EnableNalUnitType;
+    uint16_t ScenarioInfo;
+    uint16_t ContentInfo;
+    uint16_t PRefType;
+    uint16_t FadeDetection;
+    uint16_t GPB;
+    uint16_t MaxFrameSizeI;
+    uint16_t MaxFrameSizeP;
+    uint16_t EnableQPOffset;
+    int16_t QPOffset[8];
+    uint16_t NumRefActiveP[8];
+    uint16_t NumRefActiveBL0[8];
+    uint16_t NumRefActiveBL1[8];
+    uint16_t TransformSkip;
+    uint16_t TargetChromaFormatPlus1;
+    uint16_t TargetBitDepthLuma;
+    uint16_t TargetBitDepthChroma;
+    uint16_t BRCPanicMode;
+    uint16_t LowDelayBRC;
+    uint16_t EnableMBForceIntra;
+    uint16_t AdaptiveMaxFrameSize;
+    uint16_t RepartitionCheckEnable;
+    uint16_t EncodedUnitsInfo;
+    uint16_t EnableNalUnitType2;
+    uint16_t ExtBrcAdaptiveLTR;
+    uint16_t reserved[32];
+};
+
+struct mfxFrameId {
+    uint16_t TemporalId;
+    uint16_t PriorityId;
+    uint16_t DependencyId;
+};
+
+struct mfxFrameInfo {
+    uint32_t reserved[4];
+    uint16_t ChannelId;
+    uint16_t BitDepthLuma;
+    uint16_t BitDepthChroma;
+    uint16_t Shift;
+    mfxFrameId FrameId;
+    uint32_t FourCC;
+    uint16_t Width;
+    uint16_t Height;
+    uint16_t CropX;
+    uint16_t CropY;
+    uint16_t CropW;
+    uint16_t CropH;
+    uint32_t FrameRateExtN;
+    uint32_t FrameRateExtD;
+    uint16_t reserved3;
+    uint16_t AspectRatioW;
+    uint16_t AspectRatioH;
+    uint16_t PicStruct;
+    uint16_t ChromaFormat;
+    uint16_t reserved2;
+};
+
+struct mfxInfoMFX {
+    uint32_t reserved[7];
+    uint16_t LowPower;
+    uint16_t BRCParamMultiplier;
+    mfxFrameInfo FrameInfo;
+    uint32_t CodecId;
+    uint16_t CodecProfile;
+    uint16_t CodecLevel;
+    uint16_t NumThread;
+    uint16_t TargetUsage;
+    uint16_t GopPicSize;
+    uint16_t GopRefDist;
+    uint16_t GopOptFlag;
+    uint16_t IdrInterval;
+    uint16_t RateControlMethod;
+    uint16_t InitialDelayInKB;
+    uint16_t BufferSizeInKB;
+    uint16_t TargetKbps;
+    uint16_t MaxKbps;
+    uint16_t NumSlice;
+    uint16_t NumRefFrame;
+    uint16_t EncodedOrder;
+    uint16_t reserved2[8];
+};
+
+struct mfxInfoVPP {
+    uint32_t reserved[8];
+    mfxFrameInfo In;
+    mfxFrameInfo Out;
+};
+
+struct mfxVideoParam {
+    uint32_t AllocId;
+    uint32_t reserved[2];
+    uint16_t reserved3;
+    uint16_t AsyncDepth;
+    union {
+        mfxInfoMFX mfx;
+        mfxInfoVPP vpp;
+    };
+    uint16_t Protected;
+    uint16_t IOPattern;
+    mfxExtBuffer** ExtParam;
+    uint16_t NumExtParam;
+    uint16_t reserved2;
+};
+
+static_assert(sizeof(mfxFrameId) == 6, "oneVPL mfxFrameId ABI size mismatch");
+static_assert(sizeof(mfxFrameInfo) == 68, "oneVPL mfxFrameInfo ABI size mismatch");
+static_assert(offsetof(mfxFrameInfo, FourCC) == 32, "oneVPL mfxFrameInfo::FourCC ABI offset mismatch");
+static_assert(sizeof(mfxInfoVPP) == 168, "oneVPL mfxInfoVPP ABI size mismatch");
+static_assert(offsetof(mfxVideoParam, mfx) == 16, "oneVPL mfxVideoParam::mfx ABI offset mismatch");
+static_assert(offsetof(mfxVideoParam, IOPattern) == 186, "oneVPL mfxVideoParam::IOPattern ABI offset mismatch");
+static_assert(offsetof(mfxVideoParam, ExtParam) == 192, "oneVPL mfxVideoParam::ExtParam ABI offset mismatch");
+static_assert(sizeof(mfxVideoParam) == 208, "oneVPL mfxVideoParam ABI size mismatch");
+
+struct mfxFrameData {
+    mfxExtBuffer** ExtParam;
+    uint16_t NumExtParam;
+    uint16_t reserved[9];
+    uint16_t MemType;
+    uint16_t PitchHigh;
+    uint64_t TimeStamp;
+    uint32_t FrameOrder;
+    uint16_t Locked;
+    uint16_t Pitch;
+    uint8_t* Y;
+    uint8_t* UV;
+    uint8_t* V;
+    uint8_t* A;
+    mfxMemId MemId;
+    uint16_t Corrupted;
+    uint16_t DataFlag;
+};
+
+struct mfxFrameSurface1 {
+    uint32_t reserved[4];
+    mfxFrameInfo Info;
+    mfxFrameData Data;
+};
+
+struct mfxFrameAllocRequest {
+    uint32_t AllocId;
+    uint32_t reserved[3];
+    mfxFrameInfo Info;
+    uint16_t Type;
+    uint16_t NumFrameMin;
+    uint16_t NumFrameSuggested;
+    uint16_t reserved2;
+};
+
+struct mfxFrameAllocResponse {
+    uint32_t AllocId;
+    uint32_t reserved[3];
+    mfxMemId* mids;
+    uint16_t NumFrameActual;
+    uint16_t reserved2;
+};
+
+struct mfxFrameAllocator {
+    uint32_t reserved[4];
+    mfxHDL pthis;
+    mfxStatus(__cdecl* Alloc)(mfxHDL pthis, mfxFrameAllocRequest* request, mfxFrameAllocResponse* response);
+    mfxStatus(__cdecl* Lock)(mfxHDL pthis, mfxMemId mid, mfxFrameData* ptr);
+    mfxStatus(__cdecl* Unlock)(mfxHDL pthis, mfxMemId mid, mfxFrameData* ptr);
+    mfxStatus(__cdecl* GetHDL)(mfxHDL pthis, mfxMemId mid, mfxHDL* handle);
+    mfxStatus(__cdecl* Free)(mfxHDL pthis, mfxFrameAllocResponse* response);
+};
+
+struct mfxBitstream {
+    uint32_t reserved[6];
+    int64_t DecodeTimeStamp;
+    uint64_t TimeStamp;
+    uint8_t* Data;
+    uint32_t DataOffset;
+    uint32_t DataLength;
+    uint32_t MaxLength;
+    uint16_t PicStruct;
+    uint16_t FrameType;
+    uint16_t DataFlag;
+    uint16_t reserved2;
+};
+
+struct mfxEncodeCtrl {
+    mfxExtBuffer** ExtParam;
+    uint16_t NumExtParam;
+    uint16_t HeaderReserved;
+    uint16_t QP;
+    uint16_t FrameType;
+    uint16_t SkipFrame;
+    uint16_t reserved[5];
+};
+
+struct ZbVplD3d11Mid {
+    ID3D11Texture2D* texture = nullptr;
+    uintptr_t subresource = 0;
+    bool owned_by_allocator = false;
+};
+
+using PfnMfxLoad = mfxLoader(__cdecl*)();
+using PfnMfxUnload = void(__cdecl*)(mfxLoader);
+using PfnMfxCreateConfig = mfxConfig(__cdecl*)(mfxLoader);
+using PfnMfxSetConfigFilterProperty = mfxStatus(__cdecl*)(mfxConfig, const uint8_t*, mfxVariant);
+using PfnMfxCreateSession = mfxStatus(__cdecl*)(mfxLoader, uint32_t, mfxSession*);
+using PfnMfxClose = mfxStatus(__cdecl*)(mfxSession);
+using PfnMfxVideoCoreSetHandle = mfxStatus(__cdecl*)(mfxSession, uint32_t, mfxHDL);
+using PfnMfxVideoCoreSetFrameAllocator = mfxStatus(__cdecl*)(mfxSession, mfxFrameAllocator*);
+using PfnMfxVideoCoreSyncOperation = mfxStatus(__cdecl*)(mfxSession, mfxSyncPoint, uint32_t);
+using PfnMfxVideoEncodeInit = mfxStatus(__cdecl*)(mfxSession, mfxVideoParam*);
+using PfnMfxVideoEncodeReset = mfxStatus(__cdecl*)(mfxSession, mfxVideoParam*);
+using PfnMfxVideoEncodeClose = mfxStatus(__cdecl*)(mfxSession);
+using PfnMfxVideoEncodeFrameAsync =
+    mfxStatus(__cdecl*)(mfxSession, mfxEncodeCtrl*, mfxFrameSurface1*, mfxBitstream*, mfxSyncPoint*);
+
+// ============================================================================
 // Shared Helpers (Annex-B Slice Splitting + Registered Texture Cache)
 // ============================================================================
 
@@ -1091,7 +1648,7 @@ GUID MapCodecToNvEncGuid(uint8_t codec) noexcept {
 }
 
 // ============================================================================
-// Encoder Context (NVENC Primary + MediaFoundation Hardware MFT Fallback)
+// Encoder Context (Strict Ladder: NVENC -> AMF -> Intel oneVPL -> HW MFT)
 // ============================================================================
 
 struct ZbWinEncoderContext {
@@ -1104,6 +1661,13 @@ struct ZbWinEncoderContext {
     ZbComPtr<ID3D11DeviceContext> context;
     uint64_t adapter_luid = 0;
 
+    // Shared GPU color conversion resources (BGRA/RGBA -> NV12/P010 without CPU readback)
+    ZbComPtr<ID3D11Texture2D> gpu_yuv_tex;
+    ZbComPtr<ID3D11VideoDevice> gpu_video_dev;
+    ZbComPtr<ID3D11VideoContext> gpu_video_ctx;
+    ZbComPtr<ID3D11VideoProcessorEnumerator> gpu_vp_enum;
+    ZbComPtr<ID3D11VideoProcessor> gpu_vp;
+
     // NVENC state
     HMODULE nvenc_dll = nullptr;
     NV_ENCODE_API_FUNCTION_LIST nv_fn{};
@@ -1115,6 +1679,37 @@ struct ZbWinEncoderContext {
     bool nv_async_enabled = false;
     std::array<NvEncRegisteredEntry, kRegCacheSize> reg_cache{};
     uint32_t reg_evict_idx = 0;
+
+    // AMD AMF state (amfrt64.dll dynamic delayed load)
+    HMODULE amf_dll = nullptr;
+    AMFFactory* amf_factory = nullptr;
+    AMFContext* amf_context = nullptr;
+    AMFComponent* amf_encoder = nullptr;
+
+    // Intel oneVPL state (libvpl.dll dynamic delayed load)
+    HMODULE vpl_dll = nullptr;
+    PfnMfxLoad vpl_load = nullptr;
+    PfnMfxUnload vpl_unload = nullptr;
+    PfnMfxCreateConfig vpl_create_cfg = nullptr;
+    PfnMfxSetConfigFilterProperty vpl_set_cfg_prop = nullptr;
+    PfnMfxCreateSession vpl_create_session = nullptr;
+    PfnMfxClose vpl_close = nullptr;
+    PfnMfxVideoCoreSetHandle vpl_set_handle = nullptr;
+    PfnMfxVideoCoreSetFrameAllocator vpl_set_allocator = nullptr;
+    PfnMfxVideoCoreSyncOperation vpl_sync_op = nullptr;
+    PfnMfxVideoEncodeInit vpl_enc_init = nullptr;
+    PfnMfxVideoEncodeReset vpl_enc_reset = nullptr;
+    PfnMfxVideoEncodeClose vpl_enc_close = nullptr;
+    PfnMfxVideoEncodeFrameAsync vpl_enc_async = nullptr;
+    mfxLoader vpl_loader = nullptr;
+    mfxSession vpl_session = nullptr;
+    mfxFrameAllocator vpl_allocator{};
+    mfxVideoParam vpl_param{};
+    mfxExtCodingOption2 vpl_ext_co2{};
+    mfxExtCodingOption3 vpl_ext_co3{};
+    mfxExtBuffer* vpl_ext_ptrs[2] = {};
+    uint8_t* vpl_bitstream_mem = nullptr;
+    uint32_t vpl_bitstream_cap = 0;
 
     // MediaFoundation MFT fallback state
     HMODULE mfplat_dll = nullptr;
@@ -1138,8 +1733,131 @@ struct ZbWinEncoderContext {
     ZbComPtr<ID3D11VideoProcessor> mf_vp;
 
     uint64_t encode_seq = 0;
+    bool force_next_idr = false;
 
     ~ZbWinEncoderContext() noexcept { ShutdownAll(); }
+
+    bool IsDeviceRemovedOrReset() const noexcept {
+        if (!device) {
+            return true;
+        }
+        const HRESULT reason = device->GetDeviceRemovedReason();
+        return FAILED(reason);
+    }
+
+    void ShutdownGpuColorConvert() noexcept {
+        gpu_vp.Reset();
+        gpu_vp_enum.Reset();
+        gpu_video_ctx.Reset();
+        gpu_video_dev.Reset();
+        gpu_yuv_tex.Reset();
+    }
+
+    bool InitGpuColorConvert(uint32_t width, uint32_t height, bool is_10bit) noexcept {
+        ShutdownGpuColorConvert();
+        if (!device || !context) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = is_10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, gpu_yuv_tex.Put()))) {
+            return false;
+        }
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(gpu_video_dev.Put()))) &&
+            SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(gpu_video_ctx.Put())))) {
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC vp_desc{};
+            vp_desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            vp_desc.InputWidth = width;
+            vp_desc.InputHeight = height;
+            vp_desc.OutputWidth = width;
+            vp_desc.OutputHeight = height;
+            vp_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+            if (SUCCEEDED(gpu_video_dev->CreateVideoProcessorEnumerator(&vp_desc, gpu_vp_enum.Put()))) {
+                (void)gpu_video_dev->CreateVideoProcessor(gpu_vp_enum.Get(), 0, gpu_vp.Put());
+            }
+        }
+        return true;
+    }
+
+    ID3D11Texture2D* EnsureGpuYuvSurface(ID3D11Texture2D* src_tex, uint32_t subresource_index, uint8_t src_pix_fmt) noexcept {
+        const uint8_t desired = (config.enable_10bit || config.pixel_format == zb::win::av::kPixFmtP010)
+                                    ? zb::win::av::kPixFmtP010
+                                    : zb::win::av::kPixFmtNv12;
+        if (src_pix_fmt == desired) {
+            return src_tex;
+        }
+        if (!gpu_vp || !gpu_video_dev || !gpu_video_ctx || !gpu_yuv_tex) {
+            return src_tex;
+        }
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.ArraySlice = subresource_index;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+
+        ZbComPtr<ID3D11VideoProcessorInputView> iv;
+        ZbComPtr<ID3D11VideoProcessorOutputView> ov;
+        if (SUCCEEDED(gpu_video_dev->CreateVideoProcessorInputView(src_tex, gpu_vp_enum.Get(), &ivd, iv.Put())) &&
+            SUCCEEDED(gpu_video_dev->CreateVideoProcessorOutputView(gpu_yuv_tex.Get(), gpu_vp_enum.Get(), &ovd, ov.Put()))) {
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = iv.Get();
+            if (SUCCEEDED(gpu_video_ctx->VideoProcessorBlt(gpu_vp.Get(), ov.Get(), 0, 1, &stream))) {
+                return gpu_yuv_tex.Get();
+            }
+        }
+        return src_tex;
+    }
+
+    void ShutdownAmf() noexcept {
+        if (amf_encoder != nullptr) {
+            (void)amf_encoder->Terminate();
+            (void)amf_encoder->Release();
+            amf_encoder = nullptr;
+        }
+        if (amf_context != nullptr) {
+            (void)amf_context->Terminate();
+            (void)amf_context->Release();
+            amf_context = nullptr;
+        }
+        amf_factory = nullptr;
+        if (amf_dll != nullptr) {
+            FreeLibrary(amf_dll);
+            amf_dll = nullptr;
+        }
+    }
+
+    void ShutdownIntelVpl() noexcept {
+        if (vpl_session != nullptr) {
+            if (vpl_enc_close != nullptr) {
+                (void)vpl_enc_close(vpl_session);
+            }
+            if (vpl_close != nullptr) {
+                (void)vpl_close(vpl_session);
+            }
+            vpl_session = nullptr;
+        }
+        if (vpl_loader != nullptr && vpl_unload != nullptr) {
+            vpl_unload(vpl_loader);
+            vpl_loader = nullptr;
+        }
+        if (vpl_bitstream_mem != nullptr) {
+            delete[] vpl_bitstream_mem;
+            vpl_bitstream_mem = nullptr;
+            vpl_bitstream_cap = 0;
+        }
+        if (vpl_dll != nullptr) {
+            FreeLibrary(vpl_dll);
+            vpl_dll = nullptr;
+        }
+    }
 
     void ShutdownNvEnc() noexcept {
         if (nv_encoder != nullptr) {
@@ -1197,14 +1915,120 @@ struct ZbWinEncoderContext {
         }
     }
 
-    void ShutdownAll() noexcept {
-        ShutdownNvEnc();
-        ShutdownMft();
-        context.Reset();
-        device.Reset();
+    static mfxStatus __cdecl VplAllocAlloc(
+        mfxHDL pthis,
+        mfxFrameAllocRequest* request,
+        mfxFrameAllocResponse* response
+    ) noexcept {
+        auto* self = static_cast<ZbWinEncoderContext*>(pthis);
+        if (self == nullptr || !self->device || request == nullptr || response == nullptr) {
+            return MFX_ERR_MEMORY_ALLOC;
+        }
+        std::memset(response, 0, sizeof(*response));
+        const uint16_t count = std::max<uint16_t>(1u, request->NumFrameSuggested);
+        auto** mids = new (std::nothrow) mfxMemId[count];
+        if (mids == nullptr) {
+            return MFX_ERR_MEMORY_ALLOC;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = request->Info.Width;
+        desc.Height = request->Info.Height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = (request->Info.FourCC == MFX_FOURCC_P010) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        for (uint16_t i = 0; i < count; ++i) {
+            ID3D11Texture2D* tex = nullptr;
+            if (FAILED(self->device->CreateTexture2D(&desc, nullptr, &tex)) || tex == nullptr) {
+                for (uint16_t j = 0; j < i; ++j) {
+                    auto* m = static_cast<ZbVplD3d11Mid*>(mids[j]);
+                    if (m->texture != nullptr) {
+                        m->texture->Release();
+                    }
+                    delete m;
+                }
+                delete[] mids;
+                return MFX_ERR_MEMORY_ALLOC;
+            }
+            auto* mid = new (std::nothrow) ZbVplD3d11Mid{tex, 0u, true};
+            if (mid == nullptr) {
+                tex->Release();
+                for (uint16_t j = 0; j < i; ++j) {
+                    auto* m = static_cast<ZbVplD3d11Mid*>(mids[j]);
+                    if (m->texture != nullptr) {
+                        m->texture->Release();
+                    }
+                    delete m;
+                }
+                delete[] mids;
+                return MFX_ERR_MEMORY_ALLOC;
+            }
+            mids[i] = static_cast<mfxMemId>(mid);
+        }
+        response->mids = mids;
+        response->NumFrameActual = count;
+        return MFX_ERR_NONE;
     }
 
-    HRESULT CreateD3D11DeviceForVendor(UINT preferred_vendor_id) noexcept {
+    static mfxStatus __cdecl VplAllocLock(mfxHDL, mfxMemId, mfxFrameData*) noexcept {
+        // Zero-copy GPU invariant: CPU lock/readback is strictly prohibited.
+        return MFX_ERR_UNSUPPORTED;
+    }
+
+    static mfxStatus __cdecl VplAllocUnlock(mfxHDL, mfxMemId, mfxFrameData*) noexcept {
+        return MFX_ERR_NONE;
+    }
+
+    static mfxStatus __cdecl VplAllocGetHdl(mfxHDL, mfxMemId mid, mfxHDL* handle) noexcept {
+        if (mid == nullptr || handle == nullptr) {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        const auto* d3d_mid = static_cast<const ZbVplD3d11Mid*>(mid);
+        auto* pair = reinterpret_cast<mfxHDLPair*>(handle);
+        pair->first = static_cast<mfxHDL>(d3d_mid->texture);
+        pair->second = reinterpret_cast<mfxHDL>(d3d_mid->subresource);
+        return MFX_ERR_NONE;
+    }
+
+    static mfxStatus __cdecl VplAllocFree(mfxHDL, mfxFrameAllocResponse* response) noexcept {
+        if (response == nullptr || response->mids == nullptr) {
+            return MFX_ERR_NONE;
+        }
+        for (uint16_t i = 0; i < response->NumFrameActual; ++i) {
+            auto* m = static_cast<ZbVplD3d11Mid*>(response->mids[i]);
+            if (m != nullptr) {
+                if (m->owned_by_allocator && m->texture != nullptr) {
+                    m->texture->Release();
+                }
+                delete m;
+            }
+        }
+        delete[] response->mids;
+        response->mids = nullptr;
+        response->NumFrameActual = 0;
+        return MFX_ERR_NONE;
+    }
+
+    void ShutdownAll() noexcept {
+        ShutdownNvEnc();
+        ShutdownAmf();
+        ShutdownIntelVpl();
+        ShutdownMft();
+        ShutdownGpuColorConvert();
+        context.Reset();
+        device.Reset();
+        backend = ZB_WIN_BACKEND_SOFTWARE;
+        force_next_idr = false;
+    }
+
+    HRESULT CreateD3D11DeviceForVendor(UINT preferred_vendor_id, bool require_exact_vendor = false) noexcept {
+        ShutdownGpuColorConvert();
+        context.Reset();
+        device.Reset();
+
         ZbComPtr<IDXGIFactory1> factory;
         HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory.Put()));
         if (FAILED(hr)) {
@@ -1228,7 +2052,7 @@ struct ZbWinEncoderContext {
             }
             cand.Reset();
         }
-        if (!chosen) {
+        if (!chosen && !require_exact_vendor) {
             chosen = std::move(first_hw);
         }
         if (!chosen) {
@@ -1389,7 +2213,7 @@ struct ZbWinEncoderContext {
             return false;
         }
 
-        if (FAILED(CreateD3D11DeviceForVendor(0x10DEu))) {
+        if (FAILED(CreateD3D11DeviceForVendor(0x10DEu, true))) {
             ShutdownNvEnc();
             return false;
         }
@@ -1457,15 +2281,331 @@ struct ZbWinEncoderContext {
         return true;
     }
 
+    bool TryInitAmf(const ZbWinEncoderConfig& cfg) noexcept {
+        // Delayed dynamic load of AMD AMF runtime (zero static dependency, /DELAYLOAD compatible).
+        amf_dll = LoadLibraryW(L"amfrt64.dll");
+        if (amf_dll == nullptr) {
+            return false;
+        }
+        auto amf_init = reinterpret_cast<PfnAmfInit>(GetProcAddress(amf_dll, "AMFInit"));
+        if (amf_init == nullptr) {
+            ShutdownAmf();
+            return false;
+        }
+
+        if (FAILED(CreateD3D11DeviceForVendor(0x1002u, true))) {
+            ShutdownAmf();
+            return false;
+        }
+
+        if (amf_init(kAmfFullVersion, &amf_factory) != AMF_OK || amf_factory == nullptr) {
+            ShutdownAmf();
+            return false;
+        }
+        if (amf_factory->CreateContext(&amf_context) != AMF_OK || amf_context == nullptr) {
+            ShutdownAmf();
+            return false;
+        }
+        if (amf_context->InitDX11(device.Get(), AMF_DX11_1) != AMF_OK) {
+            if (amf_context->InitDX11(device.Get(), AMF_DX11_0) != AMF_OK) {
+                ShutdownAmf();
+                return false;
+            }
+        }
+
+        const wchar_t* comp_id = L"AMFVideoEncoder_HEVC";
+        if (cfg.codec == ZB_WIN_CODEC_H264) {
+            comp_id = L"AMFVideoEncoderVCE_AVC";
+        } else if (cfg.codec == ZB_WIN_CODEC_AV1) {
+            comp_id = L"AMFVideoEncoderHW_AV1";
+        }
+        if (amf_factory->CreateComponent(amf_context, comp_id, &amf_encoder) != AMF_OK ||
+            amf_encoder == nullptr) {
+            ShutdownAmf();
+            return false;
+        }
+
+        const uint32_t fps = std::max(1u, cfg.fps);
+        const int64_t avg_bps = static_cast<int64_t>(std::max(500u, cfg.bitrate_kbps)) * 1000LL;
+        const int64_t peak_bps =
+            static_cast<int64_t>(std::max(cfg.bitrate_kbps, cfg.max_bitrate_kbps)) * 1000LL;
+        const int64_t vbv_bits = std::max<int64_t>(avg_bps / static_cast<int64_t>(fps), 16384LL);
+        const int64_t slices = static_cast<int64_t>(cfg.slice_count ? cfg.slice_count : 4u);
+        const uint32_t ir_frames = std::max<uint32_t>(1u, cfg.intra_refresh_frames ? cfg.intra_refresh_frames : 10u);
+        const bool is_10bit = (cfg.enable_10bit != 0 || cfg.pixel_format == zb::win::av::kPixFmtP010);
+
+        if (cfg.codec == ZB_WIN_CODEC_H264) {
+            // AMD AMF H.264 Ultra-Low-Latency (Usage=1, 0 B-frames, 4 slices, GDR Intra-Refresh, CBR)
+            (void)amf_encoder->SetProperty(L"Usage", AmfVarInt64(1));  // ULTRA_LOW_LATENCY
+            (void)amf_encoder->SetProperty(L"QualityPreset", AmfVarInt64(1));  // SPEED
+            (void)amf_encoder->SetProperty(L"RateControlMethod", AmfVarInt64(1));  // CBR
+            (void)amf_encoder->SetProperty(L"FillerDataEnable", AmfVarBool(false));
+            (void)amf_encoder->SetProperty(L"BPicturesPattern", AmfVarInt64(0));
+            (void)amf_encoder->SetProperty(L"MaxNumRefFrames", AmfVarInt64(cfg.enable_ltr ? 2 : 1));
+            (void)amf_encoder->SetProperty(L"MaxLTRFrames", AmfVarInt64(cfg.enable_ltr ? 2 : 0));
+            (void)amf_encoder->SetProperty(L"SlicesPerFrame", AmfVarInt64(slices));
+            const int64_t total_mbs = static_cast<int64_t>(((cfg.width + 15) / 16) * ((cfg.height + 15) / 16));
+            (void)amf_encoder->SetProperty(
+                L"IntraRefreshMBsNumberPerSlot",
+                AmfVarInt64(std::max<int64_t>(1, total_mbs / static_cast<int64_t>(ir_frames))));
+            (void)amf_encoder->SetProperty(L"LowLatencyInternal", AmfVarBool(true));
+            (void)amf_encoder->SetProperty(L"TargetBitrate", AmfVarInt64(avg_bps));
+            (void)amf_encoder->SetProperty(L"PeakBitrate", AmfVarInt64(peak_bps));
+            (void)amf_encoder->SetProperty(L"VBVBufferSize", AmfVarInt64(vbv_bits));
+            (void)amf_encoder->SetProperty(L"FrameSize", AmfVarSize(static_cast<int32_t>(cfg.width), static_cast<int32_t>(cfg.height)));
+            (void)amf_encoder->SetProperty(L"FrameRate", AmfVarRate(fps, 1));
+        } else if (cfg.codec == ZB_WIN_CODEC_AV1) {
+            // AMD AMF AV1 Ultra-Low-Latency (dedicated Av1* property namespace, 0 B-frames, CBR)
+            (void)amf_encoder->SetProperty(L"Av1Usage", AmfVarInt64(1));  // ULTRA_LOW_LATENCY
+            (void)amf_encoder->SetProperty(L"Av1QualityPreset", AmfVarInt64(70));  // SPEED
+            (void)amf_encoder->SetProperty(L"Av1RateControlMethod", AmfVarInt64(3));  // CBR
+            (void)amf_encoder->SetProperty(L"Av1FillerData", AmfVarBool(false));
+            (void)amf_encoder->SetProperty(L"Av1MaxNumRefFrames", AmfVarInt64(cfg.enable_ltr ? 2 : 1));
+            (void)amf_encoder->SetProperty(L"Av1ColorBitDepth", AmfVarInt64(is_10bit ? 10 : 8));
+            (void)amf_encoder->SetProperty(L"Av1HeaderInsertionMode", AmfVarInt64(1));
+            (void)amf_encoder->SetProperty(L"Av1TargetBitrate", AmfVarInt64(avg_bps));
+            (void)amf_encoder->SetProperty(L"Av1PeakBitrate", AmfVarInt64(peak_bps));
+            (void)amf_encoder->SetProperty(L"Av1VBVBufferSize", AmfVarInt64(vbv_bits));
+            (void)amf_encoder->SetProperty(L"Av1FrameSize", AmfVarSize(static_cast<int32_t>(cfg.width), static_cast<int32_t>(cfg.height)));
+            (void)amf_encoder->SetProperty(L"Av1FrameRate", AmfVarRate(fps, 1));
+        } else {
+            // AMD AMF HEVC Ultra-Low-Latency (HevcUsage=1, 0 B-frames, 4 slices, GDR Intra-Refresh, CBR)
+            (void)amf_encoder->SetProperty(L"HevcUsage", AmfVarInt64(1));  // ULTRA_LOW_LATENCY
+            (void)amf_encoder->SetProperty(L"HevcQualityPreset", AmfVarInt64(10));  // SPEED
+            (void)amf_encoder->SetProperty(L"HevcRateControlMethod", AmfVarInt64(1));  // CBR
+            (void)amf_encoder->SetProperty(L"HevcFillerDataEnable", AmfVarBool(false));
+            (void)amf_encoder->SetProperty(L"HevcMaxNumRefFrames", AmfVarInt64(cfg.enable_ltr ? 2 : 1));
+            (void)amf_encoder->SetProperty(L"HevcSlicesPerFrame", AmfVarInt64(slices));
+            const int64_t total_ctbs = static_cast<int64_t>(((cfg.width + 63) / 64) * ((cfg.height + 63) / 64));
+            (void)amf_encoder->SetProperty(
+                L"HevcIntraRefreshNumCTBsPerSlot",
+                AmfVarInt64(std::max<int64_t>(1, total_ctbs / static_cast<int64_t>(ir_frames))));
+            (void)amf_encoder->SetProperty(L"HevcLowLatencyMode", AmfVarBool(true));
+            (void)amf_encoder->SetProperty(L"HevcGopsPerIDR", AmfVarInt64(0));
+            (void)amf_encoder->SetProperty(L"HevcColorBitDepth", AmfVarInt64(is_10bit ? 10 : 8));
+            (void)amf_encoder->SetProperty(L"HevcTargetBitrate", AmfVarInt64(avg_bps));
+            (void)amf_encoder->SetProperty(L"HevcPeakBitrate", AmfVarInt64(peak_bps));
+            (void)amf_encoder->SetProperty(L"HevcVBVBufferSize", AmfVarInt64(vbv_bits));
+            (void)amf_encoder->SetProperty(L"HevcFrameSize", AmfVarSize(static_cast<int32_t>(cfg.width), static_cast<int32_t>(cfg.height)));
+            (void)amf_encoder->SetProperty(L"HevcFrameRate", AmfVarRate(fps, 1));
+        }
+
+        const AMF_SURFACE_FORMAT amf_fmt = is_10bit ? AMF_SURFACE_P010 : AMF_SURFACE_NV12;
+        if (amf_encoder->Init(amf_fmt, static_cast<int32_t>(cfg.width), static_cast<int32_t>(cfg.height)) != AMF_OK) {
+            ShutdownAmf();
+            return false;
+        }
+        (void)InitGpuColorConvert(cfg.width, cfg.height, is_10bit);
+        backend = ZB_WIN_BACKEND_AMF;
+        return true;
+    }
+
+    void PopulateVplParams(const ZbWinEncoderConfig& cfg) noexcept {
+        std::memset(&vpl_param, 0, sizeof(vpl_param));
+        std::memset(&vpl_ext_co2, 0, sizeof(vpl_ext_co2));
+        std::memset(&vpl_ext_co3, 0, sizeof(vpl_ext_co3));
+
+        const uint32_t fps = std::max(1u, cfg.fps);
+        const bool is_10bit = (cfg.enable_10bit != 0 || cfg.pixel_format == zb::win::av::kPixFmtP010);
+        const uint16_t slices = static_cast<uint16_t>(cfg.slice_count ? cfg.slice_count : 4u);
+        const uint16_t ir_cnt = static_cast<uint16_t>(cfg.intra_refresh_frames ? cfg.intra_refresh_frames : 10u);
+
+        vpl_param.AsyncDepth = 1;  // Strictly depth 1: zero frame queueing
+        vpl_param.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        vpl_param.mfx.LowPower = MFX_CODINGOPTION_ON;  // Intel Xe/Arc fixed-function VDEnc
+        vpl_param.mfx.CodecId = (cfg.codec == ZB_WIN_CODEC_H264)
+                                    ? MFX_CODEC_AVC
+                                    : ((cfg.codec == ZB_WIN_CODEC_AV1) ? MFX_CODEC_AV1 : MFX_CODEC_HEVC);
+        vpl_param.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
+        vpl_param.mfx.GopPicSize = 0xFFFFu;  // Infinite GOP, no periodic IDR bursts
+        vpl_param.mfx.GopRefDist = 1;        // Strictly 0 B-frames (IPPP...)
+        vpl_param.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
+        vpl_param.mfx.TargetKbps = static_cast<uint16_t>(std::min<uint32_t>(cfg.bitrate_kbps, 65000u));
+        vpl_param.mfx.MaxKbps =
+            static_cast<uint16_t>(std::min<uint32_t>(std::max(cfg.bitrate_kbps, cfg.max_bitrate_kbps), 65000u));
+        vpl_param.mfx.BufferSizeInKB =
+            static_cast<uint16_t>(std::max<uint32_t>(8u, (cfg.bitrate_kbps / 8u) / fps));
+        vpl_param.mfx.InitialDelayInKB = vpl_param.mfx.BufferSizeInKB;
+        vpl_param.mfx.NumSlice = slices;
+        vpl_param.mfx.NumRefFrame = cfg.enable_ltr ? 2u : 1u;
+
+        vpl_param.mfx.FrameInfo.FourCC = is_10bit ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
+        vpl_param.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+        vpl_param.mfx.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+        vpl_param.mfx.FrameInfo.BitDepthLuma = is_10bit ? 10 : 8;
+        vpl_param.mfx.FrameInfo.BitDepthChroma = is_10bit ? 10 : 8;
+        vpl_param.mfx.FrameInfo.Shift = is_10bit ? 1 : 0;
+        vpl_param.mfx.FrameInfo.Width = static_cast<uint16_t>((cfg.width + 15u) & ~15u);
+        vpl_param.mfx.FrameInfo.Height = static_cast<uint16_t>((cfg.height + 15u) & ~15u);
+        vpl_param.mfx.FrameInfo.CropW = static_cast<uint16_t>(cfg.width);
+        vpl_param.mfx.FrameInfo.CropH = static_cast<uint16_t>(cfg.height);
+        vpl_param.mfx.FrameInfo.FrameRateExtN = fps;
+        vpl_param.mfx.FrameInfo.FrameRateExtD = 1;
+
+        vpl_ext_co2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
+        vpl_ext_co2.Header.BufferSz = sizeof(vpl_ext_co2);
+        vpl_ext_co2.IntRefType = MFX_REFRESH_HORIZONTAL;
+        vpl_ext_co2.IntRefCycleSize = ir_cnt;
+        vpl_ext_co2.RepeatPPS = MFX_CODINGOPTION_ON;
+        vpl_ext_co2.LookAheadDepth = 0;
+
+        vpl_ext_co3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
+        vpl_ext_co3.Header.BufferSz = sizeof(vpl_ext_co3);
+        vpl_ext_co3.LowDelayBRC = MFX_CODINGOPTION_ON;
+        vpl_ext_co3.ExtBrcAdaptiveLTR = cfg.enable_ltr ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
+
+        vpl_ext_ptrs[0] = &vpl_ext_co2.Header;
+        vpl_ext_ptrs[1] = &vpl_ext_co3.Header;
+        vpl_param.ExtParam = vpl_ext_ptrs;
+        vpl_param.NumExtParam = 2;
+    }
+
+    bool TryInitIntelVpl(const ZbWinEncoderConfig& cfg) noexcept {
+        // Delayed dynamic load of Intel oneVPL runtime (zero static dependency).
+        vpl_dll = LoadLibraryW(L"libvpl.dll");
+        if (vpl_dll == nullptr) {
+            vpl_dll = LoadLibraryW(L"libmfx64-gen.dll");
+        }
+        if (vpl_dll == nullptr) {
+            vpl_dll = LoadLibraryW(L"libmfxhw64.dll");
+        }
+        if (vpl_dll == nullptr) {
+            return false;
+        }
+
+        vpl_load = reinterpret_cast<PfnMfxLoad>(GetProcAddress(vpl_dll, "MFXLoad"));
+        vpl_unload = reinterpret_cast<PfnMfxUnload>(GetProcAddress(vpl_dll, "MFXUnload"));
+        vpl_create_cfg = reinterpret_cast<PfnMfxCreateConfig>(GetProcAddress(vpl_dll, "MFXCreateConfig"));
+        vpl_set_cfg_prop = reinterpret_cast<PfnMfxSetConfigFilterProperty>(
+            GetProcAddress(vpl_dll, "MFXSetConfigFilterProperty"));
+        vpl_create_session = reinterpret_cast<PfnMfxCreateSession>(GetProcAddress(vpl_dll, "MFXCreateSession"));
+        vpl_close = reinterpret_cast<PfnMfxClose>(GetProcAddress(vpl_dll, "MFXClose"));
+        vpl_set_handle = reinterpret_cast<PfnMfxVideoCoreSetHandle>(GetProcAddress(vpl_dll, "MFXVideoCORE_SetHandle"));
+        vpl_set_allocator = reinterpret_cast<PfnMfxVideoCoreSetFrameAllocator>(
+            GetProcAddress(vpl_dll, "MFXVideoCORE_SetFrameAllocator"));
+        vpl_sync_op = reinterpret_cast<PfnMfxVideoCoreSyncOperation>(
+            GetProcAddress(vpl_dll, "MFXVideoCORE_SyncOperation"));
+        vpl_enc_init = reinterpret_cast<PfnMfxVideoEncodeInit>(GetProcAddress(vpl_dll, "MFXVideoENCODE_Init"));
+        vpl_enc_reset = reinterpret_cast<PfnMfxVideoEncodeReset>(GetProcAddress(vpl_dll, "MFXVideoENCODE_Reset"));
+        vpl_enc_close = reinterpret_cast<PfnMfxVideoEncodeClose>(GetProcAddress(vpl_dll, "MFXVideoENCODE_Close"));
+        vpl_enc_async = reinterpret_cast<PfnMfxVideoEncodeFrameAsync>(
+            GetProcAddress(vpl_dll, "MFXVideoENCODE_EncodeFrameAsync"));
+
+        if (!vpl_load || !vpl_unload || !vpl_create_cfg || !vpl_set_cfg_prop || !vpl_create_session ||
+            !vpl_close || !vpl_set_handle || !vpl_set_allocator || !vpl_sync_op || !vpl_enc_init ||
+            !vpl_enc_close || !vpl_enc_async) {
+            ShutdownIntelVpl();
+            return false;
+        }
+
+        if (FAILED(CreateD3D11DeviceForVendor(0x8086u, true))) {
+            ShutdownIntelVpl();
+            return false;
+        }
+
+        vpl_loader = vpl_load();
+        if (vpl_loader == nullptr) {
+            ShutdownIntelVpl();
+            return false;
+        }
+
+        mfxConfig filter_cfg = vpl_create_cfg(vpl_loader);
+        if (filter_cfg != nullptr) {
+            mfxVariant impl_val{};
+            impl_val.Type = MFX_VARIANT_TYPE_U32;
+            impl_val.Data.U32 = 2;  // MFX_IMPL_TYPE_HARDWARE
+            (void)vpl_set_cfg_prop(
+                filter_cfg,
+                reinterpret_cast<const uint8_t*>("mfxImplDescription.Impl"),
+                impl_val);
+
+            mfxVariant accel_val{};
+            accel_val.Type = MFX_VARIANT_TYPE_U32;
+            accel_val.Data.U32 = MFX_ACCEL_MODE_VIA_D3D11;  // 0x0300
+            (void)vpl_set_cfg_prop(
+                filter_cfg,
+                reinterpret_cast<const uint8_t*>("mfxImplDescription.AccelerationMode"),
+                accel_val);
+        }
+
+        if (vpl_create_session(vpl_loader, 0, &vpl_session) != MFX_ERR_NONE || vpl_session == nullptr) {
+            ShutdownIntelVpl();
+            return false;
+        }
+        if (vpl_set_handle(vpl_session, MFX_HANDLE_D3D11_DEVICE, device.Get()) != MFX_ERR_NONE) {
+            ShutdownIntelVpl();
+            return false;
+        }
+
+        std::memset(&vpl_allocator, 0, sizeof(vpl_allocator));
+        vpl_allocator.pthis = this;
+        vpl_allocator.Alloc = &VplAllocAlloc;
+        vpl_allocator.Lock = &VplAllocLock;
+        vpl_allocator.Unlock = &VplAllocUnlock;
+        vpl_allocator.GetHDL = &VplAllocGetHdl;
+        vpl_allocator.Free = &VplAllocFree;
+        if (vpl_set_allocator(vpl_session, &vpl_allocator) != MFX_ERR_NONE) {
+            ShutdownIntelVpl();
+            return false;
+        }
+
+        PopulateVplParams(cfg);
+        mfxStatus st = vpl_enc_init(vpl_session, &vpl_param);
+        if (st < MFX_ERR_NONE) {
+            // Retry without LowPower VDEnc if legacy Gen9/Gen11 driver rejects fixed-function mode
+            vpl_param.mfx.LowPower = MFX_CODINGOPTION_OFF;
+            st = vpl_enc_init(vpl_session, &vpl_param);
+            if (st < MFX_ERR_NONE) {
+                ShutdownIntelVpl();
+                return false;
+            }
+        }
+
+        vpl_bitstream_cap = 2u * 1024u * 1024u;
+        vpl_bitstream_mem = new (std::nothrow) uint8_t[vpl_bitstream_cap];
+        if (vpl_bitstream_mem == nullptr) {
+            ShutdownIntelVpl();
+            return false;
+        }
+
+        const bool is_10bit = (cfg.enable_10bit != 0 || cfg.pixel_format == zb::win::av::kPixFmtP010);
+        (void)InitGpuColorConvert(cfg.width, cfg.height, is_10bit);
+        backend = ZB_WIN_BACKEND_INTEL_VPL;
+        return true;
+    }
+
+    bool TryInitHardwareLadder(const ZbWinEncoderConfig& cfg) noexcept {
+        // Strict hardware-first Windows priority chain: NVENC -> AMF -> Intel oneVPL -> HW MFT.
+        if (TryInitNvEnc(cfg)) {
+            return true;
+        }
+        ShutdownAll();
+        if (TryInitAmf(cfg)) {
+            return true;
+        }
+        ShutdownAll();
+        if (TryInitIntelVpl(cfg)) {
+            return true;
+        }
+        ShutdownAll();
+        if (TryInitMftFallback(cfg)) {
+            return true;
+        }
+        ShutdownAll();
+        return false;
+    }
+
     bool TryInitMftFallback(const ZbWinEncoderConfig& cfg) noexcept {
         if (!device) {
             if (FAILED(CreateD3D11DeviceForVendor(0))) {
+                ShutdownAll();
                 return false;
             }
         }
 
         mfplat_dll = LoadLibraryW(L"mfplat.dll");
         if (mfplat_dll == nullptr) {
+            ShutdownAll();
             return false;
         }
         mf_startup = reinterpret_cast<PfnMfStartup>(GetProcAddress(mfplat_dll, "MFStartup"));
@@ -1678,6 +2818,9 @@ struct ZbWinEncoderContext {
         ZbWinEncodedSliceCallback cb,
         void* user_ctx
     ) noexcept {
+        if (nv_encoder == nullptr || nv_bitstream == nullptr || !device) {
+            return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+        }
         const bool same_dev = IsSameD3D11Device(frame);
         void* lookup_key = same_dev ? frame->d3d11_texture : frame->shared_nt_handle;
         if (lookup_key == nullptr) {
@@ -1848,12 +2991,207 @@ struct ZbWinEncoderContext {
         return result;
     }
 
+    ZbWinStatus EncodeWithAmf(
+        const ZbWinCapturedFrame* frame,
+        bool force_idr,
+        int16_t mark_ltr_slot,
+        ZbWinEncodedSliceCallback cb,
+        void* user_ctx
+    ) noexcept {
+        if (amf_encoder == nullptr || amf_context == nullptr || !device) {
+            return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+        }
+        if (IsDeviceRemovedOrReset()) {
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
+        ZbComPtr<ID3D11Texture2D> input_tex;
+        ZbComPtr<IDXGIKeyedMutex> km;
+        bool acquired_km = false;
+        ZbWinStatus st = AcquireEncoderTexture(frame, input_tex, km, acquired_km);
+        if (st != ZB_WIN_OK) {
+            return IsDeviceRemovedOrReset() ? ZB_WIN_ERR_DEVICE_LOST : st;
+        }
+
+        ID3D11Texture2D* enc_tex = EnsureGpuYuvSurface(input_tex.Get(), frame->subresource_index, frame->pixel_format);
+        AMFSurface* amf_surface = nullptr;
+        AMF_RESULT res = amf_context->CreateSurfaceFromDX11Native(enc_tex, &amf_surface, nullptr);
+        if (res != AMF_OK || amf_surface == nullptr) {
+            if (acquired_km && km) {
+                (void)km->ReleaseSync(0);
+            }
+            return IsDeviceRemovedOrReset() ? ZB_WIN_ERR_DEVICE_LOST : ZB_WIN_ERR_INTERNAL;
+        }
+
+        amf_surface->SetPts(static_cast<int64_t>(frame->capture_done_us));
+        if (force_idr) {
+            if (config.codec == ZB_WIN_CODEC_H264) {
+                (void)amf_surface->SetProperty(L"ForcePictureType", AmfVarInt64(1));  // IDR
+            } else if (config.codec == ZB_WIN_CODEC_AV1) {
+                (void)amf_surface->SetProperty(L"Av1ForceFrameType", AmfVarInt64(1));  // KEY
+                (void)amf_surface->SetProperty(L"Av1ForceInsertSequenceHeader", AmfVarBool(true));
+            } else {
+                (void)amf_surface->SetProperty(L"HevcForcePictureType", AmfVarInt64(1));  // IDR
+                (void)amf_surface->SetProperty(L"HevcInsertHeader", AmfVarBool(true));
+            }
+        }
+        if (mark_ltr_slot >= 0 && config.enable_ltr) {
+            if (config.codec == ZB_WIN_CODEC_H264) {
+                (void)amf_surface->SetProperty(L"MarkCurrentWithLTRIndex", AmfVarInt64(mark_ltr_slot));
+            } else if (config.codec == ZB_WIN_CODEC_HEVC) {
+                (void)amf_surface->SetProperty(L"HevcMarkCurrentWithLTRIndex", AmfVarInt64(mark_ltr_slot));
+            }
+        }
+
+        res = amf_encoder->SubmitInput(amf_surface);
+        (void)amf_surface->Release();
+        if (acquired_km && km) {
+            (void)km->ReleaseSync(0);
+        }
+        if (res != AMF_OK && res != AMF_REPEAT && res != AMF_NEED_MORE_INPUT) {
+            return IsDeviceRemovedOrReset() ? ZB_WIN_ERR_DEVICE_LOST : ZB_WIN_ERR_INTERNAL;
+        }
+
+        AMFData* out_data = nullptr;
+        res = amf_encoder->QueryOutput(&out_data);
+        if (res == AMF_OK && out_data != nullptr) {
+            AMFBuffer* out_buf = nullptr;
+            if (out_data->QueryInterface(kAmfIidBuffer, reinterpret_cast<void**>(&out_buf)) == AMF_OK &&
+                out_buf != nullptr) {
+                const auto* ptr = static_cast<const uint8_t*>(out_buf->GetNative());
+                const size_t len = out_buf->GetSize();
+                if (ptr != nullptr && len > 0) {
+                    const uint64_t done_us = ZbQpcNowUs();
+                    EmitAnnexBSlices(
+                        config.codec,
+                        ptr,
+                        len,
+                        frame->frame_seq,
+                        force_idr || (encode_seq == 0),
+                        !force_idr && (config.intra_refresh_frames > 0),
+                        done_us,
+                        cb,
+                        user_ctx);
+                }
+                (void)out_buf->Release();
+            }
+            (void)out_data->Release();
+        } else if (res != AMF_REPEAT && res != AMF_NEED_MORE_INPUT) {
+            return IsDeviceRemovedOrReset() ? ZB_WIN_ERR_DEVICE_LOST : ZB_WIN_ERR_INTERNAL;
+        }
+
+        ++encode_seq;
+        return ZB_WIN_OK;
+    }
+
+    ZbWinStatus EncodeWithIntelVpl(
+        const ZbWinCapturedFrame* frame,
+        bool force_idr,
+        ZbWinEncodedSliceCallback cb,
+        void* user_ctx
+    ) noexcept {
+        if (vpl_session == nullptr || vpl_enc_async == nullptr || vpl_sync_op == nullptr ||
+            vpl_bitstream_mem == nullptr || !device) {
+            return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+        }
+        if (IsDeviceRemovedOrReset()) {
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
+        ZbComPtr<ID3D11Texture2D> input_tex;
+        ZbComPtr<IDXGIKeyedMutex> km;
+        bool acquired_km = false;
+        ZbWinStatus st = AcquireEncoderTexture(frame, input_tex, km, acquired_km);
+        if (st != ZB_WIN_OK) {
+            return IsDeviceRemovedOrReset() ? ZB_WIN_ERR_DEVICE_LOST : st;
+        }
+
+        ID3D11Texture2D* enc_tex = EnsureGpuYuvSurface(input_tex.Get(), frame->subresource_index, frame->pixel_format);
+        const uintptr_t enc_subres = (enc_tex == input_tex.Get()) ? static_cast<uintptr_t>(frame->subresource_index) : 0u;
+        ZbVplD3d11Mid surface_mid{enc_tex, enc_subres, false};
+
+        mfxFrameSurface1 surf{};
+        surf.Info = vpl_param.mfx.FrameInfo;
+        surf.Data.MemId = static_cast<mfxMemId>(&surface_mid);
+        surf.Data.TimeStamp = frame->capture_done_us;
+
+        mfxBitstream bs{};
+        bs.Data = vpl_bitstream_mem;
+        bs.MaxLength = vpl_bitstream_cap;
+
+        mfxEncodeCtrl ctrl{};
+        if (force_idr) {
+            ctrl.FrameType = static_cast<uint16_t>(MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF);
+        }
+
+        mfxSyncPoint syncp = nullptr;
+        mfxStatus mfx_st = vpl_enc_async(
+            vpl_session,
+            force_idr ? &ctrl : nullptr,
+            &surf,
+            &bs,
+            &syncp);
+        uint32_t busy_retries = 0;
+        while (mfx_st == MFX_WRN_DEVICE_BUSY && busy_retries < kMaxVplBusyRetries) {
+            if (IsDeviceRemovedOrReset()) {
+                mfx_st = MFX_ERR_DEVICE_LOST;
+                break;
+            }
+            ++busy_retries;
+            Sleep(1);
+            mfx_st = vpl_enc_async(vpl_session, force_idr ? &ctrl : nullptr, &surf, &bs, &syncp);
+        }
+        if (mfx_st == MFX_WRN_DEVICE_BUSY) {
+            if (acquired_km && km) {
+                (void)km->ReleaseSync(0);
+            }
+            return IsDeviceRemovedOrReset() ? ZB_WIN_ERR_DEVICE_LOST : ZB_WIN_ERR_TIMEOUT;
+        }
+
+        if (mfx_st == MFX_ERR_NONE && syncp != nullptr) {
+            mfx_st = vpl_sync_op(vpl_session, syncp, 100);
+        }
+        if (acquired_km && km) {
+            (void)km->ReleaseSync(0);
+        }
+
+        if (mfx_st == MFX_ERR_DEVICE_LOST || IsDeviceRemovedOrReset()) {
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
+        if (mfx_st == MFX_ERR_MORE_DATA) {
+            ++encode_seq;
+            return ZB_WIN_OK;
+        }
+        if (mfx_st < MFX_ERR_NONE) {
+            return ZB_WIN_ERR_INTERNAL;
+        }
+
+        if (bs.Data != nullptr && bs.DataLength > 0) {
+            const uint64_t done_us = ZbQpcNowUs();
+            const bool is_idr = force_idr || ((bs.FrameType & MFX_FRAMETYPE_IDR) != 0);
+            EmitAnnexBSlices(
+                config.codec,
+                bs.Data + bs.DataOffset,
+                bs.DataLength,
+                frame->frame_seq,
+                is_idr,
+                !is_idr && (config.intra_refresh_frames > 0),
+                done_us,
+                cb,
+                user_ctx);
+        }
+
+        ++encode_seq;
+        return ZB_WIN_OK;
+    }
+
     ZbWinStatus EncodeWithMft(
         const ZbWinCapturedFrame* frame,
         bool force_idr,
         ZbWinEncodedSliceCallback cb,
         void* user_ctx
     ) noexcept {
+        if (!mf_transform || !mf_create_dxgi_buf || !mf_create_sample || !mf_create_memory_buffer || !device) {
+            return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+        }
         ZbComPtr<ID3D11Texture2D> input_tex;
         ZbComPtr<IDXGIKeyedMutex> km;
         bool acquired_km = false;
@@ -2000,7 +3338,8 @@ ZbWinStatus zb_win_encoder_create(
     void** out_handle
 ) {
     if (config == nullptr || out_backend == nullptr || out_handle == nullptr ||
-        config->width == 0 || config->height == 0 || config->fps == 0) {
+        config->width == 0 || config->height == 0 || config->fps == 0 ||
+        config->zero_reorder_delay == 0) {
         return ZB_WIN_ERR_INVALID_ARG;
     }
     *out_handle = nullptr;
@@ -2011,11 +3350,9 @@ ZbWinStatus zb_win_encoder_create(
     }
     ctx->config = *config;
 
-    if (!ctx->TryInitNvEnc(*config)) {
-        if (!ctx->TryInitMftFallback(*config)) {
-            delete ctx;
-            return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
-        }
+    if (!ctx->TryInitHardwareLadder(*config)) {
+        delete ctx;
+        return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
     }
 
     *out_backend = ctx->backend;
@@ -2036,10 +3373,37 @@ ZbWinStatus zb_win_encoder_encode(
         return ZB_WIN_ERR_INVALID_ARG;
     }
     auto* ctx = static_cast<ZbWinEncoderContext*>(handle);
-    if (ctx->backend == ZB_WIN_BACKEND_NVENC) {
-        return ctx->EncodeWithNvEnc(frame, force_idr, mark_ltr_slot, cb, user_ctx);
+    if (ctx->backend == ZB_WIN_BACKEND_SOFTWARE || !ctx->device) {
+        return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
     }
-    return ctx->EncodeWithMft(frame, force_idr, cb, user_ctx);
+    if (ctx->IsDeviceRemovedOrReset()) {
+        return ZB_WIN_ERR_DEVICE_LOST;
+    }
+
+    const bool effective_force_idr = force_idr || ctx->force_next_idr;
+    ZbWinStatus st = ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+    switch (ctx->backend) {
+        case ZB_WIN_BACKEND_NVENC:
+            st = ctx->EncodeWithNvEnc(frame, effective_force_idr, mark_ltr_slot, cb, user_ctx);
+            break;
+        case ZB_WIN_BACKEND_AMF:
+            st = ctx->EncodeWithAmf(frame, effective_force_idr, mark_ltr_slot, cb, user_ctx);
+            break;
+        case ZB_WIN_BACKEND_INTEL_VPL:
+            st = ctx->EncodeWithIntelVpl(frame, effective_force_idr, cb, user_ctx);
+            break;
+        case ZB_WIN_BACKEND_MEDIA_FOUNDATION:
+            st = ctx->EncodeWithMft(frame, effective_force_idr, cb, user_ctx);
+            break;
+        default:
+            return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+    }
+    if (st == ZB_WIN_OK) {
+        ctx->force_next_idr = false;
+    } else if (ctx->IsDeviceRemovedOrReset()) {
+        return ZB_WIN_ERR_DEVICE_LOST;
+    }
+    return st;
 }
 
 ZbWinStatus zb_win_encoder_set_bitrate(void* handle, uint32_t bitrate_kbps, uint32_t max_kbps) {
@@ -2047,6 +3411,12 @@ ZbWinStatus zb_win_encoder_set_bitrate(void* handle, uint32_t bitrate_kbps, uint
         return ZB_WIN_ERR_INVALID_ARG;
     }
     auto* ctx = static_cast<ZbWinEncoderContext*>(handle);
+    if (ctx->backend == ZB_WIN_BACKEND_SOFTWARE || !ctx->device) {
+        return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
+    }
+    if (ctx->IsDeviceRemovedOrReset()) {
+        return ZB_WIN_ERR_DEVICE_LOST;
+    }
     ctx->config.bitrate_kbps = bitrate_kbps;
     ctx->config.max_bitrate_kbps = std::max(bitrate_kbps, max_kbps);
 
@@ -2057,7 +3427,36 @@ ZbWinStatus zb_win_encoder_set_bitrate(void* handle, uint32_t bitrate_kbps, uint
         rec.version = NvEncStructVersion(1);
         rec.reInitEncodeParams = ctx->nv_init;
         NVENCSTATUS st = ctx->nv_fn.nvEncReconfigureEncoder(ctx->nv_encoder, &rec);
+        if (st == NV_ENC_ERR_DEVICE_REMOVED) {
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
         return (st == NV_ENC_SUCCESS) ? ZB_WIN_OK : ZB_WIN_ERR_INTERNAL;
+    }
+
+    if (ctx->backend == ZB_WIN_BACKEND_AMF && ctx->amf_encoder != nullptr) {
+        const int64_t avg_bps = static_cast<int64_t>(ctx->config.bitrate_kbps) * 1000LL;
+        const int64_t peak_bps = static_cast<int64_t>(ctx->config.max_bitrate_kbps) * 1000LL;
+        if (ctx->config.codec == ZB_WIN_CODEC_H264) {
+            (void)ctx->amf_encoder->SetProperty(L"TargetBitrate", AmfVarInt64(avg_bps));
+            (void)ctx->amf_encoder->SetProperty(L"PeakBitrate", AmfVarInt64(peak_bps));
+        } else if (ctx->config.codec == ZB_WIN_CODEC_AV1) {
+            (void)ctx->amf_encoder->SetProperty(L"Av1TargetBitrate", AmfVarInt64(avg_bps));
+            (void)ctx->amf_encoder->SetProperty(L"Av1PeakBitrate", AmfVarInt64(peak_bps));
+        } else {
+            (void)ctx->amf_encoder->SetProperty(L"HevcTargetBitrate", AmfVarInt64(avg_bps));
+            (void)ctx->amf_encoder->SetProperty(L"HevcPeakBitrate", AmfVarInt64(peak_bps));
+        }
+        return ZB_WIN_OK;
+    }
+
+    if (ctx->backend == ZB_WIN_BACKEND_INTEL_VPL && ctx->vpl_session != nullptr &&
+        ctx->vpl_enc_reset != nullptr) {
+        ctx->PopulateVplParams(ctx->config);
+        mfxStatus st = ctx->vpl_enc_reset(ctx->vpl_session, &ctx->vpl_param);
+        if (st == MFX_ERR_DEVICE_LOST) {
+            return ZB_WIN_ERR_DEVICE_LOST;
+        }
+        return (st >= MFX_ERR_NONE) ? ZB_WIN_OK : ZB_WIN_ERR_INTERNAL;
     }
 
     if (ctx->backend == ZB_WIN_BACKEND_MEDIA_FOUNDATION && ctx->mf_codec_api) {
@@ -2076,18 +3475,23 @@ ZbWinStatus zb_win_encoder_set_bitrate(void* handle, uint32_t bitrate_kbps, uint
 
 ZbWinStatus zb_win_encoder_reconfigure(void* handle, const ZbWinEncoderConfig* config) {
     if (handle == nullptr || config == nullptr ||
-        config->width == 0 || config->height == 0 || config->fps == 0) {
+        config->width == 0 || config->height == 0 || config->fps == 0 ||
+        config->zero_reorder_delay == 0) {
         return ZB_WIN_ERR_INVALID_ARG;
     }
     auto* ctx = static_cast<ZbWinEncoderContext*>(handle);
-    const bool geometry_or_codec_changed =
-        (ctx->config.width != config->width ||
-         ctx->config.height != config->height ||
-         ctx->config.codec != config->codec);
+    const bool device_lost = ctx->IsDeviceRemovedOrReset();
+    const bool full_hot_reset_needed =
+        device_lost ||
+        ctx->config.width != config->width ||
+        ctx->config.height != config->height ||
+        ctx->config.codec != config->codec ||
+        ctx->config.pixel_format != config->pixel_format ||
+        ctx->config.enable_10bit != config->enable_10bit;
 
     ctx->config = *config;
 
-    if (ctx->backend == ZB_WIN_BACKEND_NVENC && !geometry_or_codec_changed &&
+    if (ctx->backend == ZB_WIN_BACKEND_NVENC && !full_hot_reset_needed &&
         ctx->nv_fn.nvEncReconfigureEncoder != nullptr) {
         ctx->PopulateNvEncConfig(*config, ctx->nv_async_enabled);
         NV_ENC_RECONFIGURE_PARAMS rec{};
@@ -2096,14 +3500,20 @@ ZbWinStatus zb_win_encoder_reconfigure(void* handle, const ZbWinEncoderConfig* c
         rec.resetEncoder = 1;
         rec.forceIDR = 1;
         if (ctx->nv_fn.nvEncReconfigureEncoder(ctx->nv_encoder, &rec) == NV_ENC_SUCCESS) {
+            ctx->force_next_idr = true;
             return ZB_WIN_OK;
         }
     }
 
+    // Zero-leak hot rebuild (stops stale pipeline, releases all dirty GPU/codec objects,
+    // re-runs strict hardware priority ladder, and forces first post-rebuild frame IDR).
     ctx->ShutdownAll();
-    if (!ctx->TryInitNvEnc(*config) && !ctx->TryInitMftFallback(*config)) {
+    if (!ctx->TryInitHardwareLadder(*config)) {
+        ctx->ShutdownAll();
         return ZB_WIN_ERR_ENCODER_UNAVAILABLE;
     }
+    ctx->encode_seq = 0;
+    ctx->force_next_idr = true;
     return ZB_WIN_OK;
 }
 

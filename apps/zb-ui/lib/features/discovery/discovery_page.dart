@@ -1,12 +1,51 @@
+import 'dart:async';
+import 'dart:io' show InternetAddress, InternetAddressType, RawDatagramSocket;
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/ffi_bridge.dart';
 import '../../core/ipc_client.dart';
 import '../../core/session_controller.dart';
 
+class _SavedWolDevice {
+  const _SavedWolDevice({
+    required this.id,
+    required this.displayName,
+    required this.macAddress,
+    required this.broadcastHost,
+    required this.port,
+    this.lastWakeMessage,
+  });
+
+  final String id;
+  final String displayName;
+  final String macAddress;
+  final String broadcastHost;
+  final int port;
+  final String? lastWakeMessage;
+
+  _SavedWolDevice copyWith({
+    String? displayName,
+    String? macAddress,
+    String? broadcastHost,
+    int? port,
+    String? lastWakeMessage,
+  }) {
+    return _SavedWolDevice(
+      id: id,
+      displayName: displayName ?? this.displayName,
+      macAddress: macAddress ?? this.macAddress,
+      broadcastHost: broadcastHost ?? this.broadcastHost,
+      port: port ?? this.port,
+      lastWakeMessage: lastWakeMessage ?? this.lastWakeMessage,
+    );
+  }
+}
+
 /// LAN auto-discovery (`_zerobound._udp.local.` / UDP 47988), 9-digit device code (3-3-3) +
-/// 6-digit dynamic PIN pairing, local host daemon status over 16B binary IPC, and QR pairing.
+/// 6-digit dynamic PIN pairing, local host daemon status over 16B binary IPC, QR pairing,
+/// and Wake-on-LAN (WOL) 3-packet magic burst wake for offline saved devices.
 class DiscoveryPage extends StatefulWidget {
   const DiscoveryPage({
     super.key,
@@ -22,6 +61,9 @@ class DiscoveryPage extends StatefulWidget {
 }
 
 class _DiscoveryPageState extends State<DiscoveryPage> {
+  static const int _wolMagicBytes = 102;
+  static const int _wolBurstCount = 3;
+
   final TextEditingController _deviceCodeCtrl = TextEditingController();
   final TextEditingController _pinCtrl = TextEditingController();
   final TextEditingController _addrCtrl = TextEditingController(text: '127.0.0.1');
@@ -29,6 +71,17 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
   bool _allowUnattended = false;
   bool _lanOnlyOffline = false;
   String? _formError;
+  String? _wolFeedbackBanner;
+
+  final List<_SavedWolDevice> _savedOfflineDevices = <_SavedWolDevice>[
+    const _SavedWolDevice(
+      id: 'saved-workstation-01',
+      displayName: '书房台式机 (离线休眠)',
+      macAddress: '02:42:AC:11:00:08',
+      broadcastHost: '255.255.255.255',
+      port: 9,
+    ),
+  ];
 
   @override
   void initState() {
@@ -54,6 +107,264 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
       buf.write(clipped[i]);
     }
     return buf.toString();
+  }
+
+  /// Strict MAC parser matching `crates/zb-daemon/src/imp/wol.rs`:
+  /// accepts `AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF` and rejects all-zero,
+  /// broadcast (`FF:FF:FF:FF:FF:FF`), and multicast MACs (`(firstByte & 0x01) != 0`).
+  static ({List<int>? bytes, String? normalized, String? error}) _parseAndValidateMac(String raw) {
+    final trimmed = raw.trim();
+    final colonMatch = RegExp(r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$').hasMatch(trimmed);
+    final dashMatch = RegExp(r'^([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}$').hasMatch(trimmed);
+    if (!colonMatch && !dashMatch) {
+      return (
+        bytes: null,
+        normalized: null,
+        error: 'MAC 格式非法，请使用 AA:BB:CC:DD:EE:FF 或 AA-BB-CC-DD-EE-FF',
+      );
+    }
+    final sep = colonMatch ? ':' : '-';
+    final parts = trimmed.split(sep);
+    final bytes = parts.map((String p) => int.parse(p, radix: 16)).toList(growable: false);
+
+    final isZero = bytes.every((int b) => b == 0x00);
+    if (isZero) {
+      return (bytes: null, normalized: null, error: '拒绝全零 MAC (00:00:00:00:00:00)');
+    }
+    final isBroadcast = bytes.every((int b) => b == 0xFF);
+    if (isBroadcast) {
+      return (bytes: null, normalized: null, error: '拒绝广播 MAC (FF:FF:FF:FF:FF:FF)');
+    }
+    if ((bytes[0] & 0x01) != 0) {
+      return (
+        bytes: null,
+        normalized: null,
+        error: '拒绝组播 MAC（首字节最低位为 1，请填写单播网卡 MAC）',
+      );
+    }
+
+    final normalized =
+        bytes.map((int b) => b.toRadixString(16).toUpperCase().padLeft(2, '0')).join(':');
+    return (bytes: bytes, normalized: normalized, error: null);
+  }
+
+  static Uint8List _buildWolMagicPacket(List<int> macBytes) {
+    final packet = Uint8List(_wolMagicBytes);
+    for (var i = 0; i < 6; i++) {
+      packet[i] = 0xFF;
+    }
+    for (var rep = 0; rep < 16; rep++) {
+      final offset = 6 + rep * 6;
+      for (var b = 0; b < 6; b++) {
+        packet[offset + b] = macBytes[b];
+      }
+    }
+    return packet;
+  }
+
+  Future<String> _sendWolMagicBurst({
+    required List<int> macBytes,
+    required String normalizedMac,
+    required String broadcastHost,
+    required int port,
+  }) async {
+    final packet = _buildWolMagicPacket(macBytes);
+    final targetIp = InternetAddress.tryParse(broadcastHost) ?? InternetAddress('255.255.255.255');
+    final isIpv6 = targetIp.type == InternetAddressType.IPv6;
+    final bindAddr = isIpv6 ? InternetAddress.anyIPv6 : InternetAddress.anyIPv4;
+    RawDatagramSocket? socket;
+    try {
+      socket = await RawDatagramSocket.bind(bindAddr, 0);
+      if (!isIpv6) {
+        socket.broadcastEnabled = true;
+      }
+      for (var i = 0; i < _wolBurstCount; i++) {
+        final sent = socket.send(packet, targetIp, port);
+        if (sent != _wolMagicBytes) {
+          return 'WOL 魔术包发送字节数异常：期望 $_wolMagicBytes B，实际 $sent B';
+        }
+        if (i + 1 < _wolBurstCount) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      }
+      return '已发送 3 组魔术包 (3 × 102 B) 至 ${targetIp.address}:$port · MAC $normalizedMac';
+    } on Object catch (err) {
+      return 'WOL 广播发送失败 ($err)';
+    } finally {
+      socket?.close();
+    }
+  }
+
+  Future<void> _wakeSavedDevice(_SavedWolDevice device) async {
+    final parsed = _parseAndValidateMac(device.macAddress);
+    if (parsed.bytes == null || parsed.normalized == null) {
+      setState(() => _wolFeedbackBanner = parsed.error ?? 'MAC 地址校验失败');
+      return;
+    }
+    final status = await _sendWolMagicBurst(
+      macBytes: parsed.bytes!,
+      normalizedMac: parsed.normalized!,
+      broadcastHost: device.broadcastHost,
+      port: device.port,
+    );
+    if (!mounted) return;
+    setState(() {
+      _wolFeedbackBanner = '${device.displayName}：$status';
+      final idx = _savedOfflineDevices.indexWhere((_SavedWolDevice d) => d.id == device.id);
+      if (idx >= 0) {
+        _savedOfflineDevices[idx] = _savedOfflineDevices[idx].copyWith(lastWakeMessage: status);
+      }
+    });
+  }
+
+  void _openWolMacDialog({_SavedWolDevice? existing, DiscoveredHost? offlineHost}) {
+    final nameCtrl = TextEditingController(
+      text: existing?.displayName ?? offlineHost?.displayName ?? '我的离线主机',
+    );
+    final macCtrl = TextEditingController(
+      text: existing?.macAddress ?? '',
+    );
+    final bcastCtrl = TextEditingController(
+      text: existing?.broadcastHost ?? '255.255.255.255',
+    );
+    final portCtrl = TextEditingController(
+      text: (existing?.port ?? 9).toString(),
+    );
+
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext ctx) {
+        String? macError;
+        return StatefulBuilder(
+          builder: (BuildContext dialogCtx, void Function(void Function()) setLocalState) {
+            return AlertDialog(
+              title: const Text('Wake-on-LAN (WOL) 远程唤醒与 MAC 录入'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const Text(
+                      '录入目标物理网卡单播 MAC（将连续发送 3 组 102 字节标准 AMD 魔术包，严禁全零/广播/组播地址）。',
+                      style: TextStyle(fontSize: 12, color: Colors.white70),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: nameCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '设备备注名称',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: macCtrl,
+                      decoration: InputDecoration(
+                        labelText: 'MAC 地址 (AA:BB:CC:DD:EE:FF 或 AA-BB-CC-DD-EE-FF)',
+                        hintText: '02:42:AC:11:00:08',
+                        border: const OutlineInputBorder(),
+                        errorText: macError,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          flex: 3,
+                          child: TextField(
+                            controller: bcastCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '子网广播地址',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          flex: 1,
+                          child: TextField(
+                            controller: portCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: '端口',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                FilledButton.icon(
+                  icon: const Icon(Icons.power_settings_new),
+                  label: const Text('保存并发送 3 组魔术包'),
+                  onPressed: () async {
+                    final parsed = _parseAndValidateMac(macCtrl.text);
+                    if (parsed.bytes == null || parsed.normalized == null) {
+                      setLocalState(() => macError = parsed.error);
+                      return;
+                    }
+                    final bcast = bcastCtrl.text.trim().isEmpty
+                        ? '255.255.255.255'
+                        : bcastCtrl.text.trim();
+                    if (InternetAddress.tryParse(bcast) == null) {
+                      setLocalState(() => macError = '广播地址 IP 格式无效');
+                      return;
+                    }
+                    final port = int.tryParse(portCtrl.text.trim()) ?? 9;
+                    if (port < 1 || port > 65535) {
+                      setLocalState(() => macError = 'UDP 端口需在 1..65535（默认 9）');
+                      return;
+                    }
+
+                    final device = _SavedWolDevice(
+                      id: existing?.id ??
+                          offlineHost?.hostId ??
+                          'wol-${DateTime.now().millisecondsSinceEpoch}',
+                      displayName: nameCtrl.text.trim().isEmpty ? '离线设备' : nameCtrl.text.trim(),
+                      macAddress: parsed.normalized!,
+                      broadcastHost: bcast,
+                      port: port,
+                    );
+                    Navigator.of(ctx).pop();
+
+                    final status = await _sendWolMagicBurst(
+                      macBytes: parsed.bytes!,
+                      normalizedMac: parsed.normalized!,
+                      broadcastHost: bcast,
+                      port: port,
+                    );
+                    if (!mounted) return;
+                    setState(() {
+                      final idx =
+                          _savedOfflineDevices.indexWhere((_SavedWolDevice d) => d.id == device.id);
+                      final updated = device.copyWith(lastWakeMessage: status);
+                      if (idx >= 0) {
+                        _savedOfflineDevices[idx] = updated;
+                      } else {
+                        _savedOfflineDevices.insert(0, updated);
+                      }
+                      _wolFeedbackBanner = '${updated.displayName}：$status';
+                    });
+                  },
+                ),
+              ],
+            );
+          },
+        );
+      },
+    ).whenComplete(() {
+      nameCtrl.dispose();
+      macCtrl.dispose();
+      bcastCtrl.dispose();
+      portCtrl.dispose();
+    });
   }
 
   Future<void> _connectByPairingForm() async {
@@ -142,7 +453,8 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       setLocalState(() => parseError = '无效的 zerobound:// 配对 URI');
                       return;
                     }
-                    final code = SessionController.parseDeviceCode9(uri.queryParameters['code'] ?? '');
+                    final code =
+                        SessionController.parseDeviceCode9(uri.queryParameters['code'] ?? '');
                     final pin = uri.queryParameters['pin'] ?? '';
                     if (code == null || !SessionController.isValidPin6(pin)) {
                       setLocalState(() => parseError = 'URI 缺少合法的 9 位设备码或 6 位 PIN');
@@ -185,6 +497,8 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
             _buildPairingFormCard(context),
             const SizedBox(height: 16),
             _buildDiscoveredHostsCard(context, hosts),
+            const SizedBox(height: 16),
+            _buildSavedOfflineWolCard(context),
           ],
         );
       },
@@ -402,11 +716,11 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Row(
+            const Row(
               children: <Widget>[
-                const Icon(Icons.radar, color: Colors.lightGreenAccent),
-                const SizedBox(width: 8),
-                const Text(
+                Icon(Icons.radar, color: Colors.lightGreenAccent),
+                SizedBox(width: 8),
+                Text(
                   '局域网自动发现 (_zerobound._udp.local. / UDP 47988)',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                 ),
@@ -426,20 +740,118 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                 (DiscoveredHost host) => ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: CircleAvatar(
-                    backgroundColor: Colors.teal.shade800,
+                    backgroundColor: host.isOnline ? Colors.teal.shade800 : Colors.blueGrey.shade800,
                     child: Text(host.osTag.substring(0, 1).toUpperCase()),
                   ),
                   title: Text('${host.displayName} (${host.formattedCode})'),
                   subtitle: Text(
-                    '${host.address}:${host.port} · ${host.osTag} · RTT ~${host.rttHintMs.toStringAsFixed(1)} ms'
+                    '${host.address}:${host.port} · ${host.osTag} · '
+                    '${host.isOnline ? 'RTT ~${host.rttHintMs.toStringAsFixed(1)} ms' : '离线（支持 WOL 远程开机）'}'
                     '${host.hasIpv6 ? ' · IPv6 Ready' : ''}',
                   ),
-                  trailing: FilledButton.tonal(
-                    onPressed: () => _connectDiscoveredHost(host),
-                    child: const Text('连接'),
-                  ),
+                  trailing: host.isOnline
+                      ? FilledButton.tonal(
+                          onPressed: () => _connectDiscoveredHost(host),
+                          child: const Text('连接'),
+                        )
+                      : OutlinedButton.icon(
+                          onPressed: () => _openWolMacDialog(offlineHost: host),
+                          icon: const Icon(Icons.power_settings_new, size: 16),
+                          label: const Text('WOL 唤醒'),
+                        ),
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSavedOfflineWolCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                const Icon(Icons.power_settings_new, color: Colors.amberAccent),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '已保存离线设备 · Wake-on-LAN 远程唤醒 (3 组 102B 魔术包)',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _openWolMacDialog(),
+                  icon: const Icon(Icons.add_circle_outline, size: 16),
+                  label: const Text('录入 MAC'),
+                ),
+              ],
+            ),
+            if (_wolFeedbackBanner != null) ...<Widget>[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0x3322C55E),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0x7722C55E)),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const Icon(Icons.check_circle_outline, size: 16, color: Colors.lightGreenAccent),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _wolFeedbackBanner!,
+                        style: const TextStyle(fontSize: 12.5, color: Colors.white),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => setState(() => _wolFeedbackBanner = null),
+                      icon: const Icon(Icons.close, size: 16),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            ..._savedOfflineDevices.map(
+              (_SavedWolDevice dev) => ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFF1E293B),
+                  child: Icon(Icons.computer, color: Colors.amberAccent, size: 18),
+                ),
+                title: Text(dev.displayName),
+                subtitle: Text(
+                  'MAC ${dev.macAddress} · 广播 ${dev.broadcastHost}:${dev.port}'
+                  '${dev.lastWakeMessage != null ? '\n${dev.lastWakeMessage}' : ''}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                isThreeLine: dev.lastWakeMessage != null,
+                trailing: Wrap(
+                  spacing: 6,
+                  children: <Widget>[
+                    IconButton(
+                      tooltip: '编辑 MAC / 广播地址',
+                      onPressed: () => _openWolMacDialog(existing: dev),
+                      icon: const Icon(Icons.edit, size: 18),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => _wakeSavedDevice(dev),
+                      icon: const Icon(Icons.bolt, size: 16),
+                      label: const Text('WOL 唤醒'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ],
         ),
       ),

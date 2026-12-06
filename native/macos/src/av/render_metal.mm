@@ -1,4 +1,5 @@
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CGColorSpace.h>
 #import <CoreVideo/CVMetalTexture.h>
 #import <CoreVideo/CVMetalTextureCache.h>
 #import <CoreVideo/CoreVideo.h>
@@ -27,9 +28,52 @@ struct VertexOut {
 struct ColorParams {
     uint32_t is_full_range;
     uint32_t is_bt2020;
-    uint32_t _pad0;
-    uint32_t _pad1;
+    uint32_t is_pq_hdr;
+    uint32_t tonemap_op;      // 0 = bypass/passthrough, 1 = ACES Filmic, 2 = Extended Reinhard
+    float sdr_target_nits;    // e.g. 203.0
+    float source_peak_nits;   // e.g. 1000.0
+    float _pad0;
+    float _pad1;
 };
+
+static inline float3 pq_eotf_nits(float3 pq) {
+    constexpr float m1 = 2610.0f / 16384.0f;
+    constexpr float m2 = 2523.0f / 32.0f;
+    constexpr float c1 = 3424.0f / 4096.0f;
+    constexpr float c2 = 2413.0f / 128.0f;
+    constexpr float c3 = 2392.0f / 128.0f;
+    float3 e = clamp(pq, 0.0f, 1.0f);
+    float3 ep = pow(max(e, float3(1e-6f)), float3(1.0f / m2));
+    float3 num = max(ep - float3(c1), float3(0.0f));
+    float3 den = max(float3(c2) - float3(c3) * ep, float3(1e-6f));
+    float3 lin = pow(num / den, float3(1.0f / m1));
+    return clamp(lin * 10000.0f, 0.0f, 10000.0f);
+}
+
+static inline float3 bt2020_to_bt709_linear(float3 c) {
+    float3 r;
+    r.x =  1.6604910f * c.x - 0.5876411f * c.y - 0.0728499f * c.z;
+    r.y = -0.1245505f * c.x + 1.1328999f * c.y - 0.0083494f * c.z;
+    r.z = -0.0181508f * c.x - 0.1005789f * c.y + 1.1187297f * c.z;
+    return max(r, float3(0.0f));
+}
+
+static inline float3 tonemap_aces_filmic(float3 x) {
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+}
+
+static inline float3 tonemap_reinhard(float3 x, float white_point) {
+    float wp = max(white_point, 1.0f);
+    float inv_wp2 = 1.0f / (wp * wp);
+    return clamp((x * (1.0f + x * inv_wp2)) / (1.0f + x), 0.0f, 1.0f);
+}
+
+static inline float3 linear_to_bt709_oetf(float3 lin) {
+    float3 c = clamp(lin, 0.0f, 1.0f);
+    float3 lo = 4.5f * c;
+    float3 hi = 1.099f * pow(max(c, float3(1e-6f)), float3(0.45f)) - 0.099f;
+    return clamp(select(hi, lo, c < float3(0.018f)), 0.0f, 1.0f);
+}
 
 vertex VertexOut vertex_fullscreen(uint vid [[vertex_id]]) {
     VertexOut out;
@@ -73,16 +117,27 @@ fragment float4 fragment_nv12(
 
     float3 rgb;
     if (params.is_bt2020 != 0u) {
-        rgb.r = y + 1.4746 * v;
-        rgb.g = y - 0.16455 * u - 0.57135 * v;
-        rgb.b = y + 1.8814 * u;
+        rgb.r = y + 1.4746f * v;
+        rgb.g = y - 0.16455f * u - 0.57135f * v;
+        rgb.b = y + 1.8814f * u;
     } else {
-        rgb.r = y + 1.5748 * v;
-        rgb.g = y - 0.187324 * u - 0.468124 * v;
-        rgb.b = y + 1.8556 * u;
+        rgb.r = y + 1.5748f * v;
+        rgb.g = y - 0.187324f * u - 0.468124f * v;
+        rgb.b = y + 1.8556f * u;
     }
 
-    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+    rgb = clamp(rgb, 0.0f, 1.0f);
+    if (params.is_pq_hdr != 0u && params.tonemap_op != 0u) {
+        float sdr_ref = max(params.sdr_target_nits, 80.0f);
+        float3 lin2020 = pq_eotf_nits(rgb) / sdr_ref;
+        float3 lin709 = bt2020_to_bt709_linear(lin2020);
+        float3 mapped = (params.tonemap_op == 2u)
+            ? tonemap_reinhard(lin709, max(params.source_peak_nits / sdr_ref, 1.0f))
+            : tonemap_aces_filmic(lin709);
+        return float4(linear_to_bt709_oetf(mapped), 1.0f);
+    }
+
+    return float4(rgb, 1.0f);
 }
 
 fragment float4 fragment_bgra(
@@ -95,20 +150,31 @@ fragment float4 fragment_bgra(
 }
 )MSL";
 
-struct ColorParams {
+struct alignas(16) ColorParams {
     uint32_t is_full_range;
     uint32_t is_bt2020;
-    uint32_t _pad0;
-    uint32_t _pad1;
+    uint32_t is_pq_hdr;
+    uint32_t tonemap_op;
+    float sdr_target_nits;
+    float source_peak_nits;
+    float _pad0;
+    float _pad1;
 };
 
 struct ZbMetalRendererState {
     CAMetalLayer* layer = nil;
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> command_queue = nil;
-    id<MTLRenderPipelineState> nv12_pipeline = nil;
-    id<MTLRenderPipelineState> bgra_pipeline = nil;
+    id<MTLRenderPipelineState> nv12_pipeline_sdr = nil;
+    id<MTLRenderPipelineState> bgra_pipeline_sdr = nil;
+    id<MTLRenderPipelineState> nv12_pipeline_hdr = nil;
+    id<MTLRenderPipelineState> bgra_pipeline_hdr = nil;
     CVMetalTextureCacheRef texture_cache = nullptr;
+    CGColorSpaceRef pq_colorspace = nullptr;
+    CGColorSpaceRef sdr_colorspace = nullptr;
+    uint32_t tonemap_op = 1u;  // 1 = ACES Filmic (default for HDR10->SDR), 2 = Extended Reinhard
+    float sdr_target_nits = 203.0f;
+    float source_peak_nits = 1000.0f;
     std::mutex mutex;
 };
 
@@ -124,6 +190,20 @@ inline bool is_bt2020_buffer(CVPixelBufferRef pb) noexcept {
         CFRelease(primaries);
     }
     return bt2020;
+}
+
+inline bool is_pq_hdr_buffer(CVPixelBufferRef pb) noexcept {
+    CFTypeRef transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nullptr);
+    bool is_pq = false;
+    if (transfer != nullptr) {
+        if (CFGetTypeID(transfer) == CFStringGetTypeID()) {
+            is_pq = (CFStringCompare(static_cast<CFStringRef>(transfer),
+                                     kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                                     0) == kCFCompareEqualTo);
+        }
+        CFRelease(transfer);
+    }
+    return is_pq;
 }
 
 id<MTLRenderPipelineState> build_pipeline(
@@ -203,11 +283,15 @@ ZbMacStatus zb_mac_metal_renderer_create(
             return ZB_MAC_ERR_INTERNAL;
         }
 
-        id<MTLRenderPipelineState> nv12_pso =
-            build_pipeline(device, library, @"fragment_nv12", layer.pixelFormat);
-        id<MTLRenderPipelineState> bgra_pso =
-            build_pipeline(device, library, @"fragment_bgra", layer.pixelFormat);
-        if (nv12_pso == nil || bgra_pso == nil) {
+        id<MTLRenderPipelineState> nv12_pso_sdr =
+            build_pipeline(device, library, @"fragment_nv12", MTLPixelFormatBGRA8Unorm);
+        id<MTLRenderPipelineState> bgra_pso_sdr =
+            build_pipeline(device, library, @"fragment_bgra", MTLPixelFormatBGRA8Unorm);
+        id<MTLRenderPipelineState> nv12_pso_hdr =
+            build_pipeline(device, library, @"fragment_nv12", MTLPixelFormatRGBA16Float);
+        id<MTLRenderPipelineState> bgra_pso_hdr =
+            build_pipeline(device, library, @"fragment_bgra", MTLPixelFormatRGBA16Float);
+        if (nv12_pso_sdr == nil || bgra_pso_sdr == nil) {
             return ZB_MAC_ERR_INTERNAL;
         }
 
@@ -226,9 +310,13 @@ ZbMacStatus zb_mac_metal_renderer_create(
         state->layer = layer;
         state->device = device;
         state->command_queue = queue;
-        state->nv12_pipeline = nv12_pso;
-        state->bgra_pipeline = bgra_pso;
+        state->nv12_pipeline_sdr = nv12_pso_sdr;
+        state->bgra_pipeline_sdr = bgra_pso_sdr;
+        state->nv12_pipeline_hdr = nv12_pso_hdr;
+        state->bgra_pipeline_hdr = bgra_pso_hdr;
         state->texture_cache = cache;
+        state->pq_colorspace = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+        state->sdr_colorspace = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
 
         *out_handle = static_cast<void*>(state);
         return ZB_MAC_OK;
@@ -259,10 +347,30 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
             return ZB_MAC_ERR_UNSUPPORTED;
         }
 
+        const bool is_bt2020 = !is_bgra && (is_bt2020_buffer(pixel_buffer) || is_p010);
+        const bool is_pq = !is_bgra && (is_pq_hdr_buffer(pixel_buffer) || (is_p010 && is_bt2020));
+        const bool wants_edr_hdr =
+            is_pq && st->layer.wantsExtendedDynamicRangeContent && st->nv12_pipeline_hdr != nil;
+
+        const MTLPixelFormat target_fmt =
+            wants_edr_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+        if (st->layer.pixelFormat != target_fmt) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            st->layer.pixelFormat = target_fmt;
+            if (wants_edr_hdr && st->pq_colorspace != nullptr) {
+                st->layer.colorspace = st->pq_colorspace;
+            } else if (!wants_edr_hdr && st->sdr_colorspace != nullptr) {
+                st->layer.colorspace = st->sdr_colorspace;
+            }
+            [CATransaction commit];
+        }
+
         id<CAMetalDrawable> drawable = [st->layer nextDrawable];
         if (drawable == nil) {
             return ZB_MAC_OK;
         }
+        const bool drawable_is_fp16 = (drawable.texture.pixelFormat == MTLPixelFormatRGBA16Float);
 
         CVMetalTextureRef cv_tex_0 = nullptr;
         CVMetalTextureRef cv_tex_1 = nullptr;
@@ -351,16 +459,31 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
 
         id<MTLRenderCommandEncoder> enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
         if (is_bgra) {
-            [enc setRenderPipelineState:st->bgra_pipeline];
+            id<MTLRenderPipelineState> bgra_pso =
+                (drawable_is_fp16 && st->bgra_pipeline_hdr != nil) ? st->bgra_pipeline_hdr
+                                                                   : st->bgra_pipeline_sdr;
+            [enc setRenderPipelineState:bgra_pso];
             [enc setFragmentTexture:mtl_tex_0 atIndex:0];
         } else {
             const bool is_full = (pix_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                                   pix_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+            const bool layer_hdr_passthrough =
+                drawable_is_fp16 && st->layer.wantsExtendedDynamicRangeContent;
+
             ColorParams params{};
             params.is_full_range = is_full ? 1u : 0u;
-            params.is_bt2020 = is_bt2020_buffer(pixel_buffer) ? 1u : 0u;
+            params.is_bt2020 = is_bt2020 ? 1u : 0u;
+            params.is_pq_hdr = is_pq ? 1u : 0u;
+            params.tonemap_op = (is_pq && !layer_hdr_passthrough) ? st->tonemap_op : 0u;
+            params.sdr_target_nits = st->sdr_target_nits;
+            params.source_peak_nits = st->source_peak_nits;
+            params._pad0 = 0.0f;
+            params._pad1 = 0.0f;
 
-            [enc setRenderPipelineState:st->nv12_pipeline];
+            id<MTLRenderPipelineState> nv12_pso =
+                (drawable_is_fp16 && st->nv12_pipeline_hdr != nil) ? st->nv12_pipeline_hdr
+                                                                   : st->nv12_pipeline_sdr;
+            [enc setRenderPipelineState:nv12_pso];
             [enc setFragmentTexture:mtl_tex_0 atIndex:0];
             [enc setFragmentTexture:mtl_tex_1 atIndex:1];
             [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
@@ -420,8 +543,18 @@ void zb_mac_metal_renderer_destroy(void* handle) {
             CFRelease(st->texture_cache);
             st->texture_cache = nullptr;
         }
-        st->nv12_pipeline = nil;
-        st->bgra_pipeline = nil;
+        if (st->pq_colorspace != nullptr) {
+            CGColorSpaceRelease(st->pq_colorspace);
+            st->pq_colorspace = nullptr;
+        }
+        if (st->sdr_colorspace != nullptr) {
+            CGColorSpaceRelease(st->sdr_colorspace);
+            st->sdr_colorspace = nullptr;
+        }
+        st->nv12_pipeline_sdr = nil;
+        st->bgra_pipeline_sdr = nil;
+        st->nv12_pipeline_hdr = nil;
+        st->bgra_pipeline_hdr = nil;
         st->command_queue = nil;
         st->device = nil;
         st->layer = nil;

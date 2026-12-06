@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 
@@ -7,15 +8,48 @@ import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
 import '../../core/session_controller.dart';
 
+class _DisplayTargetOption {
+  const _DisplayTargetOption({
+    required this.index,
+    required this.label,
+    required this.subtitle,
+    required this.isVirtual,
+  });
+
+  final int index;
+  final String label;
+  final String subtitle;
+  final bool isVirtual;
+}
+
+class _IddMonitorPreset {
+  const _IddMonitorPreset({
+    required this.label,
+    required this.width,
+    required this.height,
+    required this.fps,
+    required this.bitrateKbps,
+  });
+
+  final String label;
+  final int width;
+  final int height;
+  final int fps;
+  final int bitrateKbps;
+}
+
 /// Transparent (`alpha = 0`) streaming overlay placed above the native zero-copy GPU video
 /// host (`DirectComposition` / `CAMetalLayer` / Android `SurfaceView`).
 ///
 /// Renders:
 /// 1. Top floating capsule real-time link topology badge (`LAN 直连` / `IPv6 P2P` / `NAT 打洞 P2P` /
 ///    `Relay 兜底`) + RTT / pipeline latency / FPS / bitrate / loss metrics.
-/// 2. Collapsible quick action bar (FPS pointer lock, privacy screen, virtual monitor indicator,
-///    SAS `Ctrl+Alt+Del`, key release flush, transfer panel, HUD editor, disconnect).
-/// 3. Mobile/Android programmable virtual game HUD & dual-mode touch interaction layer.
+/// 2. Live status banners for privacy screen (`5s` heartbeat watchdog + `3x Ctrl+Alt+Del` escape),
+///    `0-RTT` migration `600 ms` input freeze protection, and Session 0 UAC/SAS penetration feedback.
+/// 3. Collapsible quick action bar with multi-monitor / IDD virtual display quick-switch menu
+///    (`16:9` / `21:9` / `20:9` / `4K@144`), FPS pointer lock, privacy screen, UAC/SAS penetration,
+///    anti-stuck-key flush, transfer panel, HUD editor, and disconnect.
+/// 4. Mobile/Android programmable virtual game HUD & dual-mode touch interaction layer.
 class ViewerOverlayPage extends StatefulWidget {
   const ViewerOverlayPage({
     super.key,
@@ -37,7 +71,70 @@ class ViewerOverlayPage extends StatefulWidget {
 }
 
 class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
+  static const List<_DisplayTargetOption> _displayTargets = <_DisplayTargetOption>[
+    _DisplayTargetOption(
+      index: 0,
+      label: '物理主屏 #1',
+      subtitle: 'DXGI / ScreenCaptureKit 主输出',
+      isVirtual: false,
+    ),
+    _DisplayTargetOption(
+      index: 1,
+      label: '物理副屏 #2',
+      subtitle: '异构 DPI 独立虚拟桌面坐标映射',
+      isVirtual: false,
+    ),
+    _DisplayTargetOption(
+      index: 2,
+      label: '多屏融合视图',
+      subtitle: '合并虚拟桌面包围盒全景',
+      isVirtual: false,
+    ),
+    _DisplayTargetOption(
+      index: 3,
+      label: 'IDD 虚拟显示器',
+      subtitle: '动态匹配客户端比例 · 断连自动回滚',
+      isVirtual: true,
+    ),
+  ];
+
+  static const List<_IddMonitorPreset> _displayPresets = <_IddMonitorPreset>[
+    _IddMonitorPreset(
+      label: '16:9 · 1080p@144',
+      width: 1920,
+      height: 1080,
+      fps: 144,
+      bitrateKbps: 35000,
+    ),
+    _IddMonitorPreset(
+      label: '21:9 · 3440×1440@120',
+      width: 3440,
+      height: 1440,
+      fps: 120,
+      bitrateKbps: 55000,
+    ),
+    _IddMonitorPreset(
+      label: '20:9 · 2400×1080@120',
+      width: 2400,
+      height: 1080,
+      fps: 120,
+      bitrateKbps: 32000,
+    ),
+    _IddMonitorPreset(
+      label: '4K@144 · 3840×2160',
+      width: 3840,
+      height: 2160,
+      fps: 144,
+      bitrateKbps: 80000,
+    ),
+  ];
+
   bool _toolbarExpanded = false;
+  bool _displayMenuExpanded = false;
+  int _selectedDisplayIndex = 0;
+  String? _uacStatusNotice;
+  Timer? _noticeTimer;
+
   final Map<int, Offset> _activePointers = <int, Offset>{};
   final Map<String, Offset> _stickOffsets = <String, Offset>{};
   final Map<String, Offset> _lookPadLastPos = <String, Offset>{};
@@ -47,7 +144,16 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   final Set<String> _toggledControlIds = <String>{};
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.controller.streamConfig.useVirtualMonitor) {
+      _selectedDisplayIndex = 3;
+    }
+  }
+
+  @override
   void dispose() {
+    _noticeTimer?.cancel();
     _activePointers.clear();
     _stickOffsets.clear();
     _lookPadLastPos.clear();
@@ -56,6 +162,59 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     _pressedControlIds.clear();
     _toggledControlIds.clear();
     super.dispose();
+  }
+
+  void _showTransientNotice(String message) {
+    _noticeTimer?.cancel();
+    setState(() => _uacStatusNotice = message);
+    _noticeTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) {
+        setState(() => _uacStatusNotice = null);
+      }
+    });
+  }
+
+  void _triggerUacSasPenetration() {
+    final ctrl = widget.controller;
+    ctrl.sendShortcutCombo(<int>[
+      HidKey.leftCtrl,
+      HidKey.leftAlt,
+      0x4C, // HID Delete
+    ]);
+    if (ctrl.privacyScreenEnabled) {
+      ctrl.togglePrivacyScreen();
+    }
+    _showTransientNotice(
+      'Session 0 UAC / Ctrl+Alt+Del (SendSAS) 穿透已触发 · 安全桌面恢复 <= 150 ms · 隐私屏已自动撤除',
+    );
+  }
+
+  void _selectDisplayTarget(_DisplayTargetOption option) {
+    final cfg = widget.controller.streamConfig;
+    setState(() => _selectedDisplayIndex = option.index);
+    widget.controller.updateStreamConfig(
+      cfg.copyWith(useVirtualMonitor: option.isVirtual),
+    );
+    _showTransientNotice(
+      option.isVirtual
+          ? '已切换至 IDD 虚拟显示器 (${cfg.width}×${cfg.height}@${cfg.fps}Hz)，会话结束自动回滚原拓扑'
+          : '已切换显示输出：${option.label}',
+    );
+  }
+
+  void _applyDisplayPreset(_IddMonitorPreset preset) {
+    final cfg = widget.controller.streamConfig;
+    setState(() => _selectedDisplayIndex = 3);
+    widget.controller.updateStreamConfig(
+      cfg.copyWith(
+        useVirtualMonitor: true,
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps,
+        bitrateKbps: preset.bitrateKbps,
+      ),
+    );
+    _showTransientNotice('IDD 虚拟屏档位已应用：${preset.label}');
   }
 
   Color _badgeColor(ZbLinkBadge badge) {
@@ -142,8 +301,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     return AnimatedBuilder(
       animation: widget.controller,
       builder: (BuildContext context, _) {
-        final metrics = widget.controller.metrics;
-        final profile = widget.controller.activeHudProfile;
+        final ctrl = widget.controller;
+        final metrics = ctrl.metrics;
+        final profile = ctrl.activeHudProfile;
+        final isMigrating = ctrl.lifecycle == SessionLifecycleState.migrating;
 
         return Scaffold(
           // MANDATORY: alpha = 0 transparent surface exposing native GPU video layer underneath.
@@ -167,16 +328,16 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                   ),
 
                   // Programmable Virtual Game HUD Layer (Android / optional desktop preview).
-                  if (widget.controller.hudVisible)
+                  if (ctrl.hudVisible)
                     ...profile.controls.map(
-                      (HudControl ctrl) => _buildLiveHudControl(
-                        ctrl,
+                      (HudControl hudCtrl) => _buildLiveHudControl(
+                        hudCtrl,
                         viewport,
                         profile.globalOpacity,
                       ),
                     ),
 
-                  // Top Floating Capsule: Real-Time Link Topology Badge & Quick Controls.
+                  // Top Floating Capsule: Real-Time Link Topology Badge, Safety Badges & Quick Controls.
                   Positioned(
                     top: 12,
                     left: 12,
@@ -185,10 +346,26 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          _buildTopLinkBadgeCapsule(metrics),
+                          _buildTopLinkBadgeCapsule(metrics, isMigrating),
+                          if (isMigrating) ...<Widget>[
+                            const SizedBox(height: 6),
+                            _buildMigrationProtectionBanner(),
+                          ],
+                          if (ctrl.privacyScreenEnabled) ...<Widget>[
+                            const SizedBox(height: 6),
+                            _buildPrivacyWatchdogBadge(),
+                          ],
+                          if (_uacStatusNotice != null) ...<Widget>[
+                            const SizedBox(height: 6),
+                            _buildUacStatusNoticeBanner(_uacStatusNotice!),
+                          ],
                           if (_toolbarExpanded) ...<Widget>[
                             const SizedBox(height: 8),
                             _buildQuickControlToolbar(),
+                          ],
+                          if (_toolbarExpanded && _displayMenuExpanded) ...<Widget>[
+                            const SizedBox(height: 8),
+                            _buildMultiMonitorIddMenu(),
                           ],
                         ],
                       ),
@@ -203,9 +380,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     );
   }
 
-  Widget _buildTopLinkBadgeCapsule(ZbSessionMetrics metrics) {
+  Widget _buildTopLinkBadgeCapsule(ZbSessionMetrics metrics, bool isMigrating) {
     final badgeColor = _badgeColor(metrics.linkBadge);
     final bitrateMbps = (metrics.bitrateKbps / 1000.0).toStringAsFixed(1);
+    final cfg = widget.controller.streamConfig;
 
     return Align(
       alignment: Alignment.topCenter,
@@ -216,7 +394,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ),
         child: InkWell(
           customBorder: const StadiumBorder(),
-          onTap: () => setState(() => _toolbarExpanded = !_toolbarExpanded),
+          onTap: () => setState(() {
+            _toolbarExpanded = !_toolbarExpanded;
+            if (!_toolbarExpanded) {
+              _displayMenuExpanded = false;
+            }
+          }),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
             child: Wrap(
@@ -230,18 +413,21 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       width: 9,
                       height: 9,
                       decoration: BoxDecoration(
-                        color: badgeColor,
+                        color: isMigrating ? Colors.amberAccent : badgeColor,
                         shape: BoxShape.circle,
                         boxShadow: <BoxShadow>[
-                          BoxShadow(color: badgeColor.withAlpha(160), blurRadius: 6),
+                          BoxShadow(
+                            color: (isMigrating ? Colors.amberAccent : badgeColor).withAlpha(160),
+                            blurRadius: 6,
+                          ),
                         ],
                       ),
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      metrics.linkBadge.label,
+                      isMigrating ? '0-RTT 迁移保护 (600ms)' : metrics.linkBadge.label,
                       style: TextStyle(
-                        color: badgeColor,
+                        color: isMigrating ? Colors.amberAccent : badgeColor,
                         fontWeight: FontWeight.w700,
                         fontSize: 12,
                       ),
@@ -271,6 +457,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                     fontSize: 12,
                   ),
                 ),
+                if (cfg.useVirtualMonitor)
+                  Text(
+                    'IDD ${cfg.width}×${cfg.height}',
+                    style: const TextStyle(color: Colors.cyanAccent, fontSize: 11),
+                  ),
                 Icon(
                   _toolbarExpanded ? Icons.expand_less : Icons.expand_more,
                   size: 16,
@@ -284,8 +475,109 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     );
   }
 
+  Widget _buildMigrationProtectionBanner() {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Material(
+        color: const Color(0xD978350F),
+        borderRadius: BorderRadius.circular(10),
+        child: const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.sync_lock, size: 15, color: Colors.amberAccent),
+              SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  '0-RTT 网络迁移中 · 600ms 输入冻结保护已激活（按键防丢 / 相对鼠标合并 / 超时自动释放防卡键）',
+                  style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPrivacyWatchdogBadge() {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Material(
+        color: const Color(0xD93B0764),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: Color(0x88E879F9)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              const Icon(Icons.visibility_off, size: 15, color: Colors.amberAccent),
+              const Text(
+                '隐私屏已开启 · 5s 心跳看门狗武装中 · 紧急退出：本机连按 3 次 Ctrl+Alt+Del 或断连 <= 0.5s 恢复物理屏',
+                style: TextStyle(color: Colors.white, fontSize: 11.5),
+              ),
+              InkWell(
+                onTap: widget.controller.togglePrivacyScreen,
+                child: const Text(
+                  '立即关闭',
+                  style: TextStyle(
+                    color: Colors.amberAccent,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    decoration: TextDecoration.underline,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUacStatusNoticeBanner(String notice) {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Material(
+        color: const Color(0xDD0F172A),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: Color(0x8838BDF8)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const Icon(Icons.admin_panel_settings, size: 15, color: Colors.cyanAccent),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  notice,
+                  style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                ),
+              ),
+              const SizedBox(width: 8),
+              InkWell(
+                onTap: () => setState(() => _uacStatusNotice = null),
+                child: const Icon(Icons.close, size: 14, color: Colors.white70),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildQuickControlToolbar() {
     final ctrl = widget.controller;
+    final cfg = ctrl.streamConfig;
     return Material(
       color: const Color(0xD60B1120),
       borderRadius: BorderRadius.circular(14),
@@ -296,6 +588,19 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           runSpacing: 8,
           alignment: WrapAlignment.center,
           children: <Widget>[
+            ActionChip(
+              avatar: Icon(
+                cfg.useVirtualMonitor ? Icons.monitor : Icons.desktop_windows,
+                size: 16,
+                color: _displayMenuExpanded || cfg.useVirtualMonitor ? Colors.cyanAccent : null,
+              ),
+              label: Text(
+                cfg.useVirtualMonitor
+                    ? '多屏 / IDD 虚拟屏 (${cfg.width}×${cfg.height})'
+                    : '多屏 / IDD 切换',
+              ),
+              onPressed: () => setState(() => _displayMenuExpanded = !_displayMenuExpanded),
+            ),
             ActionChip(
               avatar: Icon(
                 ctrl.relativePointerLocked ? Icons.gps_fixed : Icons.mouse,
@@ -310,27 +615,22 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 size: 16,
                 color: ctrl.privacyScreenEnabled ? Colors.amberAccent : null,
               ),
-              label: Text(ctrl.privacyScreenEnabled ? '隐私屏已开启 (5s 看门狗)' : '隐私屏'),
+              label: Text(ctrl.privacyScreenEnabled ? '隐私屏 (5s 看门狗)' : '隐私屏'),
               onPressed: ctrl.togglePrivacyScreen,
             ),
-            if (ctrl.streamConfig.useVirtualMonitor)
-              const Chip(
-                avatar: Icon(Icons.monitor, size: 16, color: Colors.cyanAccent),
-                label: Text('IDD 虚拟屏'),
-              ),
             ActionChip(
-              avatar: const Icon(Icons.security, size: 16),
-              label: const Text('Ctrl+Alt+Del'),
-              onPressed: () => ctrl.sendShortcutCombo(<int>[
-                HidKey.leftCtrl,
-                HidKey.leftAlt,
-                0x4C, // HID Delete
-              ]),
+              avatar: const Icon(Icons.admin_panel_settings, size: 16, color: Colors.lightBlueAccent),
+              label: const Text('UAC / Ctrl+Alt+Del 穿透'),
+              onPressed: _triggerUacSasPenetration,
             ),
             ActionChip(
               avatar: const Icon(Icons.keyboard_hide, size: 16),
               label: const Text('释放卡键'),
               onPressed: ctrl.releaseAllKeys,
+            ),
+            const Chip(
+              avatar: Icon(Icons.shield_moon, size: 15, color: Colors.greenAccent),
+              label: Text('0-RTT 600ms 输入保护'),
             ),
             ActionChip(
               avatar: const Icon(Icons.sports_esports, size: 16),
@@ -372,6 +672,86 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               },
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMultiMonitorIddMenu() {
+    final cfg = widget.controller.streamConfig;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 720),
+      child: Material(
+        color: const Color(0xE80F172A),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: Color(0x5538BDF8)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  const Icon(Icons.monitor, size: 18, color: Colors.cyanAccent),
+                  const SizedBox(width: 8),
+                  const Text(
+                    '多屏与 IDD 虚拟显示器快速切换',
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13.5),
+                  ),
+                  const Spacer(),
+                  const Text('IDD 虚拟屏开关', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                  const SizedBox(width: 6),
+                  Switch(
+                    value: cfg.useVirtualMonitor,
+                    onChanged: (bool enabled) {
+                      setState(() => _selectedDisplayIndex = enabled ? 3 : 0);
+                      widget.controller.updateStreamConfig(
+                        cfg.copyWith(useVirtualMonitor: enabled),
+                      );
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _displayTargets.map((_DisplayTargetOption opt) {
+                  final selected = _selectedDisplayIndex == opt.index;
+                  return ChoiceChip(
+                    selected: selected,
+                    label: Text(opt.label),
+                    tooltip: opt.subtitle,
+                    onSelected: (_) => _selectDisplayTarget(opt),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'IDD 虚拟屏比例与高刷档位 (16:9 / 21:9 / 20:9 / 4K@144)',
+                style: TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _displayPresets.map((_IddMonitorPreset preset) {
+                  final active = cfg.useVirtualMonitor &&
+                      cfg.width == preset.width &&
+                      cfg.height == preset.height &&
+                      cfg.fps == preset.fps;
+                  return ChoiceChip(
+                    selected: active,
+                    label: Text(preset.label),
+                    onSelected: (_) => _applyDisplayPreset(preset),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -459,8 +839,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 final clamped = dist > radiusPx ? raw * (radiusPx / dist) : raw;
                 setState(() => _stickOffsets[ctrl.id] = clamped);
 
-                final nx = (clamped.dx / radiusPx).clamp(-1.0, 1.0);
-                final ny = (clamped.dy / radiusPx).clamp(-1.0, 1.0);
+                final double nx = (clamped.dx / radiusPx).clamp(-1.0, 1.0).toDouble();
+                final double ny = (clamped.dy / radiusPx).clamp(-1.0, 1.0).toDouble();
                 final mag = math.sqrt(nx * nx + ny * ny);
                 switch (outputMode) {
                   case Wasd8WayStickMode(

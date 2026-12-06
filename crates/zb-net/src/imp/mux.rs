@@ -78,6 +78,7 @@ pub struct MuxCryptoSession {
     rx_cipher: ZbAeadCipher,
     anti_replay: AntiReplayTracker,
     active_peer_addr: SocketAddr,
+    auto_migrate: bool,
 }
 
 impl MuxCryptoSession {
@@ -98,7 +99,27 @@ impl MuxCryptoSession {
             rx_cipher,
             anti_replay: AntiReplayTracker::new(),
             active_peer_addr,
+            auto_migrate: true,
         }
+    }
+
+    /// Configures whether authenticated packets from a new source address immediately
+    /// overwrite `active_peer_addr` (`true`) or defer address promotion to `MigrationController`
+    /// after `PATH_CHALLENGE` / `PATH_RESPONSE` validation (`false`).
+    #[inline]
+    pub const fn with_auto_migrate(mut self, enabled: bool) -> Self {
+        self.auto_migrate = enabled;
+        self
+    }
+
+    #[inline]
+    pub const fn auto_migrate(&self) -> bool {
+        self.auto_migrate
+    }
+
+    #[inline]
+    pub fn set_auto_migrate(&mut self, enabled: bool) {
+        self.auto_migrate = enabled;
     }
 
     #[inline]
@@ -271,6 +292,21 @@ impl SinglePortMux {
     #[inline]
     pub fn socket(&self) -> &UdpSocket {
         &self.socket
+    }
+
+    /// Atomically swaps the underlying UDP socket during 0-RTT interface migration
+    /// (e.g., Wi-Fi <-> 5G) or Relay-to-P2P promotion, returning the previous socket.
+    pub fn swap_socket(&mut self, new_socket: UdpSocket) -> Result<UdpSocket, NetError> {
+        let new_local_addr = new_socket.local_addr()?;
+        let old_socket = std::mem::replace(&mut self.socket, new_socket);
+        self.local_addr = new_local_addr;
+        Ok(old_socket)
+    }
+
+    /// Consumes this mux and returns the underlying `UdpSocket`.
+    #[inline]
+    pub fn into_socket(self) -> UdpSocket {
+        self.socket
     }
 
     /// Encrypts the plaintext already residing at `slot.buf[64..64+payload_len]` in-place,
@@ -457,7 +493,9 @@ impl SinglePortMux {
                 slot.payload_len = plaintext_len as u16;
 
                 let migrated = if sess.active_peer_addr != src {
-                    sess.active_peer_addr = src;
+                    if sess.auto_migrate {
+                        sess.active_peer_addr = src;
+                    }
                     true
                 } else {
                     false

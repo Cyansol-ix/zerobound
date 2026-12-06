@@ -9,7 +9,9 @@
 
 pub mod desktop_bridge;
 pub mod ipc_server;
+pub mod session0_uac;
 pub mod standby_loop;
+pub mod wol;
 
 pub use desktop_bridge::{
     DesktopTransitionCallback, HostDesktopBridge, desktop_kind_from_u8, net_path_from_u8,
@@ -28,10 +30,24 @@ pub use ipc_server::{
 };
 #[cfg(unix)]
 pub use ipc_server::{extract_unix_peer_credentials, unix_ipc_roundtrip};
+pub use session0_uac::{
+    DesktopRecoveryPlan, MAX_RECOVERY_PLAN_ACTIONS, ObservedDesktop, RecoveryAction,
+    RecoveryCompletion, SESSION0_RECOVERY_SLA_MS, SESSION0_RECOVERY_SLA_US,
+    SVC_CTRL_FLAG_REBUILD_CAPTURE, SVC_CTRL_FLAG_REBUILD_INPUT, SVC_CTRL_FLAG_REVOKE_PRIVACY,
+    SVC_CTRL_FLAG_RESTORE, SVC_CTRL_FLAG_SEND_SAS, SVC_DESKTOP_CTRL_FRAME_BYTES,
+    SVC_DESKTOP_CTRL_PAYLOAD_BYTES, Session0DesktopSupervisor, SvcDesktopControlPayload,
+    WtsSessionEvent, decode_svc_control_frame, encode_svc_control_frame,
+};
 pub use standby_loop::{
-    PrivacyRestoreCallback, PrivacyRestoreReason, PrivacyScreenWatchdog,
+    HostMigrationInputGuard, PrivacyRestoreCallback, PrivacyRestoreReason, PrivacyScreenWatchdog,
     SESSION_RECLAIM_DELAY_MS, STANDBY_MAINTENANCE_INTERVAL_MS, StandbyDaemonController,
     build_standby_runtime, monotonic_now_ms,
+};
+pub use wol::{
+    MacAddress, WOL_BURST_COUNT, WOL_DEFAULT_BURST_INTERVAL_MS, WOL_DEFAULT_PORT,
+    WOL_MAGIC_PACKET_BYTES, WolBurstReport, WolError, WolTargetEntry, WolTargetRegistry,
+    build_wol_magic_packet, default_wol_broadcast_addr, parse_mac_address, send_wol_magic_burst,
+    validate_mac_bytes,
 };
 
 use crate::contract::{DaemonError, DaemonRole, PrivacyWatchdogConfig};

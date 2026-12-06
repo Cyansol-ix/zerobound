@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use tokio::net::UdpSocket;
 use zb_proto::wire::write_punch_probe;
 use zb_proto::{
-    CGNAT_KEEPALIVE_INTERVAL_SEC, ChannelId, NetPathType, PathProfile, PathState,
+    ArenaSlabPool, CGNAT_KEEPALIVE_INTERVAL_SEC, ChannelId, NetPathType, PathProfile, PathState,
     PunchProbePacket, RELAY_SILENT_UPGRADE_INTERVAL_SEC, WAN_RELAY_FALLBACK_TIMEOUT_MS,
 };
 
@@ -13,13 +13,18 @@ use crate::contract::{
     CandidateKind, NatBehaviorType, NetCandidate, NetError, NetworkPathEvent, PeerCandidateBundle,
     WaterfallConnector,
 };
-use crate::imp::mux::{DscpClass, SinglePortMux};
+use crate::imp::migration::{
+    MigrationCompleted, MigrationController, execute_active_zero_rtt_migration_retaining_old_socket,
+};
+use crate::imp::mux::{DscpClass, MuxCryptoSession, SinglePortMux};
+use crate::imp::pmtud::DplpmtudStateMachine;
 use crate::imp::punch_cone::{
     ConeWaterfallConnector, DEFAULT_CONE_PROBE_INTERVAL_MS, DEFAULT_CONE_PROBE_ROUNDS,
     DEFAULT_LAN_DECISION_WINDOW_MS, PUNCH_FLAG_IS_HOST_SENDER, PUNCH_MSG_ACK, PUNCH_MSG_PROBE,
     PUNCH_MSG_RELAY_UPGRADE, PUNCH_TIER_IPV6, PUNCH_TIER_PORTMAP, build_signed_punch_probe,
     elapsed_us32, verify_incoming_punch_probe, wait_for_sync_window_until,
 };
+use crate::imp::signal_client::{StandbySignalClient, encode_udp_relay_release_frame};
 use crate::imp::symmetric_punch::{
     SymmetricPunchConfig, SymmetricPunchStats, punch_birthday_cone_side, punch_birthday_nat4_side,
     punch_linear_delta_cone_side, punch_linear_delta_nat4_side,
@@ -816,6 +821,24 @@ impl WaterfallConnector for FullWaterfallConnector {
 // Tier 5 Background Silent Relay-to-P2P Upgrade Scheduler (30 s / Net Switch)
 // ============================================================================
 
+/// Metadata identifying an active Tier 5 Relay binding so it can be torn down immediately
+/// once a background silent P2P upgrade succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayReleaseBinding {
+    pub relay_addr: SocketAddr,
+    pub session_id: u32,
+    pub role: u8,
+    pub bind_token: [u8; 16],
+}
+
+/// Outcome of [`RelayUpgradeScheduler::attempt_verified_silent_upgrade`].
+#[derive(Debug, Clone)]
+pub struct VerifiedRelayUpgrade {
+    pub migration: MigrationCompleted,
+    pub udp_release_sent: bool,
+    pub signal_release_notified: bool,
+}
+
 /// Coordinates periodic (`30 s` default) and network-change-triggered background silent
 /// re-punching while a session is running over `Tier 5: WanRelayFallback`, producing a 0-RTT
 /// [`NetworkPathEvent`] upon direct P2P upgrade without disrupting active media streams.
@@ -934,5 +957,136 @@ impl RelayUpgradeScheduler {
                 None
             }
         }
+    }
+
+    /// Full production background silent Relay-to-P2P upgrade executor:
+    /// 1. Binds a **dedicated background probe socket** so live media over `active_mux` (Relay)
+    ///    is NEVER interrupted while probing;
+    /// 2. Runs direct-only `FullWaterfallConnector` (`Tier 0..4`, `relay_addr = None`) on the
+    ///    background socket;
+    /// 3. Once a direct P2P path opens, performs bidirectional `SessionID` + AEAD
+    ///    `PATH_CHALLENGE`/`PATH_RESPONSE` validation and atomically swaps `active_mux`, updates
+    ///    `session.active_peer_addr`, resets `pmtud` to `1200 B`, and arms the `600 ms` protection
+    ///    window;
+    /// 4. Sends an authenticated `ZBRU` UDP relay-release frame and/or `StandbySignalClient`
+    ///    release notification to reclaim the old Tier 5 Relay binding immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attempt_verified_silent_upgrade(
+        &mut self,
+        connector: &FullWaterfallConnector,
+        active_mux: &mut SinglePortMux,
+        pool: &mut ArenaSlabPool,
+        session: &mut MuxCryptoSession,
+        migration: &mut MigrationController,
+        pmtud: &mut DplpmtudStateMachine,
+        bundle: &PeerCandidateBundle,
+        relay_binding: Option<&RelayReleaseBinding>,
+        signal_client: Option<&StandbySignalClient>,
+        now_unix_ms: u64,
+        verify_timeout_ms: u64,
+    ) -> Option<VerifiedRelayUpgrade> {
+        self.network_change_pending = false;
+        self.last_attempt_unix_ms = now_unix_ms;
+        self.attempts_total = self.attempts_total.saturating_add(1);
+        self.state = PathState::RelayToP2pUpgrade;
+
+        // Dedicated probe socket isolates background probing from the live Relay media stream.
+        let probe_bind = SocketAddr::new(connector.bind_ip, 0);
+        let Ok(probe_mux) = SinglePortMux::bind_explicit(probe_bind, DscpClass::Ef) else {
+            self.state = PathState::Active;
+            return None;
+        };
+
+        let mut direct_only = bundle.clone();
+        direct_only.relay_addr = None;
+
+        let outcome = match connector
+            .connect_waterfall_on_socket(probe_mux.socket(), &direct_only)
+            .await
+        {
+            Ok(out) if out.path_type != NetPathType::WanRelayFallback => out,
+            _ => {
+                self.state = PathState::Active;
+                return None;
+            }
+        };
+
+        // If Tier 1/Tier 4 promoted an alternate winning socket, adopt it into `probe_mux`.
+        let mut verified_mux = probe_mux;
+        if let Some(winning_sock) = outcome.winning_socket {
+            if verified_mux.swap_socket(winning_sock).is_err() {
+                self.state = PathState::Active;
+                return None;
+            }
+        }
+
+        // Before swapping `active_mux`, capture the relay-release payload so we can release on
+        // the relay path cleanly right after 0-RTT direct verification succeeds.
+        let udp_release_frame = relay_binding.map(|rb| {
+            (
+                rb.relay_addr,
+                encode_udp_relay_release_frame(rb.session_id, rb.role, &rb.bind_token),
+            )
+        });
+
+        // Verify the newly punched direct path end-to-end with `SessionID` + AEAD
+        // `PATH_CHALLENGE`/`PATH_RESPONSE` before switching live media off Relay.
+        // Retain `old_relay_sock` briefly so the UDP `ZBRU` release frame is sent on the
+        // original Relay socket's address family (avoiding EAFNOSUPPORT on IPv4 Relay -> IPv6 P2P).
+        let (completed, old_relay_sock) = match execute_active_zero_rtt_migration_retaining_old_socket(
+            active_mux,
+            verified_mux,
+            pool,
+            session,
+            migration,
+            pmtud,
+            outcome.peer_addr,
+            outcome.path_type,
+            true,
+            None,
+            now_unix_ms,
+            verify_timeout_ms,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                self.state = PathState::Active;
+                return None;
+            }
+        };
+
+        let mut udp_release_sent = false;
+        if let Some((relay_addr, frame)) = udp_release_frame {
+            if old_relay_sock.send_to(&frame, relay_addr).await.is_ok() {
+                udp_release_sent = true;
+            }
+        }
+        drop(old_relay_sock);
+
+        let mut signal_release_notified = false;
+        if let (Some(client), Some(rb)) = (signal_client, relay_binding) {
+            if client
+                .notify_relay_released(
+                    rb.session_id,
+                    rb.role,
+                    outcome.path_type as u8,
+                    &rb.bind_token,
+                )
+                .await
+                .is_ok()
+            {
+                signal_release_notified = true;
+            }
+        }
+
+        self.state = PathState::Active;
+        self.upgrades_succeeded = self.upgrades_succeeded.saturating_add(1);
+
+        Some(VerifiedRelayUpgrade {
+            migration: completed,
+            udp_release_sent,
+            signal_release_notified,
+        })
     }
 }

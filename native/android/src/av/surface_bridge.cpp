@@ -18,7 +18,17 @@ constexpr int8_t kFrameRateCompatFixedSource = ANATIVEWINDOW_FRAME_RATE_COMPATIB
 constexpr int8_t kFrameRateCompatFixedSource = 1;
 #endif
 
+// Standard ADataSpace constants (android/data_space.h, stable since API 28):
+// ADATASPACE_STANDARD_BT709 = 1 << 16, ADATASPACE_STANDARD_BT2020 = 6 << 16
+// ADATASPACE_TRANSFER_SMPTE_170M = 3 << 22, ADATASPACE_TRANSFER_ST2084 = 7 << 22
+// ADATASPACE_RANGE_FULL = 1 << 27, ADATASPACE_RANGE_LIMITED = 2 << 27
+constexpr int32_t kDataSpaceBt709Limited = (1 << 16) | (3 << 22) | (2 << 27);
+constexpr int32_t kDataSpaceBt709Full = (1 << 16) | (3 << 22) | (1 << 27);
+constexpr int32_t kDataSpaceBt2020PqLimited = (6 << 16) | (7 << 22) | (2 << 27);
+constexpr int32_t kDataSpaceBt2020PqFull = (6 << 16) | (7 << 22) | (1 << 27);
+
 using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
+using SetBuffersDataSpaceFn = int32_t (*)(ANativeWindow*, int32_t);
 
 SetFrameRateFn resolve_set_frame_rate_fn() noexcept {
     static std::once_flag once;
@@ -42,6 +52,28 @@ SetFrameRateFn resolve_set_frame_rate_fn() noexcept {
     return fn;
 }
 
+SetBuffersDataSpaceFn resolve_set_dataspace_fn() noexcept {
+    static std::once_flag once;
+    static SetBuffersDataSpaceFn fn = nullptr;
+    std::call_once(once, []() {
+        if (android_get_device_api_level() < 28) {
+            return;
+        }
+        void* sym = dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");
+        if (sym == nullptr) {
+            void* lib = dlopen("libandroid.so", RTLD_NOLOAD | RTLD_LAZY);
+            if (lib == nullptr) {
+                lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+            }
+            if (lib != nullptr) {
+                sym = dlsym(lib, "ANativeWindow_setBuffersDataSpace");
+            }
+        }
+        fn = reinterpret_cast<SetBuffersDataSpaceFn>(sym);
+    });
+    return fn;
+}
+
 void apply_surface_frame_rate(ANativeWindow* window, float target_fps) noexcept {
     if (window == nullptr || target_fps <= 0.0f) {
         return;
@@ -58,6 +90,28 @@ void apply_surface_frame_rate(ANativeWindow* window, float target_fps) noexcept 
 }
 
 } // namespace
+
+void zb_and_apply_surface_dataspace(ANativeWindow* window, bool is_hdr10_pq, bool full_range) noexcept {
+    if (window == nullptr) {
+        return;
+    }
+    const SetBuffersDataSpaceFn set_ds = resolve_set_dataspace_fn();
+    if (set_ds == nullptr) {
+        return;
+    }
+    const int32_t dataspace = is_hdr10_pq
+                                  ? (full_range ? kDataSpaceBt2020PqFull : kDataSpaceBt2020PqLimited)
+                                  : (full_range ? kDataSpaceBt709Full : kDataSpaceBt709Limited);
+    int32_t rc = set_ds(window, dataspace);
+    if (rc != 0 && is_hdr10_pq) {
+        // Fallback cleanly to BT.709 SDR dataspace if display/surface rejects BT.2020 PQ.
+        __android_log_print(ANDROID_LOG_WARN, kSurfaceLogTag,
+                            "ANativeWindow_setBuffersDataSpace(BT2020_PQ) returned %d; falling back to BT709",
+                            rc);
+        (void)set_ds(window, kDataSpaceBt709Limited);
+    }
+}
+
 } // namespace zb::android::av
 
 extern "C" {
@@ -97,7 +151,13 @@ ZbAndroidStatus zb_and_decoder_set_surface(void* handle, void* a_native_window, 
 
     // Acquire strong reference before manipulating or swapping surface.
     ANativeWindow_acquire(new_win);
+    dec->target_fps = target_fps;
     zb::android::av::apply_surface_frame_rate(new_win, target_fps);
+    zb::android::av::zb_and_apply_surface_dataspace(
+        new_win,
+        dec->is_hdr10_pq.load(std::memory_order_acquire),
+        dec->full_range.load(std::memory_order_acquire));
+    dec->dataspace_dirty.store(false, std::memory_order_release);
 
     // Same surface re-applied (e.g. dynamic target_fps update).
     if (new_win == dec->window) {
@@ -137,9 +197,12 @@ ZbAndroidStatus zb_and_decoder_set_surface(void* handle, void* a_native_window, 
         ANativeWindow_release(dec->window);
     }
     dec->window = new_win;
+    dec->surface_active.store(false, std::memory_order_seq_cst);
 
     const ZbAndroidStatus cfg_st = zb::android::av::zb_and_decoder_configure_and_start_locked(dec);
-    dec->flushing.store(false, std::memory_order_release);
+    if (cfg_st != ZB_AND_OK) {
+        dec->flushing.store(false, std::memory_order_release);
+    }
     return cfg_st;
 }
 

@@ -32,6 +32,14 @@ pub const BINARY_HEARTBEAT_FRAME_LEN: usize = 16;
 pub const BINARY_HB_KIND_PING: u8 = 0x01;
 pub const BINARY_HB_KIND_PONG: u8 = 0x02;
 
+/// Binary WebSocket signaling wire constants shared with `zb-net::StandbySignalClient`.
+pub const SIGNAL_BIN_MAGIC: u16 = 0x5A53; // "ZS"
+pub const SIGNAL_BIN_VERSION: u8 = 0x01;
+pub const WS_OP_ACK: u8 = 0x14;
+pub const WS_OP_RELEASE_RELAY: u8 = 0x15;
+pub const WS_OP_ERR: u8 = 0x1F;
+pub const WS_RELEASE_RELAY_FRAME_LEN: usize = 26;
+
 /// Hard WebSocket frame and message cap (64 KiB) to prevent OOM from untrusted peers.
 pub const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -119,6 +127,13 @@ pub enum ClientSignalMessage {
     ReleaseRelay {
         session_id: u32,
     },
+    /// Emitted when a Tier 5 Relay session completes a 0-RTT background silent upgrade back to
+    /// direct P2P (`new_path_tier` = `NetPathType as u8`), immediately reclaiming the old Relay
+    /// forwarding binding and notifying the counterpart peer without ever touching media keys.
+    RelayUpgradedToP2p {
+        session_id: u32,
+        new_path_tier: u8,
+    },
 }
 
 /// `zb-signal` -> Client WebSocket JSON control messages.
@@ -163,6 +178,11 @@ pub enum ServerSignalMessage {
         session_id: u32,
         released: bool,
     },
+    RelayUpgradedNotice {
+        session_id: u32,
+        new_path_tier: u8,
+        released: bool,
+    },
     Error {
         code: u32,
         message: String,
@@ -172,7 +192,14 @@ pub enum ServerSignalMessage {
 #[derive(Debug, Clone)]
 enum OutboundFrame {
     Json(Box<ServerSignalMessage>),
+    Binary4([u8; 4]),
     Binary16([u8; BINARY_HEARTBEAT_FRAME_LEN]),
+}
+
+#[inline]
+fn encode_ws_bin_status(op: u8) -> [u8; 4] {
+    let m = SIGNAL_BIN_MAGIC.to_le_bytes();
+    [m[0], m[1], SIGNAL_BIN_VERSION, op]
 }
 
 /// Encodes a 16-byte compact binary standby heartbeat frame (Ping or Pong).
@@ -434,6 +461,7 @@ async fn handle_ws_connection(
                     Ok(s) => Message::Text(s),
                     Err(_) => continue,
                 },
+                OutboundFrame::Binary4(bytes) => Message::Binary(bytes.to_vec()),
                 OutboundFrame::Binary16(bytes) => Message::Binary(bytes.to_vec()),
             };
             if ws_sink.send(msg).await.is_err() {
@@ -494,6 +522,57 @@ async fn handle_binary_frame(
     tx: &mpsc::Sender<OutboundFrame>,
     registered_device_id: Option<DeviceId>,
 ) {
+    // 1. Authenticated 26-byte binary `WS_OP_RELEASE_RELAY` frame from `zb-net::StandbySignalClient`:
+    //    `magic(2B=0x5A53) || ver(1B=1) || op(1B=0x15) || session_id(4B) || role(1B) || new_path_tier(1B) || bind_token(16B)`.
+    if data.len() >= 4
+        && u16::from_le_bytes([data[0], data[1]]) == SIGNAL_BIN_MAGIC
+        && data[2] == SIGNAL_BIN_VERSION
+        && data[3] == WS_OP_RELEASE_RELAY
+    {
+        if data.len() != WS_RELEASE_RELAY_FRAME_LEN {
+            let _ = tx.try_send(OutboundFrame::Binary4(encode_ws_bin_status(WS_OP_ERR)));
+            return;
+        }
+        let session_id = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        let role = data[8];
+        let new_path_tier = data[9];
+        let mut bind_token = [0u8; 16];
+        bind_token.copy_from_slice(&data[10..26]);
+
+        match state
+            .relay_table
+            .remove_by_bind_token_with_info(session_id, role, &bind_token)
+        {
+            Ok(Some(info)) => {
+                debug!(
+                    session_id,
+                    role,
+                    new_path_tier,
+                    packets_forwarded = info.packets_forwarded,
+                    bytes_forwarded = info.bytes_forwarded,
+                    "reclaimed Tier 5 relay binding via authenticated binary WS_OP_RELEASE_RELAY"
+                );
+                if let Some(peer_id) = info.counterpart_for_role(role) {
+                    if let Some(peer_tx) = state.peer_channels.get(&peer_id) {
+                        let _ = peer_tx.try_send(OutboundFrame::Json(Box::new(
+                            ServerSignalMessage::RelayUpgradedNotice {
+                                session_id,
+                                new_path_tier,
+                                released: true,
+                            },
+                        )));
+                    }
+                }
+                let _ = tx.try_send(OutboundFrame::Binary4(encode_ws_bin_status(WS_OP_ACK)));
+            }
+            Ok(None) | Err(_) => {
+                let _ = tx.try_send(OutboundFrame::Binary4(encode_ws_bin_status(WS_OP_ERR)));
+            }
+        }
+        return;
+    }
+
+    // 2. Authenticated 16-byte standby binary heartbeat ping (`0x5A42`).
     let Some(owner_id) = registered_device_id else {
         return;
     };
@@ -1028,11 +1107,85 @@ async fn handle_text_frame(
                 );
                 return;
             };
-            match state.relay_table.remove_by_owner(session_id, requester_id) {
-                Ok(released) => {
+            match state
+                .relay_table
+                .remove_by_owner_with_info(session_id, requester_id)
+            {
+                Ok(maybe_info) => {
+                    let released = maybe_info.is_some();
+                    if let Some(info) = maybe_info {
+                        if let Some(peer_id) = info.counterpart_of(requester_id) {
+                            if let Some(peer_tx) = state.peer_channels.get(&peer_id) {
+                                let _ = peer_tx.try_send(OutboundFrame::Json(Box::new(
+                                    ServerSignalMessage::RelayReleased {
+                                        session_id,
+                                        released: true,
+                                    },
+                                )));
+                            }
+                        }
+                    }
                     let _ = tx.try_send(OutboundFrame::Json(Box::new(
                         ServerSignalMessage::RelayReleased {
                             session_id,
+                            released,
+                        },
+                    )));
+                }
+                Err(RelayError::Unauthorized) => {
+                    send_error(
+                        tx,
+                        ZbErrorCode::PermissionDenied as u32,
+                        RelayError::Unauthorized.to_string(),
+                    );
+                }
+                Err(err) => {
+                    send_error(tx, ZbErrorCode::InvalidPacket as u32, err.to_string());
+                }
+            }
+        }
+        ClientSignalMessage::RelayUpgradedToP2p {
+            session_id,
+            new_path_tier,
+        } => {
+            let Some(requester_id) = *registered_device_id else {
+                send_error(
+                    tx,
+                    ZbErrorCode::UntrustedPeer as u32,
+                    "register before reporting relay upgrade".to_owned(),
+                );
+                return;
+            };
+            match state
+                .relay_table
+                .remove_by_owner_with_info(session_id, requester_id)
+            {
+                Ok(maybe_info) => {
+                    let released = maybe_info.is_some();
+                    if let Some(info) = maybe_info {
+                        debug!(
+                            session_id,
+                            new_path_tier,
+                            packets_forwarded = info.packets_forwarded,
+                            bytes_forwarded = info.bytes_forwarded,
+                            "reclaimed Tier 5 relay binding after 0-RTT P2P upgrade"
+                        );
+                        if let Some(peer_id) = info.counterpart_of(requester_id) {
+                            if let Some(peer_tx) = state.peer_channels.get(&peer_id) {
+                                let _ = peer_tx.try_send(OutboundFrame::Json(Box::new(
+                                    ServerSignalMessage::RelayUpgradedNotice {
+                                        session_id,
+                                        new_path_tier,
+                                        released: true,
+                                    },
+                                )));
+                            }
+                        }
+                    }
+                    let _ = tx.try_send(OutboundFrame::Json(Box::new(
+                        ServerSignalMessage::RelayUpgradedNotice {
+                            session_id,
+                            new_path_tier,
                             released,
                         },
                     )));
@@ -1067,4 +1220,336 @@ fn send_error(tx: &mpsc::Sender<OutboundFrame>, code: u32, message: String) {
         code,
         message,
     })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::connect_async;
+
+    async fn send_json<S>(ws: &mut S, msg: &ClientSignalMessage)
+    where
+        S: SinkExt<Message> + Unpin,
+        S::Error: std::fmt::Debug,
+    {
+        let raw = serde_json::to_string(msg).expect("serialize client msg");
+        ws.send(Message::Text(raw)).await.expect("send ws text");
+    }
+
+    async fn recv_json<S>(ws: &mut S) -> ServerSignalMessage
+    where
+        S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let item = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("ws recv timeout")
+            .expect("ws stream open")
+            .expect("ws frame ok");
+        match item {
+            Message::Text(text) => serde_json::from_str(&text).expect("parse server msg"),
+            other => panic!("expected ws text message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_relay_upgrade_reclaims_binding_notifies_peer_and_blocks_intruder() {
+        let server = start_signal_server(SignalServerConfig::loopback_ephemeral())
+            .await
+            .expect("start signal server");
+        let url = format!("ws://{}/ws", server.ws_addr());
+
+        let (mut ws_host, _) = connect_async(&url).await.expect("connect host");
+        let (mut ws_client, _) = connect_async(&url).await.expect("connect client");
+        let (mut ws_intruder, _) = connect_async(&url).await.expect("connect intruder");
+
+        send_json(
+            &mut ws_host,
+            &ClientSignalMessage::Register {
+                device_id: [0xA1; 16],
+                account_id: None,
+                device_name: "Host".to_owned(),
+                ed25519_public: [0x11; 32],
+                x25519_public: [0x12; 32],
+                nat_type: NatType::Symmetric,
+                port_delta: None,
+                candidates: vec![],
+                measured_rtt_ms: 15,
+                preferred_code: Some(222_333_444),
+            },
+        )
+        .await;
+        let host_code = match recv_json(&mut ws_host).await {
+            ServerSignalMessage::Registered { device_code, .. } => device_code,
+            other => panic!("expected Registered for host, got {other:?}"),
+        };
+
+        send_json(
+            &mut ws_client,
+            &ClientSignalMessage::Register {
+                device_id: [0xB2; 16],
+                account_id: None,
+                device_name: "Client".to_owned(),
+                ed25519_public: [0x21; 32],
+                x25519_public: [0x22; 32],
+                nat_type: NatType::Symmetric,
+                port_delta: None,
+                candidates: vec![],
+                measured_rtt_ms: 18,
+                preferred_code: Some(555_666_777),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_json(&mut ws_client).await,
+            ServerSignalMessage::Registered { .. }
+        ));
+
+        send_json(
+            &mut ws_intruder,
+            &ClientSignalMessage::Register {
+                device_id: [0xCC; 16],
+                account_id: None,
+                device_name: "Intruder".to_owned(),
+                ed25519_public: [0x31; 32],
+                x25519_public: [0x32; 32],
+                nat_type: NatType::FullCone,
+                port_delta: None,
+                candidates: vec![],
+                measured_rtt_ms: 10,
+                preferred_code: Some(888_999_111),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_json(&mut ws_intruder).await,
+            ServerSignalMessage::Registered { .. }
+        ));
+
+        // Client allocates Tier 5 Relay binding.
+        let sid = 0x0BAD_F00Du32;
+        send_json(
+            &mut ws_client,
+            &ClientSignalMessage::RequestRelay {
+                target_code: host_code,
+                session_id: sid,
+                local_udp_addr: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_json(&mut ws_client).await,
+            ServerSignalMessage::RelayAllocated { session_id, .. } if session_id == sid
+        ));
+        assert!(matches!(
+            recv_json(&mut ws_host).await,
+            ServerSignalMessage::RelayAllocated { session_id, .. } if session_id == sid
+        ));
+        assert_eq!(server.relay_table().active_session_count(), 1);
+
+        // Unauthorized third party attempting RelayUpgradedToP2p MUST be rejected.
+        send_json(
+            &mut ws_intruder,
+            &ClientSignalMessage::RelayUpgradedToP2p {
+                session_id: sid,
+                new_path_tier: 3,
+            },
+        )
+        .await;
+        match recv_json(&mut ws_intruder).await {
+            ServerSignalMessage::Error { code, .. } => {
+                assert_eq!(code, ZbErrorCode::PermissionDenied as u32);
+            }
+            other => panic!("expected PermissionDenied error, got {other:?}"),
+        }
+        assert_eq!(server.relay_table().active_session_count(), 1);
+
+        // Client upgrades 0-RTT to Tier 3 P2P and notifies zb-signal -> binding reclaimed & Host notified!
+        send_json(
+            &mut ws_client,
+            &ClientSignalMessage::RelayUpgradedToP2p {
+                session_id: sid,
+                new_path_tier: 3,
+            },
+        )
+        .await;
+        match recv_json(&mut ws_client).await {
+            ServerSignalMessage::RelayUpgradedNotice {
+                session_id,
+                new_path_tier,
+                released,
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(new_path_tier, 3);
+                assert!(released);
+            }
+            other => panic!("expected RelayUpgradedNotice for client, got {other:?}"),
+        }
+        match recv_json(&mut ws_host).await {
+            ServerSignalMessage::RelayUpgradedNotice {
+                session_id,
+                new_path_tier,
+                released,
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(new_path_tier, 3);
+                assert!(released);
+            }
+            other => panic!("expected RelayUpgradedNotice pushed to host, got {other:?}"),
+        }
+        assert_eq!(server.relay_table().active_session_count(), 0);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_binary_release_relay_requires_valid_bind_token_and_notifies_peer() {
+        let server = start_signal_server(SignalServerConfig::loopback_ephemeral())
+            .await
+            .expect("start signal server");
+        let url = format!("ws://{}/ws", server.ws_addr());
+
+        let (mut ws_host, _) = connect_async(&url).await.expect("connect host");
+        let (mut ws_client, _) = connect_async(&url).await.expect("connect client");
+
+        send_json(
+            &mut ws_host,
+            &ClientSignalMessage::Register {
+                device_id: [0xD1; 16],
+                account_id: None,
+                device_name: "BinHost".to_owned(),
+                ed25519_public: [0x41; 32],
+                x25519_public: [0x42; 32],
+                nat_type: NatType::Symmetric,
+                port_delta: None,
+                candidates: vec![],
+                measured_rtt_ms: 12,
+                preferred_code: Some(311_222_333),
+            },
+        )
+        .await;
+        let host_code = match recv_json(&mut ws_host).await {
+            ServerSignalMessage::Registered { device_code, .. } => device_code,
+            other => panic!("expected Registered for host, got {other:?}"),
+        };
+
+        send_json(
+            &mut ws_client,
+            &ClientSignalMessage::Register {
+                device_id: [0xE2; 16],
+                account_id: None,
+                device_name: "BinClient".to_owned(),
+                ed25519_public: [0x51; 32],
+                x25519_public: [0x52; 32],
+                nat_type: NatType::Symmetric,
+                port_delta: None,
+                candidates: vec![],
+                measured_rtt_ms: 14,
+                preferred_code: Some(411_555_666),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_json(&mut ws_client).await,
+            ServerSignalMessage::Registered { .. }
+        ));
+
+        let sid = 0xABCD_1122u32;
+        send_json(
+            &mut ws_client,
+            &ClientSignalMessage::RequestRelay {
+                target_code: host_code,
+                session_id: sid,
+                local_udp_addr: None,
+            },
+        )
+        .await;
+        let client_bind_token = match recv_json(&mut ws_client).await {
+            ServerSignalMessage::RelayAllocated {
+                session_id,
+                role,
+                bind_token,
+                ..
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(role, 0);
+                bind_token
+            }
+            other => panic!("expected RelayAllocated for client, got {other:?}"),
+        };
+        assert!(matches!(
+            recv_json(&mut ws_host).await,
+            ServerSignalMessage::RelayAllocated { session_id, role: 1, .. } if session_id == sid
+        ));
+        assert_eq!(server.relay_table().active_session_count(), 1);
+
+        let build_bin_release = |token: &[u8; 16]| -> Vec<u8> {
+            let mut f = [0u8; WS_RELEASE_RELAY_FRAME_LEN];
+            f[0..2].copy_from_slice(&SIGNAL_BIN_MAGIC.to_le_bytes());
+            f[2] = SIGNAL_BIN_VERSION;
+            f[3] = WS_OP_RELEASE_RELAY;
+            f[4..8].copy_from_slice(&sid.to_le_bytes());
+            f[8] = 0; // role 0 (client)
+            f[9] = 3; // Tier 3 WanStunConeP2p
+            f[10..26].copy_from_slice(token);
+            f.to_vec()
+        };
+
+        // 1. Negative test: on-demand binary WS with FORGED bind_token MUST receive WS_OP_ERR
+        //    and MUST NOT release the Relay binding!
+        let (mut ws_forged, _) = connect_async(&url).await.expect("connect forged");
+        let mut wrong_token = client_bind_token;
+        wrong_token[0] ^= 0xFF;
+        ws_forged
+            .send(Message::Binary(build_bin_release(&wrong_token)))
+            .await
+            .expect("send forged bin release");
+        let forged_resp = tokio::time::timeout(Duration::from_secs(2), ws_forged.next())
+            .await
+            .expect("forged resp timeout")
+            .expect("stream")
+            .expect("msg");
+        assert_eq!(
+            forged_resp,
+            Message::Binary(encode_ws_bin_status(WS_OP_ERR).to_vec()),
+            "forged bind_token MUST be rejected with WS_OP_ERR"
+        );
+        assert_eq!(
+            server.relay_table().active_session_count(),
+            1,
+            "forged WS_OP_RELEASE_RELAY MUST NOT release relay binding"
+        );
+
+        // 2. Positive test: authentic bind_token receives WS_OP_ACK, reclaims binding, and pushes
+        //    RelayUpgradedNotice to Host!
+        let (mut ws_release, _) = connect_async(&url).await.expect("connect release");
+        ws_release
+            .send(Message::Binary(build_bin_release(&client_bind_token)))
+            .await
+            .expect("send valid bin release");
+        let ack_resp = tokio::time::timeout(Duration::from_secs(2), ws_release.next())
+            .await
+            .expect("ack timeout")
+            .expect("stream")
+            .expect("msg");
+        assert_eq!(
+            ack_resp,
+            Message::Binary(encode_ws_bin_status(WS_OP_ACK).to_vec())
+        );
+        assert_eq!(server.relay_table().active_session_count(), 0);
+
+        match recv_json(&mut ws_host).await {
+            ServerSignalMessage::RelayUpgradedNotice {
+                session_id,
+                new_path_tier,
+                released,
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(new_path_tier, 3);
+                assert!(released);
+            }
+            other => panic!("expected RelayUpgradedNotice pushed to host, got {other:?}"),
+        }
+
+        server.shutdown().await;
+    }
 }

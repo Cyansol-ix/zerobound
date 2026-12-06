@@ -81,16 +81,153 @@ struct EncodeCallContext {
     }
 };
 
+constexpr uint32_t kMaxConsecutiveVtResets = 3;
+
 struct ZbVtEncoderState {
     VTCompressionSessionRef session = nullptr;
+    ZbMacEncoderConfig config{};
     uint8_t codec = 0;
     uint32_t fps = 60;
     uint32_t bitrate_kbps = 0;
     uint32_t max_bitrate_kbps = 0;
+    bool force_next_idr = false;
+    uint32_t consecutive_hot_resets = 0;
 
     std::mutex mutex;
     std::shared_ptr<EncodeCallContext> active_call;
 };
+
+ZbMacStatus apply_encoder_bitrate(
+    VTCompressionSessionRef session,
+    uint32_t bitrate_kbps,
+    uint32_t max_bitrate_kbps
+);
+
+inline bool is_recoverable_vt_session_error(OSStatus st) noexcept {
+    return st == kVTInvalidSessionErr ||
+           st == kVTVideoEncoderMalfunctionErr ||
+           st == kVTVideoDecoderMalfunctionErr;
+}
+
+ZbMacStatus create_configured_vt_encoder_session(
+    const ZbMacEncoderConfig& cfg,
+    VTCompressionSessionRef* out_session
+) {
+    if (out_session == nullptr) {
+        return ZB_MAC_ERR_INVALID_ARG;
+    }
+    *out_session = nullptr;
+
+    CMVideoCodecType cm_codec = 0;
+    if (cfg.codec == kCodecHevc) {
+        cm_codec = kCMVideoCodecType_HEVC;
+    } else if (cfg.codec == kCodecH264) {
+        cm_codec = kCMVideoCodecType_H264;
+    } else if (cfg.codec == kCodecAv1) {
+        return ZB_MAC_ERR_UNSUPPORTED;
+    } else {
+        return ZB_MAC_ERR_INVALID_ARG;
+    }
+
+    NSDictionary* encoder_spec = @{
+        (__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES,
+        (__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
+    };
+
+    const OSType cv_pix_fmt = map_pixel_format_to_cv(cfg.pixel_format);
+    NSDictionary* src_attrs = @{
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(cv_pix_fmt),
+        (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
+    };
+
+    VTCompressionSessionRef session = nullptr;
+    const OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault,
+        static_cast<int32_t>(cfg.width),
+        static_cast<int32_t>(cfg.height),
+        cm_codec,
+        (__bridge CFDictionaryRef)encoder_spec,
+        (__bridge CFDictionaryRef)src_attrs,
+        kCFAllocatorDefault,
+        nullptr,
+        nullptr,
+        &session);
+    if (st != noErr || session == nullptr) {
+        return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
+    }
+
+    // Strict low-latency settings: real-time, 0 B-frames, 0 frame delay.
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@0);
+    VTSessionSetProperty(
+        session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+    VTSessionSetProperty(
+        session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(cfg.fps));
+    VTSessionSetProperty(
+        session, kVTCompressionPropertyKey_AllowTemporalCompression, kCFBooleanTrue);
+    // Disable periodic IDR bursts; IDR is issued on startup or explicit force_idr recovery.
+    VTSessionSetProperty(
+        session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@36000);
+
+    CFStringRef profile_level = nullptr;
+    if (cfg.codec == kCodecH264) {
+        profile_level = kVTProfileLevel_H264_High_AutoLevel;
+    } else if (cfg.codec == kCodecHevc) {
+        profile_level = (cfg.enable_10bit || cfg.pixel_format == 3)
+                            ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                            : kVTProfileLevel_HEVC_Main_AutoLevel;
+    }
+    if (profile_level != nullptr) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile_level);
+    }
+
+    if (apply_encoder_bitrate(session, cfg.bitrate_kbps, cfg.max_bitrate_kbps) != ZB_MAC_OK) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        return ZB_MAC_ERR_INTERNAL;
+    }
+
+    if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
+    }
+
+    *out_session = session;
+    return ZB_MAC_OK;
+}
+
+ZbMacStatus hot_reset_encoder_session_locked(ZbVtEncoderState* st, const ZbMacEncoderConfig& new_cfg) {
+    if (st->active_call != nullptr) {
+        std::shared_ptr<EncodeCallContext> old_call = std::move(st->active_call);
+        {
+            std::lock_guard<std::mutex> call_lock(old_call->call_mutex);
+            old_call->cancelled.store(true, std::memory_order_release);
+            old_call->cb = nullptr;
+            old_call->user_ctx = nullptr;
+        }
+    }
+    if (st->session != nullptr) {
+        VTCompressionSessionInvalidate(st->session);
+        CFRelease(st->session);
+        st->session = nullptr;
+    }
+    VTCompressionSessionRef rebuilt = nullptr;
+    const ZbMacStatus rc = create_configured_vt_encoder_session(new_cfg, &rebuilt);
+    if (rc != ZB_MAC_OK) {
+        return rc;
+    }
+    st->session = rebuilt;
+    st->config = new_cfg;
+    st->codec = new_cfg.codec;
+    st->fps = new_cfg.fps;
+    st->bitrate_kbps = new_cfg.bitrate_kbps;
+    st->max_bitrate_kbps = new_cfg.max_bitrate_kbps;
+    st->force_next_idr = true;
+    return ZB_MAC_OK;
+}
 
 ZbMacStatus apply_encoder_bitrate(
     VTCompressionSessionRef session,
@@ -249,6 +386,7 @@ struct ZbVtDecoderState {
     uint32_t height = 0;
     CMVideoFormatDescriptionRef format_desc = nullptr;
     VTDecompressionSessionRef session = nullptr;
+    uint32_t consecutive_resets = 0;
 
     std::mutex mutex;
     std::vector<uint8_t> vps;
@@ -385,88 +523,17 @@ extern "C" {
 
 ZbMacStatus zb_mac_vt_encoder_create(const ZbMacEncoderConfig* config, void** out_handle) {
     if (config == nullptr || out_handle == nullptr || config->width == 0 ||
-        config->height == 0 || config->fps == 0 || config->bitrate_kbps == 0) {
+        config->height == 0 || config->fps == 0 || config->bitrate_kbps == 0 ||
+        config->zero_reorder_delay == 0) {
         return ZB_MAC_ERR_INVALID_ARG;
     }
     *out_handle = nullptr;
 
-    CMVideoCodecType cm_codec = 0;
-    if (config->codec == kCodecHevc) {
-        cm_codec = kCMVideoCodecType_HEVC;
-    } else if (config->codec == kCodecH264) {
-        cm_codec = kCMVideoCodecType_H264;
-    } else if (config->codec == kCodecAv1) {
-        return ZB_MAC_ERR_UNSUPPORTED;
-    } else {
-        return ZB_MAC_ERR_INVALID_ARG;
-    }
-
     @autoreleasepool {
-        NSDictionary* encoder_spec = @{
-            (__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES,
-            (__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
-        };
-
-        const OSType cv_pix_fmt = map_pixel_format_to_cv(config->pixel_format);
-        NSDictionary* src_attrs = @{
-            (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(cv_pix_fmt),
-            (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
-            (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
-        };
-
         VTCompressionSessionRef session = nullptr;
-        const OSStatus st = VTCompressionSessionCreate(
-            kCFAllocatorDefault,
-            static_cast<int32_t>(config->width),
-            static_cast<int32_t>(config->height),
-            cm_codec,
-            (__bridge CFDictionaryRef)encoder_spec,
-            (__bridge CFDictionaryRef)src_attrs,
-            kCFAllocatorDefault,
-            nullptr,
-            nullptr,
-            &session);
-        if (st != noErr || session == nullptr) {
-            return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
-        }
-
-        // Strict low-latency settings: real-time, 0 B-frames, 0 frame delay.
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@0);
-        VTSessionSetProperty(
-            session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
-        VTSessionSetProperty(
-            session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(config->fps));
-        VTSessionSetProperty(
-            session, kVTCompressionPropertyKey_AllowTemporalCompression, kCFBooleanTrue);
-        // Disable periodic IDR bursts; IDR is issued on startup or explicit force_idr recovery.
-        VTSessionSetProperty(
-            session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@36000);
-
-        CFStringRef profile_level = nullptr;
-        if (config->codec == kCodecH264) {
-            profile_level = kVTProfileLevel_H264_High_AutoLevel;
-        } else if (config->codec == kCodecHevc) {
-            profile_level = (config->enable_10bit || config->pixel_format == 3)
-                                ? kVTProfileLevel_HEVC_Main10_AutoLevel
-                                : kVTProfileLevel_HEVC_Main_AutoLevel;
-        }
-        if (profile_level != nullptr) {
-            VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile_level);
-        }
-
-        if (apply_encoder_bitrate(session, config->bitrate_kbps, config->max_bitrate_kbps) !=
-            ZB_MAC_OK) {
-            VTCompressionSessionInvalidate(session);
-            CFRelease(session);
-            return ZB_MAC_ERR_INTERNAL;
-        }
-
-        if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
-            VTCompressionSessionInvalidate(session);
-            CFRelease(session);
-            return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
+        const ZbMacStatus rc = create_configured_vt_encoder_session(*config, &session);
+        if (rc != ZB_MAC_OK) {
+            return rc;
         }
 
         auto* state = new (std::nothrow) ZbVtEncoderState();
@@ -476,10 +543,12 @@ ZbMacStatus zb_mac_vt_encoder_create(const ZbMacEncoderConfig* config, void** ou
             return ZB_MAC_ERR_OUT_OF_MEMORY;
         }
         state->session = session;
+        state->config = *config;
         state->codec = config->codec;
         state->fps = config->fps;
         state->bitrate_kbps = config->bitrate_kbps;
         state->max_bitrate_kbps = config->max_bitrate_kbps;
+        state->force_next_idr = true;
         state->active_call = std::make_shared<EncodeCallContext>();
 
         *out_handle = static_cast<void*>(state);
@@ -501,106 +570,156 @@ ZbMacStatus zb_mac_vt_encoder_encode(
 
     auto* st = static_cast<ZbVtEncoderState*>(handle);
     std::lock_guard<std::mutex> lock(st->mutex);
-    if (st->session == nullptr) {
-        return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
-    }
-
-    if (st->active_call == nullptr) {
-        st->active_call = std::make_shared<EncodeCallContext>();
-    }
-    std::shared_ptr<EncodeCallContext> call = st->active_call;
-    {
-        std::lock_guard<std::mutex> call_lock(call->call_mutex);
-        call->cancelled.store(false, std::memory_order_release);
-        call->done = false;
-        call->status = ZB_MAC_OK;
-        call->codec = st->codec;
-        call->seq = frame->frame_seq;
-        call->cb = cb;
-        call->user_ctx = user_ctx;
-    }
 
     @autoreleasepool {
-        auto* pixel_buffer = static_cast<CVPixelBufferRef>(frame->cv_pixel_buffer);
-        const CMTime pts =
-            CMTimeMake(static_cast<int64_t>(frame->frame_seq), static_cast<int32_t>(st->fps));
-        const CMTime dur = CMTimeMake(1, static_cast<int32_t>(st->fps));
-        NSDictionary* frame_props =
-            force_idr ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
+        // Detect live geometry or HDR/pixel-format changes and hot-reset cleanly with forced IDR.
+        const bool frame_changed =
+            (frame->width > 0 && frame->height > 0 &&
+             (frame->width != st->config.width || frame->height != st->config.height)) ||
+            (st->config.codec == kCodecHevc && (frame->is_hdr != 0) != (st->config.enable_10bit != 0));
+        if (st->session == nullptr || frame_changed) {
+            ZbMacEncoderConfig next_cfg = st->config;
+            if (frame->width > 0 && frame->height > 0) {
+                next_cfg.width = frame->width;
+                next_cfg.height = frame->height;
+            }
+            if (st->config.codec == kCodecHevc) {
+                next_cfg.enable_10bit = frame->is_hdr ? 1u : 0u;
+                next_cfg.pixel_format = frame->is_hdr ? 3u : 2u;
+            }
+            const ZbMacStatus hr_rc = hot_reset_encoder_session_locked(st, next_cfg);
+            if (hr_rc != ZB_MAC_OK) {
+                return hr_rc;
+            }
+        }
 
-        VTEncodeInfoFlags info_flags = 0;
-        const OSStatus enc_status = VTCompressionSessionEncodeFrameWithOutputHandler(
-            st->session,
-            pixel_buffer,
-            pts,
-            dur,
-            (__bridge CFDictionaryRef)frame_props,
-            &info_flags,
-            ^(OSStatus status, VTEncodeInfoFlags out_flags, CMSampleBufferRef sample_buffer) {
-                if (call->cancelled.load(std::memory_order_acquire)) {
-                    return;
-                }
+        const bool effective_force_idr = force_idr || st->force_next_idr;
+
+        for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+            if (st->active_call == nullptr) {
+                st->active_call = std::make_shared<EncodeCallContext>();
+            }
+            std::shared_ptr<EncodeCallContext> call = st->active_call;
+            {
                 std::lock_guard<std::mutex> call_lock(call->call_mutex);
-                if (call->cancelled.load(std::memory_order_acquire)) {
-                    return;
-                }
+                call->cancelled.store(false, std::memory_order_release);
+                call->done = false;
+                call->status = ZB_MAC_OK;
+                call->codec = st->codec;
+                call->seq = frame->frame_seq;
+                call->cb = cb;
+                call->user_ctx = user_ctx;
+            }
 
-                if (status != noErr || sample_buffer == nullptr ||
-                    (out_flags & kVTEncodeInfo_FrameDropped) != 0) {
-                    call->status = ZB_MAC_ERR_INTERNAL;
+            auto* pixel_buffer = static_cast<CVPixelBufferRef>(frame->cv_pixel_buffer);
+            const CMTime pts =
+                CMTimeMake(static_cast<int64_t>(frame->frame_seq), static_cast<int32_t>(st->fps));
+            const CMTime dur = CMTimeMake(1, static_cast<int32_t>(st->fps));
+            const bool want_idr = effective_force_idr || (attempt > 0);
+            NSDictionary* frame_props =
+                want_idr ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
+
+            VTEncodeInfoFlags info_flags = 0;
+            const OSStatus enc_status = VTCompressionSessionEncodeFrameWithOutputHandler(
+                st->session,
+                pixel_buffer,
+                pts,
+                dur,
+                (__bridge CFDictionaryRef)frame_props,
+                &info_flags,
+                ^(OSStatus status, VTEncodeInfoFlags out_flags, CMSampleBufferRef sample_buffer) {
+                    if (call->cancelled.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    std::lock_guard<std::mutex> call_lock(call->call_mutex);
+                    if (call->cancelled.load(std::memory_order_acquire)) {
+                        return;
+                    }
+
+                    if (status != noErr || sample_buffer == nullptr ||
+                        (out_flags & kVTEncodeInfo_FrameDropped) != 0) {
+                        call->status = is_recoverable_vt_session_error(status)
+                                           ? ZB_MAC_ERR_ENCODER_UNAVAILABLE
+                                           : ZB_MAC_ERR_INTERNAL;
+                        call->done = true;
+                        call->call_cv.notify_one();
+                        return;
+                    }
+
+                    bool is_idr = false;
+                    if (!convert_sample_buffer_to_annexb(
+                            sample_buffer,
+                            call->codec,
+                            call->annexb_buf,
+                            call->noncontig_scratch,
+                            &is_idr)) {
+                        call->status = ZB_MAC_ERR_INTERNAL;
+                        call->done = true;
+                        call->call_cv.notify_one();
+                        return;
+                    }
+
+                    const uint64_t done_us = monotonic_us();
+                    if (call->cb != nullptr) {
+                        call->cb(call->user_ctx,
+                                 call->seq,
+                                 is_idr,
+                                 call->annexb_buf.data(),
+                                 call->annexb_buf.size(),
+                                 done_us);
+                    }
                     call->done = true;
                     call->call_cv.notify_one();
-                    return;
-                }
+                });
 
-                bool is_idr = false;
-                if (!convert_sample_buffer_to_annexb(
-                        sample_buffer,
-                        call->codec,
-                        call->annexb_buf,
-                        call->noncontig_scratch,
-                        &is_idr)) {
-                    call->status = ZB_MAC_ERR_INTERNAL;
-                    call->done = true;
-                    call->call_cv.notify_one();
-                    return;
+            if (enc_status != noErr) {
+                {
+                    std::lock_guard<std::mutex> call_lock(call->call_mutex);
+                    call->cancelled.store(true, std::memory_order_release);
+                    call->cb = nullptr;
+                    call->user_ctx = nullptr;
                 }
-
-                const uint64_t done_us = monotonic_us();
-                if (call->cb != nullptr) {
-                    call->cb(call->user_ctx,
-                             call->seq,
-                             is_idr,
-                             call->annexb_buf.data(),
-                             call->annexb_buf.size(),
-                             done_us);
+                if (attempt == 0 && is_recoverable_vt_session_error(enc_status) &&
+                    st->consecutive_hot_resets < kMaxConsecutiveVtResets) {
+                    ++st->consecutive_hot_resets;
+                    if (hot_reset_encoder_session_locked(st, st->config) == ZB_MAC_OK) {
+                        continue;
+                    }
                 }
-                call->done = true;
-                call->call_cv.notify_one();
-            });
+                return is_recoverable_vt_session_error(enc_status)
+                           ? ZB_MAC_ERR_ENCODER_UNAVAILABLE
+                           : ZB_MAC_ERR_INTERNAL;
+            }
 
-        if (enc_status != noErr) {
-            std::lock_guard<std::mutex> call_lock(call->call_mutex);
-            call->cancelled.store(true, std::memory_order_release);
+            std::unique_lock<std::mutex> call_lock(call->call_mutex);
+            const bool finished = call->call_cv.wait_for(
+                call_lock, std::chrono::seconds(2), [&call]() { return call->done; });
+            if (!finished) {
+                call->cancelled.store(true, std::memory_order_release);
+                call->cb = nullptr;
+                call->user_ctx = nullptr;
+                st->active_call.reset();
+                return ZB_MAC_ERR_TIMEOUT;
+            }
             call->cb = nullptr;
             call->user_ctx = nullptr;
-            return ZB_MAC_ERR_INTERNAL;
-        }
+            const ZbMacStatus result = call->status;
+            call_lock.unlock();
 
-        std::unique_lock<std::mutex> call_lock(call->call_mutex);
-        const bool finished = call->call_cv.wait_for(
-            call_lock, std::chrono::seconds(2), [&call]() { return call->done; });
-        if (!finished) {
-            // Cancel and detach so any late VT block never touches user_ctx, cb, or encoder state.
-            call->cancelled.store(true, std::memory_order_release);
-            call->cb = nullptr;
-            call->user_ctx = nullptr;
-            st->active_call.reset();
-            return ZB_MAC_ERR_TIMEOUT;
+            if (result == ZB_MAC_ERR_ENCODER_UNAVAILABLE && attempt == 0 &&
+                st->consecutive_hot_resets < kMaxConsecutiveVtResets) {
+                ++st->consecutive_hot_resets;
+                if (hot_reset_encoder_session_locked(st, st->config) == ZB_MAC_OK) {
+                    continue;
+                }
+            }
+            if (result == ZB_MAC_OK) {
+                st->force_next_idr = false;
+                st->consecutive_hot_resets = 0;
+            }
+            return result;
         }
-        call->cb = nullptr;
-        call->user_ctx = nullptr;
-        return call->status;
+        return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
     }
 }
 
@@ -629,11 +748,13 @@ void zb_mac_vt_encoder_destroy(void* handle) {
     {
         std::lock_guard<std::mutex> lock(st->mutex);
         if (st->active_call != nullptr) {
-            std::lock_guard<std::mutex> call_lock(st->active_call->call_mutex);
-            st->active_call->cancelled.store(true, std::memory_order_release);
-            st->active_call->cb = nullptr;
-            st->active_call->user_ctx = nullptr;
-            st->active_call.reset();
+            std::shared_ptr<EncodeCallContext> old_call = std::move(st->active_call);
+            {
+                std::lock_guard<std::mutex> call_lock(old_call->call_mutex);
+                old_call->cancelled.store(true, std::memory_order_release);
+                old_call->cb = nullptr;
+                old_call->user_ctx = nullptr;
+            }
         }
         if (st->session != nullptr) {
             VTCompressionSessionInvalidate(st->session);
@@ -803,34 +924,56 @@ ZbMacStatus zb_mac_vt_decoder_decode(
         __block OSStatus decode_cb_status = noErr;
         VTDecodeInfoFlags out_flags = 0;
 
-        // DecodeFlags = 0 (no async, no temporal reordering) ensures immediate synchronous output.
-        status = VTDecompressionSessionDecodeFrameWithOutputHandler(
-            st->session,
-            sample_buf,
-            0,
-            &out_flags,
-            ^(OSStatus cb_status,
-              VTDecodeInfoFlags info_flags,
-              CVImageBufferRef image_buffer,
-              CMTime presentation_pts,
-              CMTime presentation_dur) {
-                (void)info_flags;
-                (void)presentation_pts;
-                (void)presentation_dur;
-                decode_cb_status = cb_status;
-                if (cb_status == noErr && image_buffer != nullptr) {
-                    CFRetain(image_buffer);
-                    decoded_pb = static_cast<CVPixelBufferRef>(image_buffer);
-                }
-            });
-        CFRelease(sample_buf);
+        for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+            decoded_pb = nullptr;
+            decode_cb_status = noErr;
+            out_flags = 0;
 
-        if (status != noErr || decode_cb_status != noErr) {
+            // DecodeFlags = 0 (no async, no temporal reordering) ensures immediate synchronous output.
+            status = VTDecompressionSessionDecodeFrameWithOutputHandler(
+                st->session,
+                sample_buf,
+                0,
+                &out_flags,
+                ^(OSStatus cb_status,
+                  VTDecodeInfoFlags info_flags,
+                  CVImageBufferRef image_buffer,
+                  CMTime presentation_pts,
+                  CMTime presentation_dur) {
+                    (void)info_flags;
+                    (void)presentation_pts;
+                    (void)presentation_dur;
+                    decode_cb_status = cb_status;
+                    if (cb_status == noErr && image_buffer != nullptr) {
+                        CFRetain(image_buffer);
+                        decoded_pb = static_cast<CVPixelBufferRef>(image_buffer);
+                    }
+                });
+
+            if (status == noErr && decode_cb_status == noErr) {
+                st->consecutive_resets = 0;
+                break;
+            }
             if (decoded_pb != nullptr) {
                 CFRelease(decoded_pb);
+                decoded_pb = nullptr;
             }
-            return ZB_MAC_ERR_INTERNAL;
+
+            const OSStatus err_code = (status != noErr) ? status : decode_cb_status;
+            if (attempt == 0 && is_recoverable_vt_session_error(err_code) &&
+                st->consecutive_resets < kMaxConsecutiveVtResets) {
+                ++st->consecutive_resets;
+                destroy_decoder_session(st);
+                if (ensure_decoder_session(st, true) == ZB_MAC_OK) {
+                    continue;
+                }
+            }
+            CFRelease(sample_buf);
+            return is_recoverable_vt_session_error(err_code)
+                       ? ZB_MAC_ERR_DECODER_UNAVAILABLE
+                       : ZB_MAC_ERR_INTERNAL;
         }
+        CFRelease(sample_buf);
 
         *out_cv_pixel_buffer = static_cast<void*>(decoded_pb);
         return ZB_MAC_OK;

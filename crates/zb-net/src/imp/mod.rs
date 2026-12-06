@@ -18,9 +18,15 @@
 //! - `pacer`: microsecond leaky-bucket & frame-budget `PacketPacer` with `0x03` urgent bypass.
 //! - `rs_fec`: hybrid GF(2^8) Cauchy Reed-Solomon / XOR `AdaptiveFecCodec` with SIMD acceleration.
 //! - `pmtud`: RFC 8899 DPLPMTUD state machine (`1200 -> 1360 -> 1400 B` / `1120 B` blackhole).
+//! - `migration`: 0-RTT connection migration (`PATH_CHALLENGE`/`PATH_RESPONSE`, `<= 3x` anti-amplification,
+//!   `600 ms` protection window, PMTUD reset) and `15 s` active WAN CGNAT keepalive state machine.
+//! - `congestion`: GCC-lite OWD delay-gradient congestion controller (`Underusing`/`Normal`/`Overusing`)
+//!   jointly coupled with `HybridFecCodec` and `PacketPacer`.
 
 pub mod clock_sync;
+pub mod congestion;
 pub mod discovery;
+pub mod migration;
 pub mod mux;
 pub mod pacer;
 pub mod pmtud;
@@ -34,6 +40,24 @@ pub mod waterfall;
 pub use clock_sync::{
     ClockSyncTracker, ClockSyncUpdate, TELEMETRY_MSG_CLIENT_TELEMETRY,
     TELEMETRY_MSG_CLOCK_SYNC_REQ, TELEMETRY_MSG_CLOCK_SYNC_RESP, TELEMETRY_MSG_PATH_PROBE,
+};
+pub use congestion::{
+    BandwidthUsage, BottleneckKind, CongestionController, CongestionSample, GCC_AIMD_BETA_DEN,
+    GCC_AIMD_BETA_NUM, GCC_CONGESTED_MAX_FEC_RATIO, GCC_DECODE_FPS_HYSTERESIS_MS,
+    GCC_DEFAULT_MAX_BITRATE_BPS, GCC_DEFAULT_MIN_BITRATE_BPS, GCC_DUAL_BOTTLENECK_BETA_NUM,
+    GCC_HIGH_RTT_LTR_THRESHOLD_US, GCC_MD_COOLDOWN_MS, GCC_OVERUSE_TIME_THRESHOLD_MS,
+    GCC_OWD_GRADIENT_OVERUSE_US, GCC_RECOVERY_GAIN_DEN, GCC_RECOVERY_GAIN_NUM,
+    GCC_RECOVERY_INTERVAL_MS, GccLiteConfig, GccLiteController, RateDecision,
+};
+pub use migration::{
+    CGNAT_KEEPALIVE_MAX_MISSED, CgnatKeepaliveStateMachine, MIGRATION_ANTI_AMPLIFICATION_FACTOR,
+    MIGRATION_CHALLENGE_TIMEOUT_MS, MIGRATION_MAX_PENDING_CANDIDATES,
+    MIGRATION_PROTECTION_WINDOW_MS, MigrationAction, MigrationCompleted, MigrationController,
+    MigrationProtectionSignal, PATH_PROBE_ENCRYPTED_WIRE_BYTES, PATH_PROBE_FLAG_ACTIVE_ROAM,
+    PATH_PROBE_FLAG_RELAY_UPGRADE, PATH_PROBE_FRAME_BYTES, PATH_PROBE_MAGIC, PathProbeFrame,
+    PathProbeKind, execute_active_zero_rtt_migration,
+    execute_active_zero_rtt_migration_retaining_old_socket, generate_challenge_nonce,
+    send_path_probe_frame,
 };
 pub use discovery::{
     CODEC_MASK_AV1, CODEC_MASK_H264, CODEC_MASK_HEVC, DISCOVER_MAGIC, DISCOVER_REQ_MIN_BYTES,
@@ -80,12 +104,17 @@ pub use rs_fec::{
     MAX_FEC_PARITY_SHARDS, MAX_FEC_TOTAL_SHARDS, select_adaptive_fec,
 };
 pub use signal_client::{
+    RELAY_UDP_BIND_MAGIC, RELAY_UDP_CTRL_ACK_BYTES, RELAY_UDP_CTRL_FRAME_BYTES,
+    RELAY_UDP_RELEASE_ACK_MAGIC, RELAY_UDP_RELEASE_MAGIC, RELEASE_RELAY_FRAME_BYTES,
     SIGNAL_FRAME_MAGIC, SIGNAL_FRAME_VERSION, STANDBY_HEARTBEAT_FRAME_BYTES,
     StandbyHeartbeatFrame, StandbyMsgKind, StandbyRingBuffer, StandbySignalClient, WS_OP_ACK,
-    WS_OP_ADVERTISE_ENDPOINT, WS_OP_EXCHANGE_CANDIDATES_REQ, WS_OP_EXCHANGE_CANDIDATES_RESP,
-    WS_OP_FORWARD_FRAME, decode_advertise_frame, decode_candidate_bundle_resp,
-    decode_exchange_candidates_req, decode_forward_frame, encode_ack_frame, encode_advertise_frame,
+    WS_OP_ADVERTISE_ENDPOINT, WS_OP_ERR, WS_OP_EXCHANGE_CANDIDATES_REQ,
+    WS_OP_EXCHANGE_CANDIDATES_RESP, WS_OP_FORWARD_FRAME, WS_OP_RELAY_UPGRADED,
+    WS_OP_RELEASE_RELAY, decode_advertise_frame, decode_candidate_bundle_resp,
+    decode_exchange_candidates_req, decode_forward_frame, decode_release_relay_frame,
+    decode_udp_relay_release_ack, encode_ack_frame, encode_advertise_frame,
     encode_candidate_bundle_resp, encode_exchange_candidates_req, encode_forward_frame,
+    encode_release_relay_frame, encode_udp_relay_release_frame,
 };
 pub use symmetric_punch::{
     ESTIMATED_WIRE_BYTES_PER_PROBE, LINEAR_DELTA_PROBE_COUNT, MIN_EPHEMERAL_PORT,
@@ -96,6 +125,6 @@ pub use symmetric_punch::{
 };
 pub use waterfall::{
     DEFAULT_TIER12_RACE_WINDOW_MS, DIRECT_PINHOLE_INTERVAL_MS, DIRECT_PINHOLE_PROBES,
-    FullWaterfallConnector, FullWaterfallOutcome, RelayUpgradeScheduler, TIER1_PREEMPTION_GRACE_MS,
-    is_global_unicast_ipv6, path_profile_for_path,
+    FullWaterfallConnector, FullWaterfallOutcome, RelayReleaseBinding, RelayUpgradeScheduler,
+    TIER1_PREEMPTION_GRACE_MS, VerifiedRelayUpgrade, is_global_unicast_ipv6, path_profile_for_path,
 };

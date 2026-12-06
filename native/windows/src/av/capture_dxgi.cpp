@@ -18,6 +18,7 @@ constexpr uint32_t kPoolSize = 2;
 constexpr uint32_t kMaxMetaRects = 64;
 constexpr uint32_t kMaxOutDirtyRects = 8;
 constexpr uint32_t kDdaFailThresholdForWgc = 3;
+constexpr uint32_t kMaxConsecutiveTdrRebuilds = 3;
 
 // WinRT / WGC COM ABI declarations for dynamic LoadLibrary binding (no static runtimeobject.lib needed).
 using ZbHstring = void*;
@@ -386,12 +387,67 @@ struct ZbWinCaptureContext {
     uint64_t frame_seq = 0;
     uint32_t next_slot = 0;
     uint32_t dda_failures = 0;
+    uint32_t consecutive_tdr_rebuilds = 0;
     bool raw_frame_locked = false;
 
     std::array<ZbSharedPoolSlot, kPoolSize> pool{};
     std::array<RECT, kMaxMetaRects> dirty_scratch{};
     std::array<DXGI_OUTDUPL_MOVE_RECT, kMaxMetaRects> move_scratch{};
     ZbWgcFallbackHooks wgc_hooks{};
+
+    bool IsDeviceLost() const noexcept {
+        if (!device) {
+            return true;
+        }
+        return FAILED(device->GetDeviceRemovedReason());
+    }
+
+    void RefreshOutputColorSpace() noexcept {
+        if (!output1) {
+            return;
+        }
+        ZbComPtr<IDXGIOutput6> output6;
+        if (SUCCEEDED(output1->QueryInterface(IID_PPV_ARGS(output6.Put())))) {
+            DXGI_OUTPUT_DESC1 desc1{};
+            if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+                is_hdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            }
+        }
+    }
+
+    void ShutdownDeviceResources() noexcept {
+        if (raw_frame_locked && duplication) {
+            (void)duplication->ReleaseFrame();
+            raw_frame_locked = false;
+        }
+        duplication.Reset();
+        wgc_hooks.Shutdown();
+        ReleasePool();
+        context.Reset();
+        device.Reset();
+        output1.Reset();
+        adapter.Reset();
+        factory.Reset();
+    }
+
+    HRESULT RecoverFromDeviceLost() noexcept {
+        if (consecutive_tdr_rebuilds >= kMaxConsecutiveTdrRebuilds) {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        ++consecutive_tdr_rebuilds;
+        ShutdownDeviceResources();
+        HRESULT hr = InitDeviceAndOutput();
+        if (FAILED(hr)) {
+            return hr;
+        }
+        hr = InitDuplication();
+        if (FAILED(hr)) {
+            if (!wgc_hooks.InitForMonitor(device.Get(), monitor_handle, width, height, is_hdr)) {
+                return hr;
+            }
+        }
+        return S_OK;
+    }
 
     void ReleasePool() noexcept {
         for (auto& slot : pool) {
@@ -598,6 +654,13 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
     std::memset(out_frame, 0, sizeof(*out_frame));
 
     auto* ctx = static_cast<ZbWinCaptureContext*>(handle);
+    if (ctx->IsDeviceLost()) {
+        HRESULT rec_hr = ctx->RecoverFromDeviceLost();
+        if (FAILED(rec_hr)) {
+            return ZbHresultToStatus(rec_hr);
+        }
+        return ZB_WIN_ERR_DEVICE_LOST;
+    }
     const uint64_t start_us = ZbQpcNowUs();
 
     ZbComPtr<ID3D11Texture2D> src_tex;
@@ -645,8 +708,14 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
         ZbComPtr<IDXGIResource> desktop_res;
         HRESULT hr = ctx->duplication->AcquireNextFrame(timeout_ms, &frame_info, desktop_res.Put());
         if (FAILED(hr)) {
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                hr == DXGI_ERROR_DEVICE_HUNG || ctx->IsDeviceLost()) {
+                (void)ctx->RecoverFromDeviceLost();
+                return ZB_WIN_ERR_DEVICE_LOST;
+            }
             if (hr == DXGI_ERROR_ACCESS_LOST) {
                 ctx->duplication.Reset();
+                ctx->RefreshOutputColorSpace();
                 ++ctx->dda_failures;
                 if (ctx->dda_failures >= kDdaFailThresholdForWgc) {
                     (void)ctx->wgc_hooks.InitForMonitor(
@@ -661,6 +730,7 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
         }
         ctx->raw_frame_locked = true;
         ctx->dda_failures = 0;
+        ctx->consecutive_tdr_rebuilds = 0;
 
         // If LastPresentTime == 0, desktop image did not update (cursor-only update).
         // Release immediately and report timeout so caller triggers 0fps/cursor-only handling.
@@ -828,13 +898,7 @@ void zb_win_capture_destroy(void* handle) {
         return;
     }
     auto* ctx = static_cast<ZbWinCaptureContext*>(handle);
-    if (ctx->raw_frame_locked && ctx->duplication) {
-        (void)ctx->duplication->ReleaseFrame();
-        ctx->raw_frame_locked = false;
-    }
-    ctx->duplication.Reset();
-    ctx->wgc_hooks.Shutdown();
-    ctx->ReleasePool();
+    ctx->ShutdownDeviceResources();
     delete ctx;
 }
 

@@ -105,6 +105,11 @@ struct ZbAndroidDecoder {
     std::atomic<bool> stopping{false};
     std::atomic<uint32_t> active_submits{0};
     std::atomic<int32_t> codec_error{AMEDIA_OK};
+    std::atomic<bool> is_hdr10_pq{false};
+    std::atomic<bool> full_range{false};
+    std::atomic<bool> dataspace_dirty{false};
+    std::atomic<uint32_t> recovery_attempts{0};
+    float target_fps{0.0f};
 
     // Consumer-owned stash if an input buffer index could not be used immediately.
     int32_t stashed_input_idx{-1};
@@ -141,6 +146,12 @@ ZbAndroidStatus zb_and_decoder_configure_and_start_locked(ZbAndroidDecoder* dec)
 
 /// Resets lock-free input/output queues during flush/reconfigure (must be held under lifecycle_mu).
 void zb_and_decoder_reset_queues_locked(ZbAndroidDecoder* dec) noexcept;
+
+/// Negotiates HDR10 (ADATASPACE_BT2020_PQ) or SDR (ADATASPACE_BT709) on ANativeWindow.
+void zb_and_apply_surface_dataspace(ANativeWindow* window, bool is_hdr10_pq, bool full_range) noexcept;
+
+/// Tears down a faulted AMediaCodec instance and rebuilds it cleanly (must hold lifecycle_mu, 0 active submits).
+ZbAndroidStatus zb_and_decoder_hot_recover_locked(ZbAndroidDecoder* dec) noexcept;
 
 #endif // __ANDROID__
 

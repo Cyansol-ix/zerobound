@@ -1,0 +1,94 @@
+;===============================================================================
+; ZeroBoundIdd.inf
+; ZeroBound UMDF 2.x Indirect Display Driver (IddCx 1.4+)
+; Hardware ID: Root\ZeroBoundIdd
+; Device Interface GUID: {9B4E2B14-6A8F-4E91-8C22-3D51A7F042B9}
+;===============================================================================
+
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+CatalogFile=ZeroBoundIdd.cat
+DriverVer=12/06/2026,1.0.0.0
+PnpLockDown=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64.10.0...19041,NTARM64.10.0...19041
+
+[Standard.NTamd64.10.0...19041]
+%DeviceName%=ZeroBoundIdd_Install,Root\ZeroBoundIdd
+
+[Standard.NTARM64.10.0...19041]
+%DeviceName%=ZeroBoundIdd_Install,Root\ZeroBoundIdd
+
+[SourceDisksFiles]
+ZeroBoundIdd.dll=1
+
+[SourceDisksNames]
+1=%DiskName%
+
+[DestinationDirs]
+UMDriverCopy=12,UMDF ; %SystemRoot%\System32\drivers\UMDF
+
+;-------------------------------------------------------------------------------
+; Installation Sections
+;-------------------------------------------------------------------------------
+[ZeroBoundIdd_Install.NT]
+CopyFiles=UMDriverCopy
+
+[ZeroBoundIdd_Install.NT.HW]
+AddReg=ZeroBoundIdd_HW_AddReg
+
+[ZeroBoundIdd_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[ZeroBoundIdd_Install.NT.Interfaces]
+AddInterface={9B4E2B14-6A8F-4E91-8C22-3D51A7F042B9},,ZeroBoundIdd_Interface
+
+[ZeroBoundIdd_Interface]
+AddReg=ZeroBoundIdd_Interface_AddReg
+
+[ZeroBoundIdd_Interface_AddReg]
+HKR,,FriendlyName,,%DeviceName%
+
+[ZeroBoundIdd_Install.NT.Wdf]
+UmdfService=ZeroBoundIdd,ZeroBoundIdd_UmdfInstall
+UmdfServiceOrder=ZeroBoundIdd
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+UmdfDirectHardwareAccess=AllowDirectHardwareAccess
+UmdfImpersonationLevel=Impersonation
+
+[ZeroBoundIdd_UmdfInstall]
+UmdfLibraryVersion=2.15.0
+ServiceBinary=%12%\UMDF\ZeroBoundIdd.dll
+UmdfExtensions=IddCx0104
+
+[ZeroBoundIdd_HW_AddReg]
+; Indirect Display Device Group & FeatureScore (0xF9 = UMDF Indirect Display)
+HKR,"WUDF","DeviceGroup",0x00000000,"ZeroBoundIddGroup"
+HKR,,FeatureScore,0x00010001,0xF9
+; Allow up to 4 concurrent virtual monitors with HDR10 / 240Hz custom modes
+HKR,"Parameters","MaxMonitors",0x00010001,4
+HKR,"Parameters","EnableHdr10",0x00010001,1
+
+[WUDFRD_ServiceInstall]
+DisplayName=%WudfRdDisplayName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[UMDriverCopy]
+ZeroBoundIdd.dll
+
+;-------------------------------------------------------------------------------
+; Strings
+;-------------------------------------------------------------------------------
+[Strings]
+ManufacturerName="ZeroBound"
+DiskName="ZeroBound Virtual Display Driver Installation Disk"
+DeviceName="ZeroBound Virtual Display Adapter (IDD)"
+WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
