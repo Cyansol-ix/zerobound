@@ -399,19 +399,23 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                         ),
                       ),
 
-                    // Transparent pointer capture layer for desktop / direct-touch / trackpad input.
-                    Listener(
-                      behavior: HitTestBehavior.translucent,
-                      onPointerHover: (PointerHoverEvent e) =>
-                          _handleBackgroundPointerHover(e, viewport),
-                      onPointerDown: (PointerDownEvent e) =>
-                          _handleBackgroundPointerDown(e, viewport),
-                      onPointerMove: (PointerMoveEvent e) =>
-                          _handleBackgroundPointerMove(e, viewport),
-                      onPointerUp: _handleBackgroundPointerUp,
-                      onPointerCancel: _handleBackgroundPointerCancel,
-                      onPointerSignal: _handleBackgroundPointerSignal,
-                      child: const SizedBox.expand(),
+                    // Pointer & hover capture layer for desktop / direct-touch / trackpad input.
+                    Positioned.fill(
+                      child: MouseRegion(
+                        onHover: (PointerHoverEvent e) =>
+                            _handleBackgroundPointerHover(e, viewport),
+                        child: Listener(
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: (PointerDownEvent e) =>
+                              _handleBackgroundPointerDown(e, viewport),
+                          onPointerMove: (PointerMoveEvent e) =>
+                              _handleBackgroundPointerMove(e, viewport),
+                          onPointerUp: _handleBackgroundPointerUp,
+                          onPointerCancel: _handleBackgroundPointerCancel,
+                          onPointerSignal: _handleBackgroundPointerSignal,
+                          child: const SizedBox.expand(),
+                        ),
+                      ),
                     ),
 
                   // Programmable Virtual Game HUD Layer (Android / optional desktop preview).

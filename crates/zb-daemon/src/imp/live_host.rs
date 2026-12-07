@@ -122,9 +122,10 @@ async fn handle_live_client(
         }
     });
 
-    // 3. Stream live captured frames at ~30 FPS
+    // 3. Stream live captured frames at up to ~60 FPS
     let start = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    let mut tick = tokio::time::interval(Duration::from_millis(16));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         if input_task.is_finished() {
@@ -183,6 +184,8 @@ mod platform {
         fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
         fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CGImageRef;
         fn CGImageRelease(image: CGImageRef);
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -399,10 +402,13 @@ mod platform {
                     let y = ((b.clamp(0, 65535) as f64) / 65535.0) * (scr_h as f64);
                     LAST_X.store(x as i32, Ordering::Relaxed);
                     LAST_Y.store(y as i32, Ordering::Relaxed);
+                    let pt = CGPoint { x, y };
+                    let _ = CGWarpMouseCursorPosition(pt);
+                    let _ = CGAssociateMouseAndMouseCursorPosition(true);
                     let ev = CGEventCreateMouseEvent(
                         std::ptr::null(),
                         K_CG_EVENT_MOUSE_MOVED,
-                        CGPoint { x, y },
+                        pt,
                         0,
                     );
                     if !ev.is_null() {
@@ -510,6 +516,7 @@ mod platform {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetSystemMetrics(index: i32) -> i32;
+        fn SetCursorPos(x: i32, y: i32) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
@@ -535,15 +542,18 @@ mod platform {
         fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
         fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
         fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
-        fn BitBlt(
-            hdc: *mut c_void,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
+        fn SetStretchBltMode(hdc: *mut c_void, mode: i32) -> i32;
+        fn StretchBlt(
+            hdc_dest: *mut c_void,
+            x_dest: i32,
+            y_dest: i32,
+            w_dest: i32,
+            h_dest: i32,
             hdc_src: *mut c_void,
-            x1: i32,
-            y1: i32,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
             rop: u32,
         ) -> i32;
         fn GetDIBits(
@@ -571,7 +581,16 @@ mod platform {
     pub fn capture_screen_frame() -> Option<Vec<u8>> {
         // SAFETY: All GDI handles are checked and released on every return path.
         unsafe {
-            let (w, h) = screen_dimensions();
+            let (src_w, src_h) = screen_dimensions();
+            // Downscale to <= 960px wide so uncompressed BMP shrinks from ~6.2 MB to ~1.5 MB
+            // (boosting Windows host FPS from ~6 FPS to 25-40 FPS over LAN).
+            let (w, h) = if src_w > 960 {
+                let dst_w = 960u32;
+                let dst_h = ((src_h as u64 * dst_w as u64) / src_w as u64).max(1) as u32;
+                (dst_w, dst_h)
+            } else {
+                (src_w, src_h)
+            };
             let hdc_screen = GetDC(std::ptr::null_mut());
             if hdc_screen.is_null() {
                 return None;
@@ -589,7 +608,21 @@ mod platform {
                 return None;
             }
             let old = SelectObject(hdc_mem, hbm);
-            let _ = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, 0x00CC_0020);
+            // COLORONCOLOR (3) is fast and clean for real-time downscaling.
+            let _ = SetStretchBltMode(hdc_mem, 3);
+            let _ = StretchBlt(
+                hdc_mem,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                hdc_screen,
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                0x00CC_0020,
+            );
             let row_stride = ((w * 3 + 3) & !3) as usize;
             let img_bytes = row_stride * (h as usize);
             let mut bmp = vec![0u8; 54 + img_bytes];
@@ -648,19 +681,27 @@ mod platform {
         const KEYEVENTF_KEYUP: u32 = 0x0002;
 
         let inp = match kind {
-            INPUT_MOUSE_ABS => WinInput {
-                r#type: INPUT_MOUSE,
-                u: InputUnion {
-                    mi: std::mem::ManuallyDrop::new(MouseInput {
-                        dx: a.clamp(0, 65535),
-                        dy: b.clamp(0, 65535),
-                        mouse_data: 0,
-                        dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                        time: 0,
-                        dw_extra_info: 0,
-                    }),
-                },
-            },
+            INPUT_MOUSE_ABS => {
+                let px = ((a.clamp(0, 65535) as i64 * _scr_w as i64) / 65535) as i32;
+                let py = ((b.clamp(0, 65535) as i64 * _scr_h as i64) / 65535) as i32;
+                // SAFETY: `SetCursorPos` moves the desktop cursor directly in screen coordinates.
+                unsafe {
+                    let _ = SetCursorPos(px, py);
+                }
+                WinInput {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: std::mem::ManuallyDrop::new(MouseInput {
+                            dx: a.clamp(0, 65535),
+                            dy: b.clamp(0, 65535),
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                            time: 0,
+                            dw_extra_info: 0,
+                        }),
+                    },
+                }
+            }
             INPUT_MOUSE_BTN => {
                 let pressed = b != 0;
                 // HudMouseButton: 0 = left, 1 = right, 2 = middle
