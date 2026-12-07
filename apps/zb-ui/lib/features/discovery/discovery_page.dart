@@ -488,13 +488,74 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
       builder: (BuildContext context, _) {
         final status = widget.controller.localDaemonStatus;
         final hosts = widget.controller.discoveredHosts;
+        final wide = MediaQuery.of(context).size.width >= 920;
 
         return ListView(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.all(24),
           children: <Widget>[
-            _buildLocalDaemonCard(context, status),
-            const SizedBox(height: 16),
-            _buildPairingFormCard(context),
+            Row(
+              children: <Widget>[
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '设备与直连',
+                        style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                      ),
+                      SizedBox(height: 4),
+                      Text(
+                        '局域网自动发现 · 9 位设备码与 6 位动态 PIN 端到端加密直连',
+                        style: TextStyle(fontSize: 12, color: Colors.white54),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF131B2E),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: const Color(0xFF1E293B)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const Icon(Icons.lan_outlined, size: 15, color: Color(0xFF22D3EE)),
+                      const SizedBox(width: 6),
+                      Text(
+                        '本机 IP: ${widget.controller.localLanIp}',
+                        style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                FilledButton.tonalIcon(
+                  onPressed: () {
+                    widget.controller.triggerLanScan();
+                    unawaited(widget.controller.refreshDaemonStatus());
+                  },
+                  icon: const Icon(Icons.radar, size: 17),
+                  label: const Text('扫描局域网'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            if (wide)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(child: _buildLocalDaemonCard(context, status)),
+                  const SizedBox(width: 16),
+                  Expanded(child: _buildPairingFormCard(context)),
+                ],
+              )
+            else ...<Widget>[
+              _buildLocalDaemonCard(context, status),
+              const SizedBox(height: 16),
+              _buildPairingFormCard(context),
+            ],
             const SizedBox(height: 16),
             _buildDiscoveredHostsCard(context, hosts),
             const SizedBox(height: 16),

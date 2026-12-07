@@ -142,6 +142,11 @@ jobs:
           Copy-Item -Recurse -Force "apps/zb-ui/lib" "$workDir/lib"
 
           Push-Location $workDir
+          # Rename Windows app window title from zb_ui to ZeroBound
+          $winMain = "$workDir/windows/runner/main.cpp"
+          if (Test-Path $winMain) {
+            (Get-Content -Raw $winMain) -replace 'L"zb_ui"', 'L"ZeroBound"' | Set-Content $winMain
+          }
           flutter config --enable-windows-desktop
           flutter pub get
           flutter build windows --release
@@ -157,6 +162,13 @@ jobs:
           Copy-Item -Force "target/x86_64-pc-windows-msvc/release/zb_ffi.dll" $bundleDir
           Copy-Item -Force "installers/windows/firewall_rules.ps1" $bundleDir
           Copy-Item -Recurse -Force "drivers/windows-idd" "$bundleDir/drivers-idd"
+          # Bundle MSVC runtime DLLs so zb_ui.exe never crashes on clean Windows hosts
+          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")) {
+            $sysDll = Join-Path "$env:SystemRoot\System32" $dll
+            if (Test-Path $sysDll) {
+              Copy-Item -Force $sysDll $bundleDir
+            }
+          }
           Get-ChildItem $bundleDir
 
       - name: Package Windows runnable bundle & upload GitHub Artifact

@@ -82,6 +82,9 @@ jobs:
           mkdir -p dist/macos/stage
           rm -rf dist/macos/stage/ZeroBound.app dist/macos/ZeroBound-0.1.0-universal.dmg
           cp -R "${WORK_DIR}/build/macos/Build/Products/Release/zb_ui.app" dist/macos/stage/ZeroBound.app
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName ZeroBound" dist/macos/stage/ZeroBound.app/Contents/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string ZeroBound" dist/macos/stage/ZeroBound.app/Contents/Info.plist 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName ZeroBound" dist/macos/stage/ZeroBound.app/Contents/Info.plist || true
 
           # Embed Universal Rust daemon & FFI library inside ZeroBound.app
           lipo -create \

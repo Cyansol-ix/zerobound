@@ -1,7 +1,20 @@
 import 'dart:async';
-import 'dart:io' show Platform, exit;
+import 'dart:convert';
+import 'dart:io'
+    show
+        File,
+        InternetAddress,
+        InternetAddressType,
+        NetworkInterface,
+        Platform,
+        Process,
+        ProcessStartMode,
+        RawDatagramSocket,
+        RawSocketEvent,
+        exit;
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
@@ -160,7 +173,11 @@ class SessionController extends ChangeNotifier {
   ZbSessionMetrics _metrics = ZbSessionMetrics.initial(0);
   DaemonStatusSnapshot? _localDaemonStatus;
   bool _daemonConnected = false;
+  bool _agentAutoLaunchAttempted = false;
+  String _localLanIp = '127.0.0.1';
   String? _lastError;
+  RawDatagramSocket? _lanSocket;
+  Timer? _lanScanTimer;
 
   bool _relativePointerLocked = false;
   bool _privacyScreenEnabled = false;
@@ -193,6 +210,7 @@ class SessionController extends ChangeNotifier {
   ZbSessionMetrics get metrics => _metrics;
   DaemonStatusSnapshot? get localDaemonStatus => _localDaemonStatus;
   bool get daemonConnected => _daemonConnected;
+  String get localLanIp => _localLanIp;
   String? get lastError => _lastError;
 
   bool get relativePointerLocked => _relativePointerLocked;
@@ -219,11 +237,178 @@ class SessionController extends ChangeNotifier {
       _daemonConnected = true;
       _lastError = null;
     } on Object catch (err) {
+      if (!_agentAutoLaunchAttempted && (Platform.isMacOS || Platform.isWindows)) {
+        _agentAutoLaunchAttempted = true;
+        final launched = await _tryLaunchBundledAgent();
+        if (launched) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          try {
+            await client?.close();
+            client = await LocalDaemonIpcClient.connectDefault();
+            _localDaemonStatus = await client.getStatus();
+            _daemonConnected = true;
+            _lastError = null;
+            return;
+          } on Object catch (retryErr) {
+            _daemonConnected = false;
+            _lastError = '已尝试启动 zb-agent，等待连接中 ($retryErr)';
+            return;
+          }
+        }
+      }
       _daemonConnected = false;
       _lastError = '本地守护进程未连接 ($err)';
     } finally {
       await client?.close();
       notifyListeners();
+    }
+  }
+
+  /// Initializes desktop background services: local LAN IP detection, auto-launching bundled
+  /// `zb-agent` if not yet running, and starting UDP `47988` LAN broadcast discovery.
+  Future<void> initializeDesktopServices() async {
+    await _detectLocalLanIp();
+    await refreshDaemonStatus();
+    await startLanDiscovery();
+  }
+
+  Future<void> _detectLocalLanIp() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      for (final iface in interfaces) {
+        final name = iface.name.toLowerCase();
+        if (name.contains('utun') || name.contains('awdl') || name.contains('llw') || name.contains('docker')) {
+          continue;
+        }
+        for (final addr in iface.addresses) {
+          if (!addr.isLoopback && !addr.address.startsWith('169.254.')) {
+            _localLanIp = addr.address;
+            notifyListeners();
+            return;
+          }
+        }
+      }
+    } on Object {
+      // Keep default 127.0.0.1 fallback if interface enumeration fails.
+    }
+  }
+
+  Future<bool> _tryLaunchBundledAgent() async {
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final agentName = Platform.isWindows ? 'zb-agent.exe' : 'zb-agent';
+      final candidates = <String>[
+        p.join(exeDir, agentName),
+        p.join(exeDir, '..', 'MacOS', agentName),
+      ];
+      for (final candidate in candidates) {
+        if (File(candidate).existsSync()) {
+          await Process.start(
+            candidate,
+            const <String>[],
+            mode: ProcessStartMode.detached,
+          );
+          return true;
+        }
+      }
+    } on Object {
+      // Non-fatal: user may run zb-agent separately.
+    }
+    return false;
+  }
+
+  /// Starts UDP `47988` LAN broadcast discovery and responder so Mac/Windows peers on the same
+  /// subnet automatically discover each other within seconds.
+  Future<void> startLanDiscovery() async {
+    if (_lanSocket != null || _disposed) return;
+    try {
+      RawDatagramSocket socket;
+      try {
+        socket = await RawDatagramSocket.bind(
+          InternetAddress.anyIPv4,
+          47988,
+          reuseAddress: true,
+        );
+      } on Object {
+        socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      }
+      socket.broadcastEnabled = true;
+      _lanSocket = socket;
+      socket.listen(
+        (RawSocketEvent event) {
+          if (event != RawSocketEvent.read) return;
+          final dg = socket.receive();
+          if (dg == null) return;
+          _handleLanDiscoveryDatagram(dg.address, dg.port, dg.data);
+        },
+        onError: (_) {},
+      );
+      triggerLanScan();
+      _lanScanTimer?.cancel();
+      _lanScanTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        triggerLanScan();
+      });
+    } on Object {
+      // Non-fatal if OS blocks UDP 47988.
+    }
+  }
+
+  /// Sends a single UDP `47988` LAN discovery broadcast probe.
+  void triggerLanScan() {
+    final socket = _lanSocket;
+    if (socket == null || _disposed) return;
+    final payload = utf8.encode(_buildLanPacket('ZB_DISCOVER'));
+    try {
+      socket.send(payload, InternetAddress('255.255.255.255'), 47988);
+    } on Object {
+      // Ignore transient broadcast failure on isolated interfaces.
+    }
+  }
+
+  String _buildLanPacket(String kind) {
+    final code = _localDaemonStatus?.deviceCode9 ?? 0;
+    final osTag = Platform.isMacOS
+        ? 'macOS'
+        : (Platform.isWindows ? 'Windows' : (Platform.isAndroid ? 'Android' : 'Linux'));
+    final hostName = Platform.localHostname.replaceAll('|', '_');
+    return '$kind|$hostName|$osTag|$code|47990';
+  }
+
+  void _handleLanDiscoveryDatagram(InternetAddress src, int srcPort, List<int> data) {
+    if (src.isLoopback || src.address == _localLanIp) return;
+    final text = utf8.decode(data, allowMalformed: true).trim();
+    final parts = text.split('|');
+    if (parts.length < 5) return;
+    final kind = parts[0];
+    if (kind != 'ZB_DISCOVER' && kind != 'ZB_ANNOUNCE') return;
+
+    final hostName = parts[1].isEmpty ? src.address : parts[1];
+    final osTag = parts[2].isEmpty ? 'Desktop' : parts[2];
+    final code = int.tryParse(parts[3]) ?? 0;
+    final mediaPort = int.tryParse(parts[4]) ?? 47990;
+
+    upsertDiscoveredHost(
+      DiscoveredHost(
+        hostId: 'lan-${src.address}',
+        displayName: hostName,
+        address: src.address,
+        port: mediaPort,
+        osTag: osTag,
+        deviceCode9: code >= 100000000 ? code : 100000000,
+        rttHintMs: 0.8,
+      ),
+    );
+
+    if (kind == 'ZB_DISCOVER') {
+      final reply = utf8.encode(_buildLanPacket('ZB_ANNOUNCE'));
+      try {
+        _lanSocket?.send(reply, src, srcPort);
+      } on Object {
+        // Ignore transient reply error.
+      }
     }
   }
 
@@ -657,6 +842,9 @@ class SessionController extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _metricsTimer?.cancel();
+    _lanScanTimer?.cancel();
+    _lanSocket?.close();
+    _lanSocket = null;
     releaseAllKeys();
     _surfaceChannel.dispose();
     _ffi.dispose();
