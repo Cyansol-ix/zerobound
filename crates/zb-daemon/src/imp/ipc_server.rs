@@ -30,7 +30,7 @@ use zb_proto::{WIN_IPC_PIPE_NAME, WIN_SVC_PIPE_NAME, parse_ipc_header};
 
 #[cfg(unix)]
 use std::ffi::CString;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::path::Path;
@@ -815,11 +815,7 @@ impl LocalIpcServer {
                     tokio::spawn(async move {
                         let mut pipe = server_pipe;
                         let mut hdr_buf = [0u8; IPC_HEADER_BYTES];
-                        loop {
-                            match pipe.read_exact(&mut hdr_buf).await {
-                                Ok(_) => {}
-                                Err(_) => break,
-                            }
+                        while pipe.read_exact(&mut hdr_buf).await.is_ok() {
                             let Ok((header, _)) = parse_ipc_header(&hdr_buf) else {
                                 break;
                             };

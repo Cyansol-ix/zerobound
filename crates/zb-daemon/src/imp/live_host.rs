@@ -18,9 +18,13 @@ const FRAME_TYPE_VIDEO: u8 = 0x01;
 const FRAME_TYPE_INPUT: u8 = 0x03;
 const FRAME_TYPE_PING: u8 = 0x05;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_MOUSE_ABS: u8 = 1;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_MOUSE_BTN: u8 = 2;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_MOUSE_WHEEL: u8 = 3;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_KEY: u8 = 4;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
