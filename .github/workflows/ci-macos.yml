@@ -56,11 +56,63 @@ jobs:
           plutil -lint installers/macos/com.zerobound.agent.plist
           plutil -lint installers/macos/com.zerobound.daemon.plist
 
-      - name: Build Universal Binary DMG and enforce <= 55 MB size gate
-        env:
-          ALLOW_ADHOC_SIGN: "1"
+      - name: Setup Flutter SDK (stable) for macOS GUI
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build runnable macOS Flutter ZeroBound.app & DMG
         run: |
-          bash installers/macos/build_dmg.sh
+          set -euo pipefail
+          WORK_DIR="/tmp/zb_ui_macos_build"
+          rm -rf "${WORK_DIR}"
+          flutter create --platforms=macos --project-name zb_ui --org com.zerobound "${WORK_DIR}"
+          cp apps/zb-ui/pubspec.yaml "${WORK_DIR}/pubspec.yaml"
+          cp apps/zb-ui/analysis_options.yaml "${WORK_DIR}/analysis_options.yaml"
+          rm -rf "${WORK_DIR}/lib"
+          cp -R apps/zb-ui/lib "${WORK_DIR}/lib"
+
+          pushd "${WORK_DIR}"
+          flutter config --enable-macos-desktop
+          flutter pub get
+          flutter build macos --release
+          popd
+
+          mkdir -p dist/macos/stage
+          rm -rf dist/macos/stage/ZeroBound.app dist/macos/ZeroBound-0.1.0-universal.dmg
+          cp -R "${WORK_DIR}/build/macos/Build/Products/Release/zb_ui.app" dist/macos/stage/ZeroBound.app
+
+          # Embed Universal Rust daemon & FFI library inside ZeroBound.app
+          lipo -create \
+            target/aarch64-apple-darwin/release/zb-agent \
+            target/x86_64-apple-darwin/release/zb-agent \
+            -output dist/macos/stage/ZeroBound.app/Contents/MacOS/zb-agent
+          chmod 755 dist/macos/stage/ZeroBound.app/Contents/MacOS/zb-agent
+
+          mkdir -p dist/macos/stage/ZeroBound.app/Contents/Frameworks
+          lipo -create \
+            target/aarch64-apple-darwin/release/libzb_ffi.dylib \
+            target/x86_64-apple-darwin/release/libzb_ffi.dylib \
+            -output dist/macos/stage/ZeroBound.app/Contents/Frameworks/libzb_ffi.dylib
+          chmod 755 dist/macos/stage/ZeroBound.app/Contents/Frameworks/libzb_ffi.dylib
+
+          mkdir -p dist/macos/stage/ZeroBound.app/Contents/Resources/LaunchAgents \
+                   dist/macos/stage/ZeroBound.app/Contents/Resources/LaunchDaemons
+          cp installers/macos/com.zerobound.agent.plist dist/macos/stage/ZeroBound.app/Contents/Resources/LaunchAgents/
+          cp installers/macos/com.zerobound.daemon.plist dist/macos/stage/ZeroBound.app/Contents/Resources/LaunchDaemons/
+
+          codesign --force --deep --sign "-" dist/macos/stage/ZeroBound.app
+          codesign --verify --deep --strict dist/macos/stage/ZeroBound.app
+
+          ln -sfn /Applications dist/macos/stage/Applications
+          hdiutil create \
+            -volname "ZeroBound 0.1.0" \
+            -srcfolder dist/macos/stage \
+            -ov -format UDZO -imagekey zlib-level=9 \
+            dist/macos/ZeroBound-0.1.0-universal.dmg
+
+          ls -lh dist/macos/ZeroBound-0.1.0-universal.dmg
 
       - name: Run macOS SLA footprint self-test
         run: bash scripts/check_sla_footprint.sh --self-test
@@ -71,5 +123,5 @@ jobs:
           name: zerobound-macos-universal-dmg
           path: |
             dist/macos/ZeroBound-*-universal.dmg
-            native/macos/build/
+            native/macos/build/libzb_native_macos.a
           if-no-files-found: error

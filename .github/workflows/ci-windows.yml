@@ -123,15 +123,47 @@ jobs:
             exit 1
           }
 
-      - name: Package Windows binaries & upload GitHub Artifact
+      - name: Setup Flutter SDK (stable) for Windows GUI
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build runnable Windows Flutter zb_ui.exe & bundle runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $workDir = "D:\zb_ui_win_build"
+          if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
+          flutter create --platforms=windows --project-name zb_ui --org com.zerobound $workDir
+          Copy-Item -Force "apps/zb-ui/pubspec.yaml" "$workDir/pubspec.yaml"
+          Copy-Item -Force "apps/zb-ui/analysis_options.yaml" "$workDir/analysis_options.yaml"
+          Remove-Item -Recurse -Force "$workDir/lib"
+          Copy-Item -Recurse -Force "apps/zb-ui/lib" "$workDir/lib"
+
+          Push-Location $workDir
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+          Pop-Location
+
+          $bundleDir = "dist/windows/ZeroBound-Windows-x64"
+          if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+
+          Copy-Item -Recurse -Force "$workDir/build/windows/x64/runner/Release/*" $bundleDir
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/zb-service.exe" $bundleDir
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/zb-agent.exe" $bundleDir
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/zb_ffi.dll" $bundleDir
+          Copy-Item -Force "installers/windows/firewall_rules.ps1" $bundleDir
+          Copy-Item -Recurse -Force "drivers/windows-idd" "$bundleDir/drivers-idd"
+          Get-ChildItem $bundleDir
+
+      - name: Package Windows runnable bundle & upload GitHub Artifact
         uses: actions/upload-artifact@v4
         with:
           name: zerobound-windows-x64
           path: |
-            target/x86_64-pc-windows-msvc/release/zb-service.exe
-            target/x86_64-pc-windows-msvc/release/zb-agent.exe
-            target/x86_64-pc-windows-msvc/release/zb_ffi.dll
-            native/windows/build/Release/
-            drivers/windows-idd/
-            installers/windows/
-          if-no-files-found: warn
+            dist/windows/ZeroBound-Windows-x64/
+            native/windows/build/Release/zb_native_win.lib
+          if-no-files-found: error
