@@ -496,6 +496,9 @@ class SessionController extends ChangeNotifier {
 
   void updateStreamConfig(ZbStreamConfig next) {
     _streamConfig = next;
+    if (isStreaming && _liveSocket != null) {
+      _sendLiveInput(5, next.width, next.fps);
+    }
     notifyListeners();
   }
 
@@ -681,6 +684,7 @@ class SessionController extends ChangeNotifier {
       packetLossPct: 0.0,
     );
     _startMetricsPolling();
+    _sendLiveInput(5, config.width, config.fps);
     notifyListeners();
     return true;
   }

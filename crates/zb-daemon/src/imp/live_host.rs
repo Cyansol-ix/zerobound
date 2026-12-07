@@ -26,6 +26,7 @@ const INPUT_MOUSE_BTN: u8 = 2;
 const INPUT_MOUSE_WHEEL: u8 = 3;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_KEY: u8 = 4;
+const INPUT_SET_CONFIG: u8 = 5;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -100,7 +101,12 @@ async fn handle_live_client(
 
     let (mut reader, mut writer) = stream.into_split();
 
-    // 2. Spawn real-time input injection reader task
+    let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(1920));
+    let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(60));
+    let cfg_w = Arc::clone(&target_max_width);
+    let cfg_fps = Arc::clone(&target_fps);
+
+    // 2. Spawn real-time input injection & live config reader task
     let input_task = tokio::spawn(async move {
         let mut hdr = [0u8; 10];
         loop {
@@ -112,7 +118,16 @@ async fn handle_live_client(
                     let kind = hdr[1];
                     let a = i32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
                     let b = i32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]);
-                    platform::inject_input(kind, a, b, scr_w, scr_h);
+                    if kind == INPUT_SET_CONFIG {
+                        if a >= 640 {
+                            cfg_w.store(a.clamp(640, 3840) as u32, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if b >= 15 {
+                            cfg_fps.store(b.clamp(15, 144) as u32, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        platform::inject_input(kind, a, b, scr_w, scr_h);
+                    }
                 }
                 FRAME_TYPE_PING => {
                     // Keepalive ping from client
@@ -122,16 +137,16 @@ async fn handle_live_client(
         }
     });
 
-    // 3. Stream live captured frames at up to ~60 FPS
+    // 3. Stream live captured frames with dynamic resolution & FPS
     let start = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(16));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
         if input_task.is_finished() {
             break;
         }
-        let frame_bytes = tokio::task::spawn_blocking(platform::capture_screen_frame)
+        let frame_start = Instant::now();
+        let max_w = target_max_width.load(std::sync::atomic::Ordering::Relaxed);
+        let fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+        let frame_bytes = tokio::task::spawn_blocking(move || platform::capture_screen_frame(max_w))
             .await
             .ok()
             .flatten();
@@ -149,6 +164,10 @@ async fn handle_live_client(
             {
                 break;
             }
+        }
+        let target_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+        if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
+            tokio::time::sleep(remaining).await;
         }
     }
 
@@ -262,7 +281,7 @@ mod platform {
         }
     }
 
-    pub fn capture_screen_frame() -> Option<Vec<u8>> {
+    pub fn capture_screen_frame(max_width: u32) -> Option<Vec<u8>> {
         // SAFETY: All CoreFoundation/CoreGraphics/ImageIO handles are checked for null and
         // released before returning.
         unsafe {
@@ -309,7 +328,7 @@ mod platform {
                 K_CF_STRING_ENCODING_UTF8,
                 0,
             );
-            let quality: f64 = 0.55;
+            let quality: f64 = 0.72;
             let q_val = CFNumberCreate(
                 std::ptr::null(),
                 K_CF_NUMBER_FLOAT64_TYPE,
@@ -323,7 +342,7 @@ mod platform {
                 K_CF_STRING_ENCODING_UTF8,
                 0,
             );
-            let max_px: i32 = 1440;
+            let max_px: i32 = max_width.clamp(640, 3840) as i32;
             let s_val = CFNumberCreate(
                 std::ptr::null(),
                 K_CF_NUMBER_INT32_TYPE,
@@ -523,18 +542,57 @@ mod platform {
     }
 
     #[repr(C)]
-    struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels_per_meter: i32,
-        bi_y_pels_per_meter: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CreateStreamOnHGlobal(
+            hglobal: *mut c_void,
+            delete_on_release: i32,
+            ppstm: *mut *mut c_void,
+        ) -> i32;
+        fn GetHGlobalFromStream(pstm: *mut c_void, phglobal: *mut *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
+    }
+
+    #[link(name = "gdiplus")]
+    unsafe extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const GdiplusStartupInput,
+            output: *mut c_void,
+        ) -> i32;
+        fn GdipCreateBitmapFromHBITMAP(
+            hbm: *mut c_void,
+            hpal: *mut c_void,
+            bitmap: *mut *mut c_void,
+        ) -> i32;
+        fn GdipSaveImageToStream(
+            image: *mut c_void,
+            stream: *mut c_void,
+            clsid_encoder: *const Guid,
+            encoder_params: *const c_void,
+        ) -> i32;
+        fn GdipDisposeImage(image: *mut c_void) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -556,17 +614,26 @@ mod platform {
             h_src: i32,
             rop: u32,
         ) -> i32;
-        fn GetDIBits(
-            hdc: *mut c_void,
-            hbm: *mut c_void,
-            start: u32,
-            c_lines: u32,
-            lpv_bits: *mut c_void,
-            lpbmi: *mut BitmapInfoHeader,
-            usage: u32,
-        ) -> i32;
         fn DeleteObject(ho: *mut c_void) -> i32;
         fn DeleteDC(hdc: *mut c_void) -> i32;
+    }
+
+    fn ensure_gdiplus() {
+        static TOKEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let _ = TOKEN.get_or_init(|| {
+            let mut tok = 0usize;
+            let inp = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: 0,
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            // SAFETY: One-time GDI+ initialization for in-memory JPEG encoding.
+            unsafe {
+                let _ = GdiplusStartup(&mut tok, &inp, std::ptr::null_mut());
+            }
+            tok
+        });
     }
 
     pub fn screen_dimensions() -> (u32, u32) {
@@ -578,16 +645,21 @@ mod platform {
         }
     }
 
-    pub fn capture_screen_frame() -> Option<Vec<u8>> {
-        // SAFETY: All GDI handles are checked and released on every return path.
+    pub fn capture_screen_frame(max_width: u32) -> Option<Vec<u8>> {
+        ensure_gdiplus();
+        const CLSID_JPEG: Guid = Guid {
+            data1: 0x557C_F401,
+            data2: 0x1A04,
+            data3: 0x11D3,
+            data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+        };
+        // SAFETY: All GDI/GDI+/COM handles are checked and released on every return path.
         unsafe {
             let (src_w, src_h) = screen_dimensions();
-            // Downscale to <= 960px wide so uncompressed BMP shrinks from ~6.2 MB to ~1.5 MB
-            // (boosting Windows host FPS from ~6 FPS to 25-40 FPS over LAN).
-            let (w, h) = if src_w > 960 {
-                let dst_w = 960u32;
-                let dst_h = ((src_h as u64 * dst_w as u64) / src_w as u64).max(1) as u32;
-                (dst_w, dst_h)
+            let cap_w = max_width.clamp(640, 3840);
+            let (w, h) = if src_w > cap_w {
+                let dst_h = ((src_h as u64 * cap_w as u64) / src_w as u64).max(1) as u32;
+                (cap_w, dst_h)
             } else {
                 (src_w, src_h)
             };
@@ -608,8 +680,8 @@ mod platform {
                 return None;
             }
             let old = SelectObject(hdc_mem, hbm);
-            // COLORONCOLOR (3) is fast and clean for real-time downscaling.
-            let _ = SetStretchBltMode(hdc_mem, 3);
+            // HALFTONE (4) produces sharp, crisp text when scaling.
+            let _ = SetStretchBltMode(hdc_mem, 4);
             let _ = StretchBlt(
                 hdc_mem,
                 0,
@@ -623,46 +695,54 @@ mod platform {
                 src_h as i32,
                 0x00CC_0020,
             );
-            let row_stride = ((w * 3 + 3) & !3) as usize;
-            let img_bytes = row_stride * (h as usize);
-            let mut bmp = vec![0u8; 54 + img_bytes];
-            bmp[0] = b'B';
-            bmp[1] = b'M';
-            let total_size = bmp.len() as u32;
-            bmp[2..6].copy_from_slice(&total_size.to_le_bytes());
-            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-            let mut bi = BitmapInfoHeader {
-                bi_size: 40,
-                bi_width: w as i32,
-                bi_height: h as i32,
-                bi_planes: 1,
-                bi_bit_count: 24,
-                bi_compression: 0,
-                bi_size_image: img_bytes as u32,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            };
-            let copied = GetDIBits(
-                hdc_mem,
-                hbm,
-                0,
-                h,
-                bmp[54..].as_mut_ptr().cast::<c_void>(),
-                &mut bi,
-                0,
-            );
-            // Copy BITMAPINFOHEADER into BMP file header
-            let bi_slice =
-                std::slice::from_raw_parts((&bi as *const BitmapInfoHeader).cast::<u8>(), 40);
-            bmp[14..54].copy_from_slice(bi_slice);
-
             SelectObject(hdc_mem, old);
-            DeleteObject(hbm);
             DeleteDC(hdc_mem);
             ReleaseDC(std::ptr::null_mut(), hdc_screen);
-            if copied > 0 { Some(bmp) } else { None }
+
+            // Encode HBITMAP directly to in-memory JPEG via GDI+ (~100 KB vs 6.2 MB BMP).
+            let mut gp_bmp: *mut c_void = std::ptr::null_mut();
+            let st_bmp = GdipCreateBitmapFromHBITMAP(hbm, std::ptr::null_mut(), &mut gp_bmp);
+            DeleteObject(hbm);
+            if st_bmp != 0 || gp_bmp.is_null() {
+                return None;
+            }
+
+            let mut pstm: *mut c_void = std::ptr::null_mut();
+            if CreateStreamOnHGlobal(std::ptr::null_mut(), 1, &mut pstm) != 0 || pstm.is_null() {
+                GdipDisposeImage(gp_bmp);
+                return None;
+            }
+
+            let st_save = GdipSaveImageToStream(gp_bmp, pstm, &CLSID_JPEG, std::ptr::null());
+            GdipDisposeImage(gp_bmp);
+
+            let out = if st_save == 0 {
+                let mut hglob: *mut c_void = std::ptr::null_mut();
+                if GetHGlobalFromStream(pstm, &mut hglob) == 0 && !hglob.is_null() {
+                    let size = GlobalSize(hglob);
+                    let ptr = GlobalLock(hglob);
+                    let res = if !ptr.is_null() && size > 0 {
+                        Some(std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec())
+                    } else {
+                        None
+                    };
+                    if !ptr.is_null() {
+                        GlobalUnlock(hglob);
+                    }
+                    res
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Release COM IStream (vtable slot 2: IUnknown::Release)
+            let vtbl = *(pstm as *const *const unsafe extern "system" fn(*mut c_void) -> u32);
+            let release_fn = *vtbl.add(2);
+            let _ = release_fn(pstm);
+
+            out
         }
     }
 
@@ -763,7 +843,7 @@ mod platform {
     pub fn screen_dimensions() -> (u32, u32) {
         (1920, 1080)
     }
-    pub fn capture_screen_frame() -> Option<Vec<u8>> {
+    pub fn capture_screen_frame(_max_width: u32) -> Option<Vec<u8>> {
         None
     }
     pub fn inject_input(_kind: u8, _a: i32, _b: i32, _scr_w: u32, _scr_h: u32) {}

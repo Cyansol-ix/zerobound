@@ -234,11 +234,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     }
   }
 
-  int _lastButtonsMask = 0;
+  final Map<int, int> _pointerButtons = <int, int>{};
 
-  int _mouseButtonFromMask(int changedMask) {
-    if ((changedMask & kSecondaryMouseButton) != 0) return HudMouseButton.right;
-    if ((changedMask & kMiddleMouseButton) != 0) return HudMouseButton.middle;
+  int _mouseButtonFromMask(int mask) {
+    if ((mask & kSecondaryMouseButton) != 0) return HudMouseButton.right;
+    if ((mask & kMiddleMouseButton) != 0) return HudMouseButton.middle;
     return HudMouseButton.left;
   }
 
@@ -273,9 +273,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   void _handleBackgroundPointerDown(PointerDownEvent ev, Size viewport) {
     _activePointers[ev.pointer] = ev.localPosition;
-    final added = ev.buttons & ~_lastButtonsMask;
-    _lastButtonsMask = ev.buttons;
-    final btn = added != 0 ? _mouseButtonFromMask(added) : HudMouseButton.left;
+    final btn = _mouseButtonFromMask(ev.buttons);
+    _pointerButtons[ev.pointer] = btn;
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
       final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
       widget.controller.sendMouseAbs(nx, ny, immediate: true);
@@ -302,9 +301,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   void _handleBackgroundPointerUp(PointerUpEvent ev) {
     _activePointers.remove(ev.pointer);
-    final removed = _lastButtonsMask & ~ev.buttons;
-    _lastButtonsMask = ev.buttons;
-    final btn = removed != 0 ? _mouseButtonFromMask(removed) : HudMouseButton.left;
+    final btn = _pointerButtons.remove(ev.pointer) ?? HudMouseButton.left;
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
       widget.controller.sendMouseButton(btn, false);
     }
@@ -375,7 +372,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                             frameBytes,
                             gaplessPlayback: true,
                             fit: BoxFit.contain,
-                            filterQuality: FilterQuality.low,
+                            filterQuality: FilterQuality.medium,
                           ),
                         ),
                       )
