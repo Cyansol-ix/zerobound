@@ -189,10 +189,11 @@ class SessionController extends ChangeNotifier {
   Uint8List? _latestFrameBytes;
   int _remoteScreenWidth = 1920;
   int _remoteScreenHeight = 1080;
-  final BytesBuilder _rxBuf = BytesBuilder(copy: false);
+  Uint8List _rxPending = Uint8List(0);
   int _rxFramesInWindow = 0;
   int _rxBytesInWindow = 0;
   int _rxWindowStartMs = 0;
+  int _lastMouseMoveSentMs = 0;
   double _liveRttMs = 1.0;
 
   bool _relativePointerLocked = false;
@@ -588,7 +589,7 @@ class SessionController extends ChangeNotifier {
               final all = hsBuf.takeBytes();
               handshakeCompleter.complete(all.sublist(0, 8));
               if (all.length > 8) {
-                _rxBuf.add(all.sublist(8));
+                _rxPending = Uint8List.fromList(all.sublist(8));
               }
             }
           } else {
@@ -641,7 +642,7 @@ class SessionController extends ChangeNotifier {
       _rxFramesInWindow = 0;
       _rxBytesInWindow = 0;
       _rxWindowStartMs = DateTime.now().millisecondsSinceEpoch;
-      if (_rxBuf.isNotEmpty) {
+      if (_rxPending.isNotEmpty) {
         _drainLiveFrames();
       }
     } on Object catch (err) {
@@ -685,37 +686,54 @@ class SessionController extends ChangeNotifier {
   }
 
   void _onLiveStreamChunk(Uint8List chunk) {
-    if (_disposed) return;
-    _rxBuf.add(chunk);
+    if (_disposed || chunk.isEmpty) return;
+    if (_rxPending.isEmpty) {
+      _rxPending = chunk;
+    } else {
+      final merged = Uint8List(_rxPending.length + chunk.length);
+      merged.setRange(0, _rxPending.length, _rxPending);
+      merged.setRange(_rxPending.length, merged.length, chunk);
+      _rxPending = merged;
+    }
     _drainLiveFrames();
   }
 
   void _drainLiveFrames() {
-    while (_rxBuf.length >= 13) {
-      final bytes = _rxBuf.toBytes();
-      if (bytes[0] != 0x01) {
-        _rxBuf.clear();
+    var offset = 0;
+    Uint8List? newestFrame;
+    final len = _rxPending.length;
+    final bd = ByteData.sublistView(_rxPending);
+
+    while (len - offset >= 13) {
+      if (_rxPending[offset] != 0x01) {
+        _rxPending = Uint8List(0);
         return;
       }
-      final bd = ByteData.sublistView(bytes);
-      final frameLen = bd.getUint32(1, Endian.little);
+      final frameLen = bd.getUint32(offset + 1, Endian.little);
       if (frameLen == 0 || frameLen > 16 * 1024 * 1024) {
-        _rxBuf.clear();
+        _rxPending = Uint8List(0);
         return;
       }
       final totalNeed = 13 + frameLen;
-      if (bytes.length < totalNeed) {
-        return;
+      if (len - offset < totalNeed) {
+        break;
       }
-      final framePayload = Uint8List.fromList(bytes.sublist(13, totalNeed));
-      _rxBuf.clear();
-      if (bytes.length > totalNeed) {
-        _rxBuf.add(bytes.sublist(totalNeed));
-      }
-      _latestFrameBytes = framePayload;
+      newestFrame = Uint8List.fromList(
+        _rxPending.sublist(offset + 13, offset + totalNeed),
+      );
+      offset += totalNeed;
       _rxFramesInWindow++;
       _rxBytesInWindow += totalNeed;
+    }
 
+    if (offset > 0) {
+      _rxPending = offset >= len
+          ? Uint8List(0)
+          : Uint8List.fromList(_rxPending.sublist(offset));
+    }
+
+    if (newestFrame != null) {
+      _latestFrameBytes = newestFrame;
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final elapsedMs = nowMs - _rxWindowStartMs;
       if (elapsedMs >= 1000) {
@@ -761,7 +779,7 @@ class SessionController extends ChangeNotifier {
     final sock = _liveSocket;
     _liveSocket = null;
     sock?.destroy();
-    _rxBuf.clear();
+    _rxPending = Uint8List(0);
     _latestFrameBytes = null;
   }
 
@@ -780,8 +798,8 @@ class SessionController extends ChangeNotifier {
 
   void _startMetricsPolling() {
     _metricsTimer?.cancel();
-    _metricsTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
-      if (!isStreaming || _activeSessionId == 0) return;
+    _metricsTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (!isStreaming || _activeSessionId == 0 || _liveSocket != null) return;
       final live = _ffi.getSessionMetrics(_activeSessionId);
       if (live != null) {
         _metrics = live;
@@ -800,6 +818,7 @@ class SessionController extends ChangeNotifier {
     _metricsTimer?.cancel();
     _metricsTimer = null;
 
+    final wasLiveTcp = _liveSocket != null;
     releaseAllKeys();
     await _closeLiveSocket();
     await setRelativePointerLock(false);
@@ -807,7 +826,7 @@ class SessionController extends ChangeNotifier {
     await _surfaceChannel.detachNativeSurface();
     await _surfaceChannel.setStreamActive(false);
 
-    if (_activeSessionId != 0) {
+    if (_activeSessionId != 0 && !wasLiveTcp) {
       _ffi.disconnectHost(_activeSessionId);
       _ffi.detachNativeWindow(_activeSessionId);
     }
@@ -833,9 +852,15 @@ class SessionController extends ChangeNotifier {
 
   // --- Hot-Path Input Dispatch with Local Anti-Stuck-Key Bitset Tracking ---
 
-  void sendMouseAbs(int normX, int normY) {
+  void sendMouseAbs(int normX, int normY, {bool immediate = false}) {
     if (!isStreaming) return;
-    _ffi.pushMouseAbs(_activeSessionId, normX, normY);
+    if (_liveSocket == null) {
+      _ffi.pushMouseAbs(_activeSessionId, normX, normY);
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!immediate && nowMs - _lastMouseMoveSentMs < 16) return;
+    _lastMouseMoveSentMs = nowMs;
     final u16X = ((normX.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
     final u16Y = ((normY.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
     _sendLiveInput(1, u16X, u16Y);
@@ -843,7 +868,9 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseRel(int dx, int dy) {
     if (!isStreaming) return;
-    _ffi.pushMouseRel(_activeSessionId, dx, dy);
+    if (_liveSocket == null) {
+      _ffi.pushMouseRel(_activeSessionId, dx, dy);
+    }
   }
 
   void sendMouseButton(int button, bool pressed) {
@@ -853,8 +880,11 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedMouseButtons.remove(button);
     }
-    _ffi.pushMouseButton(_activeSessionId, button, pressed);
-    _sendLiveInput(2, button, pressed ? 1 : 0);
+    if (_liveSocket == null) {
+      _ffi.pushMouseButton(_activeSessionId, button, pressed);
+    } else {
+      _sendLiveInput(2, button, pressed ? 1 : 0);
+    }
   }
 
   void sendMouseWheel(int dx, int dy) {
@@ -869,8 +899,11 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedHidKeys.remove(hidScancode);
     }
-    _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
-    _sendLiveInput(4, hidScancode, pressed ? 1 : 0);
+    if (_liveSocket == null) {
+      _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
+    } else {
+      _sendLiveInput(4, hidScancode, pressed ? 1 : 0);
+    }
   }
 
   void sendGamepad({

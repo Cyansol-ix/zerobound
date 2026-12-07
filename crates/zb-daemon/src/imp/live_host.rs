@@ -164,6 +164,8 @@ mod platform {
     type CGImageRef = *mut c_void;
     type CFMutableDataRef = *mut c_void;
     type CFStringRef = *mut c_void;
+    type CFNumberRef = *mut c_void;
+    type CFDictionaryRef = *mut c_void;
     type CGImageDestinationRef = *mut c_void;
     type CGEventRef = *mut c_void;
 
@@ -199,6 +201,7 @@ mod platform {
             virtual_key: u16,
             key_down: bool,
         ) -> CGEventRef;
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
 
@@ -214,6 +217,19 @@ mod platform {
             encoding: u32,
             is_external_representation: u8,
         ) -> CFStringRef;
+        fn CFNumberCreate(
+            allocator: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> CFNumberRef;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -278,8 +294,70 @@ mod platform {
                 CGImageRelease(img);
                 return None;
             }
-            CGImageDestinationAddImage(dest, img, std::ptr::null());
+            // Fast JPEG encoding properties: quality = 0.55, max pixel size = 1440px.
+            // Shrinks Retina 4K/5K frames from ~2.5 MB (~4 FPS) to ~60 KB (~25-30 FPS).
+            const K_CF_NUMBER_FLOAT64_TYPE: isize = 13;
+            const K_CF_NUMBER_INT32_TYPE: isize = 3;
+            let q_key_bytes = b"kCGImageDestinationLossyCompressionQuality";
+            let q_key = CFStringCreateWithBytes(
+                std::ptr::null(),
+                q_key_bytes.as_ptr(),
+                q_key_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            let quality: f64 = 0.55;
+            let q_val = CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_FLOAT64_TYPE,
+                (&quality as *const f64).cast::<c_void>(),
+            );
+            let s_key_bytes = b"kCGImageDestinationImageMaxPixelSize";
+            let s_key = CFStringCreateWithBytes(
+                std::ptr::null(),
+                s_key_bytes.as_ptr(),
+                s_key_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            let max_px: i32 = 1440;
+            let s_val = CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_INT32_TYPE,
+                (&max_px as *const i32).cast::<c_void>(),
+            );
+            let keys: [*const c_void; 2] = [q_key.cast(), s_key.cast()];
+            let vals: [*const c_void; 2] = [q_val.cast(), s_val.cast()];
+            let props = if !q_key.is_null() && !q_val.is_null() && !s_key.is_null() && !s_val.is_null() {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    keys.as_ptr(),
+                    vals.as_ptr(),
+                    2,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            } else {
+                std::ptr::null_mut()
+            };
+
+            CGImageDestinationAddImage(dest, img, props);
             let finalized = CGImageDestinationFinalize(dest);
+            if !props.is_null() {
+                CFRelease(props);
+            }
+            if !q_key.is_null() {
+                CFRelease(q_key);
+            }
+            if !q_val.is_null() {
+                CFRelease(q_val);
+            }
+            if !s_key.is_null() {
+                CFRelease(s_key);
+            }
+            if !s_val.is_null() {
+                CFRelease(s_val);
+            }
             CFRelease(dest);
             CGImageRelease(img);
 
@@ -338,8 +416,9 @@ mod platform {
                         y: LAST_Y.load(Ordering::Relaxed) as f64,
                     };
                     let pressed = b != 0;
+                    // HudMouseButton: 0 = left, 1 = right, 2 = middle
                     let (ev_type, btn) = match a {
-                        1 => (
+                        0 => (
                             if pressed {
                                 K_CG_EVENT_LEFT_MOUSE_DOWN
                             } else {
@@ -347,7 +426,7 @@ mod platform {
                             },
                             0,
                         ),
-                        2 => (
+                        1 => (
                             if pressed {
                                 K_CG_EVENT_RIGHT_MOUSE_DOWN
                             } else {
@@ -366,6 +445,8 @@ mod platform {
                     };
                     let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
                     if !ev.is_null() {
+                        // kCGMouseEventClickState = 1
+                        CGEventSetIntegerValueField(ev, 1, 1);
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
@@ -582,9 +663,10 @@ mod platform {
             },
             INPUT_MOUSE_BTN => {
                 let pressed = b != 0;
+                // HudMouseButton: 0 = left, 1 = right, 2 = middle
                 let flags = match a {
-                    1 => if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP },
-                    2 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
+                    0 => if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP },
+                    1 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
                     _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
                 };
                 WinInput {

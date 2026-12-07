@@ -148,6 +148,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   @override
   void initState() {
     super.initState();
+    PaintingBinding.instance.imageCache.maximumSize = 8;
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 32 * 1024 * 1024;
     if (widget.controller.streamConfig.useVirtualMonitor) {
       _selectedDisplayIndex = 3;
     }
@@ -276,7 +278,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     final btn = added != 0 ? _mouseButtonFromMask(added) : HudMouseButton.left;
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
       final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
-      widget.controller.sendMouseAbs(nx, ny);
+      widget.controller.sendMouseAbs(nx, ny, immediate: true);
       widget.controller.sendMouseButton(btn, true);
     }
   }
