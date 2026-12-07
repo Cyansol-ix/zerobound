@@ -268,7 +268,7 @@ class SessionController extends ChangeNotifier {
   /// `zb-agent` if not yet running, and starting UDP `47988` LAN broadcast discovery.
   Future<void> initializeDesktopServices() async {
     await _detectLocalLanIp();
-    await refreshDaemonStatus();
+    await refreshLocalDaemonStatus();
     await startLanDiscovery();
   }
 

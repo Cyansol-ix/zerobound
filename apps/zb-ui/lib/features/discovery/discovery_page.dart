@@ -534,7 +534,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                 FilledButton.tonalIcon(
                   onPressed: () {
                     widget.controller.triggerLanScan();
-                    unawaited(widget.controller.refreshDaemonStatus());
+                    unawaited(widget.controller.refreshLocalDaemonStatus());
                   },
                   icon: const Icon(Icons.radar, size: 17),
                   label: const Text('扫描局域网'),
