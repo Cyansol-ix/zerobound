@@ -11,7 +11,10 @@ import 'dart:io'
         ProcessStartMode,
         RawDatagramSocket,
         RawSocketEvent,
+        Socket,
+        SocketOption,
         exit;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -175,9 +178,22 @@ class SessionController extends ChangeNotifier {
   bool _daemonConnected = false;
   bool _agentAutoLaunchAttempted = false;
   String _localLanIp = '127.0.0.1';
+  final Set<String> _localAllIps = <String>{'127.0.0.1'};
   String? _lastError;
   RawDatagramSocket? _lanSocket;
   Timer? _lanScanTimer;
+
+  // Live desktop stream over TCP (matched to zb-agent live_host.rs).
+  Socket? _liveSocket;
+  StreamSubscription<Uint8List>? _liveSub;
+  Uint8List? _latestFrameBytes;
+  int _remoteScreenWidth = 1920;
+  int _remoteScreenHeight = 1080;
+  final BytesBuilder _rxBuf = BytesBuilder(copy: false);
+  int _rxFramesInWindow = 0;
+  int _rxBytesInWindow = 0;
+  int _rxWindowStartMs = 0;
+  double _liveRttMs = 1.0;
 
   bool _relativePointerLocked = false;
   bool _privacyScreenEnabled = false;
@@ -212,6 +228,9 @@ class SessionController extends ChangeNotifier {
   bool get daemonConnected => _daemonConnected;
   String get localLanIp => _localLanIp;
   String? get lastError => _lastError;
+  Uint8List? get latestFrameBytes => _latestFrameBytes;
+  int get remoteScreenWidth => _remoteScreenWidth;
+  int get remoteScreenHeight => _remoteScreenHeight;
 
   bool get relativePointerLocked => _relativePointerLocked;
   bool get privacyScreenEnabled => _privacyScreenEnabled;
@@ -278,18 +297,27 @@ class SessionController extends ChangeNotifier {
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
+      String? preferredIp;
       for (final iface in interfaces) {
         final name = iface.name.toLowerCase();
-        if (name.contains('utun') || name.contains('awdl') || name.contains('llw') || name.contains('docker')) {
-          continue;
-        }
         for (final addr in iface.addresses) {
-          if (!addr.isLoopback && !addr.address.startsWith('169.254.')) {
-            _localLanIp = addr.address;
-            notifyListeners();
-            return;
+          _localAllIps.add(addr.address);
+          if (preferredIp == null &&
+              !addr.isLoopback &&
+              !addr.address.startsWith('169.254.') &&
+              !name.contains('utun') &&
+              !name.contains('awdl') &&
+              !name.contains('llw') &&
+              !name.contains('docker') &&
+              !name.contains('vethernet') &&
+              !name.contains('vmware')) {
+            preferredIp = addr.address;
           }
         }
+      }
+      if (preferredIp != null) {
+        _localLanIp = preferredIp;
+        notifyListeners();
       }
     } on Object {
       // Keep default 127.0.0.1 fallback if interface enumeration fails.
@@ -378,7 +406,7 @@ class SessionController extends ChangeNotifier {
   }
 
   void _handleLanDiscoveryDatagram(InternetAddress src, int srcPort, List<int> data) {
-    if (src.isLoopback || src.address == _localLanIp) return;
+    if (src.isLoopback || _localAllIps.contains(src.address)) return;
     final text = utf8.decode(data, allowMalformed: true).trim();
     final parts = text.split('|');
     if (parts.length < 5) return;
@@ -533,12 +561,105 @@ class SessionController extends ChangeNotifier {
     final sessionId = _nextLocalSessionSeq++;
     _activeSessionId = sessionId;
 
+    // 1. Connect live TCP screen + input channel to zb-agent (default port 47990).
+    final connectSw = Stopwatch()..start();
+    Socket? liveSock;
+    try {
+      liveSock = await Socket.connect(
+        config.targetAddr,
+        config.port,
+        timeout: const Duration(seconds: 4),
+      );
+      liveSock.setOption(SocketOption.tcpNoDelay, true);
+      final pin6 = (pinCode != null && pinCode.trim().length == 6)
+          ? pinCode.trim()
+          : '000000';
+      liveSock.add(utf8.encode('ZBHI$pin6'));
+      await liveSock.flush();
+
+      final handshakeCompleter = Completer<Uint8List>();
+      final hsBuf = BytesBuilder(copy: false);
+      late StreamSubscription<Uint8List> hsSub;
+      hsSub = liveSock.listen(
+        (Uint8List chunk) {
+          if (!handshakeCompleter.isCompleted) {
+            hsBuf.add(chunk);
+            if (hsBuf.length >= 8) {
+              final all = hsBuf.takeBytes();
+              handshakeCompleter.complete(all.sublist(0, 8));
+              if (all.length > 8) {
+                _rxBuf.add(all.sublist(8));
+              }
+            }
+          } else {
+            _onLiveStreamChunk(chunk);
+          }
+        },
+        onError: (Object err) {
+          if (!handshakeCompleter.isCompleted) {
+            handshakeCompleter.completeError(err);
+          } else {
+            _lastError = '远端连接中断: $err';
+            unawaited(disconnect());
+          }
+        },
+        onDone: () {
+          if (!handshakeCompleter.isCompleted) {
+            handshakeCompleter.completeError(
+              const FormatException('远端主机关闭了连接（请检查 6 位 PIN 或被控端是否运行）'),
+            );
+          } else if (isStreaming) {
+            unawaited(disconnect());
+          }
+        },
+      );
+
+      final reply = await handshakeCompleter.future
+          .timeout(const Duration(seconds: 4));
+      connectSw.stop();
+      _liveRttMs = (connectSw.elapsedMicroseconds / 1000.0).clamp(0.4, 200.0);
+
+      if (reply.length < 4 ||
+          reply[0] != 0x5A ||
+          reply[1] != 0x42 ||
+          reply[2] != 0x4F ||
+          reply[3] != 0x4B) {
+        await hsSub.cancel();
+        liveSock.destroy();
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = '配对 PIN 校验失败或被控端拒绝连接';
+        notifyListeners();
+        return false;
+      }
+
+      final bd = ByteData.sublistView(reply);
+      _remoteScreenWidth = bd.getUint16(4, Endian.little);
+      _remoteScreenHeight = bd.getUint16(6, Endian.little);
+      _liveSocket = liveSock;
+      _liveSub = hsSub;
+      _rxFramesInWindow = 0;
+      _rxBytesInWindow = 0;
+      _rxWindowStartMs = DateTime.now().millisecondsSinceEpoch;
+      if (_rxBuf.isNotEmpty) {
+        _drainLiveFrames();
+      }
+    } on Object catch (err) {
+      liveSock?.destroy();
+      _lifecycle = SessionLifecycleState.idle;
+      _activeSessionId = 0;
+      _lastError = '连接远端主机 ${config.targetAddr}:${config.port} 失败 ($err)';
+      notifyListeners();
+      return false;
+    }
+
     final attachStatus = await _surfaceChannel.attachNativeSurface(
       runtimeAddr: _ffi.runtimeHandleAddress,
       sessionId: sessionId,
       targetFps: config.fps.toDouble(),
     );
     if (attachStatus != ZbFfiStatus.ok && _ffi.isNativeLoaded) {
+      await _closeLiveSocket();
       _lifecycle = SessionLifecycleState.idle;
       _activeSessionId = 0;
       _lastError = '原生零拷贝视频表面绑定失败 (status=$attachStatus)';
@@ -552,15 +673,96 @@ class SessionController extends ChangeNotifier {
     _metrics = ZbSessionMetrics(
       sessionId: initial.sessionId,
       linkBadge: _inferInitialLinkBadge(config.targetAddr),
-      rttMs: initial.rttMs,
-      pipelineLatencyMs: initial.pipelineLatencyMs,
+      rttMs: _liveRttMs,
+      pipelineLatencyMs: _liveRttMs + 4.2,
       fps: initial.fps,
       bitrateKbps: initial.bitrateKbps,
-      packetLossPct: initial.packetLossPct,
+      packetLossPct: 0.0,
     );
     _startMetricsPolling();
     notifyListeners();
     return true;
+  }
+
+  void _onLiveStreamChunk(Uint8List chunk) {
+    if (_disposed) return;
+    _rxBuf.add(chunk);
+    _drainLiveFrames();
+  }
+
+  void _drainLiveFrames() {
+    while (_rxBuf.length >= 13) {
+      final bytes = _rxBuf.toBytes();
+      if (bytes[0] != 0x01) {
+        _rxBuf.clear();
+        return;
+      }
+      final bd = ByteData.sublistView(bytes);
+      final frameLen = bd.getUint32(1, Endian.little);
+      if (frameLen == 0 || frameLen > 16 * 1024 * 1024) {
+        _rxBuf.clear();
+        return;
+      }
+      final totalNeed = 13 + frameLen;
+      if (bytes.length < totalNeed) {
+        return;
+      }
+      final framePayload = Uint8List.fromList(bytes.sublist(13, totalNeed));
+      _rxBuf.clear();
+      if (bytes.length > totalNeed) {
+        _rxBuf.add(bytes.sublist(totalNeed));
+      }
+      _latestFrameBytes = framePayload;
+      _rxFramesInWindow++;
+      _rxBytesInWindow += totalNeed;
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final elapsedMs = nowMs - _rxWindowStartMs;
+      if (elapsedMs >= 1000) {
+        final fps = (_rxFramesInWindow * 1000.0) / elapsedMs;
+        final kbps = (_rxBytesInWindow * 8.0) / elapsedMs;
+        _metrics = ZbSessionMetrics(
+          sessionId: _activeSessionId,
+          linkBadge: _metrics.linkBadge,
+          rttMs: _liveRttMs,
+          pipelineLatencyMs: _liveRttMs + 4.2,
+          fps: fps,
+          bitrateKbps: kbps.round(),
+          packetLossPct: 0.0,
+        );
+        _rxFramesInWindow = 0;
+        _rxBytesInWindow = 0;
+        _rxWindowStartMs = nowMs;
+      }
+      notifyListeners();
+    }
+  }
+
+  void _sendLiveInput(int kind, int a, int b) {
+    final sock = _liveSocket;
+    if (sock == null || !isStreaming) return;
+    final pkt = Uint8List(10);
+    final bd = ByteData.sublistView(pkt);
+    pkt[0] = 0x03;
+    pkt[1] = kind;
+    bd.setInt32(2, a, Endian.little);
+    bd.setInt32(6, b, Endian.little);
+    try {
+      sock.add(pkt);
+    } on Object {
+      // Ignore transient write error; onDone/onError handles disconnect.
+    }
+  }
+
+  Future<void> _closeLiveSocket() async {
+    final sub = _liveSub;
+    _liveSub = null;
+    await sub?.cancel();
+    final sock = _liveSocket;
+    _liveSocket = null;
+    sock?.destroy();
+    _rxBuf.clear();
+    _latestFrameBytes = null;
   }
 
   ZbLinkBadge _inferInitialLinkBadge(String targetAddr) {
@@ -599,6 +801,7 @@ class SessionController extends ChangeNotifier {
     _metricsTimer = null;
 
     releaseAllKeys();
+    await _closeLiveSocket();
     await setRelativePointerLock(false);
     await _surfaceChannel.setAndroidGyroAim(enabled: false);
     await _surfaceChannel.detachNativeSurface();
@@ -633,6 +836,9 @@ class SessionController extends ChangeNotifier {
   void sendMouseAbs(int normX, int normY) {
     if (!isStreaming) return;
     _ffi.pushMouseAbs(_activeSessionId, normX, normY);
+    final u16X = ((normX.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
+    final u16Y = ((normY.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
+    _sendLiveInput(1, u16X, u16Y);
   }
 
   void sendMouseRel(int dx, int dy) {
@@ -648,6 +854,12 @@ class SessionController extends ChangeNotifier {
       _pressedMouseButtons.remove(button);
     }
     _ffi.pushMouseButton(_activeSessionId, button, pressed);
+    _sendLiveInput(2, button, pressed ? 1 : 0);
+  }
+
+  void sendMouseWheel(int dx, int dy) {
+    if (!isStreaming) return;
+    _sendLiveInput(3, dx, dy);
   }
 
   void sendKey(int hidScancode, bool pressed, {int modifiers = 0}) {
@@ -658,6 +870,7 @@ class SessionController extends ChangeNotifier {
       _pressedHidKeys.remove(hidScancode);
     }
     _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
+    _sendLiveInput(4, hidScancode, pressed ? 1 : 0);
   }
 
   void sendGamepad({
@@ -845,6 +1058,7 @@ class SessionController extends ChangeNotifier {
     _lanScanTimer?.cancel();
     _lanSocket?.close();
     _lanSocket = null;
+    unawaited(_closeLiveSocket());
     releaseAllKeys();
     _surfaceChannel.dispose();
     _ffi.dispose();

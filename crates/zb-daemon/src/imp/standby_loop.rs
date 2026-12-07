@@ -796,6 +796,16 @@ impl StandbyDaemonController {
         // Pre-allocated stack buffer for zero-heap-allocation idle UDP wake checks.
         let mut wake_buf = [0u8; 1536];
 
+        if !once {
+            let live_ipc = Arc::clone(&self.ipc_server);
+            let live_shutdown = shutdown_rx.clone();
+            let live_port = self.ipc_server.host_config().listen_port;
+            tokio::spawn(async move {
+                crate::imp::live_host::run_live_host_listener(live_port, live_ipc, live_shutdown)
+                    .await;
+            });
+        }
+
         #[cfg(unix)]
         loop {
             tokio::select! {
@@ -833,6 +843,15 @@ impl StandbyDaemonController {
                     }
                 }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let win_ipc = Arc::clone(&self.ipc_server);
+            let win_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                win_ipc.serve_windows_named_pipe(win_shutdown).await;
+            });
         }
 
         #[cfg(not(unix))]

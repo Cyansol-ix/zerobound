@@ -22,7 +22,11 @@ use zb_proto::{
 use zb_proto::{MAC_IPC_SOCK_PREFIX, parse_ipc_header};
 
 #[cfg(target_os = "windows")]
-use zb_proto::{WIN_IPC_PIPE_NAME, WIN_SVC_PIPE_NAME};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "windows")]
+use tokio::net::windows::named_pipe::ServerOptions;
+#[cfg(target_os = "windows")]
+use zb_proto::{WIN_IPC_PIPE_NAME, WIN_SVC_PIPE_NAME, parse_ipc_header};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -771,6 +775,72 @@ impl LocalIpcServer {
             let response_frame = self.handle_frame(&header, &payload)?;
             stream.write_all(&response_frame).await?;
             stream.flush().await?;
+        }
+    }
+
+    /// Runs the Windows Named Pipe (`\\.\pipe\zerobound-ipc-v1`) binary IPC server loop until
+    /// `shutdown_rx` signals exit.
+    #[cfg(target_os = "windows")]
+    pub async fn serve_windows_named_pipe(
+        self: Arc<Self>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut first_instance = true;
+        loop {
+            let server_pipe = match ServerOptions::new()
+                .first_pipe_instance(first_instance)
+                .create(&self.endpoint)
+            {
+                Ok(pipe) => {
+                    first_instance = false;
+                    pipe
+                }
+                Err(err) => {
+                    tracing::warn!(endpoint = %self.endpoint, error = %err, "failed to create Windows Named Pipe");
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => continue,
+                        _ = shutdown_rx.changed() => break,
+                    }
+                }
+            };
+
+            let connected = tokio::select! {
+                res = server_pipe.connect() => res,
+                _ = shutdown_rx.changed() => break,
+            };
+
+            match connected {
+                Ok(()) => {
+                    let ipc = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        let mut pipe = server_pipe;
+                        let mut hdr_buf = [0u8; IPC_HEADER_BYTES];
+                        loop {
+                            match pipe.read_exact(&mut hdr_buf).await {
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                            let Ok((header, _)) = parse_ipc_header(&hdr_buf) else {
+                                break;
+                            };
+                            let payload_len = header.payload_len as usize;
+                            let mut payload = vec![0u8; payload_len];
+                            if payload_len > 0 && pipe.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+                            let Ok(resp) = ipc.handle_frame(&header, &payload) else {
+                                break;
+                            };
+                            if pipe.write_all(&resp).await.is_err() || pipe.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Windows Named Pipe connect error");
+                }
+            }
         }
     }
 }

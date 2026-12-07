@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
@@ -230,12 +232,52 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     }
   }
 
+  int _lastButtonsMask = 0;
+
+  int _mouseButtonFromMask(int changedMask) {
+    if ((changedMask & kSecondaryMouseButton) != 0) return HudMouseButton.right;
+    if ((changedMask & kMiddleMouseButton) != 0) return HudMouseButton.middle;
+    return HudMouseButton.left;
+  }
+
+  void _handleBackgroundPointerHover(PointerHoverEvent ev, Size viewport) {
+    final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
+    widget.controller.sendMouseAbs(nx, ny);
+  }
+
+  void _handleBackgroundPointerSignal(PointerSignalEvent ev) {
+    if (ev is PointerScrollEvent) {
+      final dy = (-ev.scrollDelta.dy / 40.0).round();
+      final dx = (ev.scrollDelta.dx / 40.0).round();
+      if (dx != 0 || dy != 0) {
+        widget.controller.sendMouseWheel(dx, dy);
+      }
+    }
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent ev) {
+    final hid = ev.physicalKey.usbHidUsage & 0xFF;
+    if (hid == 0) return KeyEventResult.ignored;
+    if (ev is KeyDownEvent || ev is KeyRepeatEvent) {
+      widget.controller.sendKey(hid, true);
+      return KeyEventResult.handled;
+    }
+    if (ev is KeyUpEvent) {
+      widget.controller.sendKey(hid, false);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   void _handleBackgroundPointerDown(PointerDownEvent ev, Size viewport) {
     _activePointers[ev.pointer] = ev.localPosition;
+    final added = ev.buttons & ~_lastButtonsMask;
+    _lastButtonsMask = ev.buttons;
+    final btn = added != 0 ? _mouseButtonFromMask(added) : HudMouseButton.left;
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
       final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
       widget.controller.sendMouseAbs(nx, ny);
-      widget.controller.sendMouseButton(HudMouseButton.left, true);
+      widget.controller.sendMouseButton(btn, true);
     }
   }
 
@@ -258,8 +300,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   void _handleBackgroundPointerUp(PointerUpEvent ev) {
     _activePointers.remove(ev.pointer);
+    final removed = _lastButtonsMask & ~ev.buttons;
+    _lastButtonsMask = ev.buttons;
+    final btn = removed != 0 ? _mouseButtonFromMask(removed) : HudMouseButton.left;
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
-      widget.controller.sendMouseButton(HudMouseButton.left, false);
+      widget.controller.sendMouseButton(btn, false);
     }
   }
 
@@ -309,23 +354,63 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         return Scaffold(
           // MANDATORY: alpha = 0 transparent surface exposing native GPU video layer underneath.
           backgroundColor: Colors.transparent,
-          body: LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-              return Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  // Transparent pointer capture layer for desktop / direct-touch / trackpad input.
-                  Listener(
-                    behavior: HitTestBehavior.translucent,
-                    onPointerDown: (PointerDownEvent e) =>
-                        _handleBackgroundPointerDown(e, viewport),
-                    onPointerMove: (PointerMoveEvent e) =>
-                        _handleBackgroundPointerMove(e, viewport),
-                    onPointerUp: _handleBackgroundPointerUp,
-                    onPointerCancel: _handleBackgroundPointerCancel,
-                    child: const SizedBox.expand(),
-                  ),
+          body: Focus(
+            autofocus: true,
+            onKeyEvent: _handleKeyEvent,
+            child: LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                final viewport = Size(constraints.maxWidth, constraints.maxHeight);
+                final frameBytes = ctrl.latestFrameBytes;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    // Live remote desktop frame layer (rendered when live_host stream is active).
+                    if (frameBytes != null)
+                      Positioned.fill(
+                        child: ColoredBox(
+                          color: Colors.black,
+                          child: Image.memory(
+                            frameBytes,
+                            gaplessPlayback: true,
+                            fit: BoxFit.contain,
+                            filterQuality: FilterQuality.low,
+                          ),
+                        ),
+                      )
+                    else
+                      const Positioned.fill(
+                        child: ColoredBox(
+                          color: Color(0xFF090D16),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                CircularProgressIndicator(strokeWidth: 2.5),
+                                SizedBox(height: 14),
+                                Text(
+                                  '已建立连接，正在接收远端桌面画面...',
+                                  style: TextStyle(color: Colors.white70, fontSize: 13),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // Transparent pointer capture layer for desktop / direct-touch / trackpad input.
+                    Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerHover: (PointerHoverEvent e) =>
+                          _handleBackgroundPointerHover(e, viewport),
+                      onPointerDown: (PointerDownEvent e) =>
+                          _handleBackgroundPointerDown(e, viewport),
+                      onPointerMove: (PointerMoveEvent e) =>
+                          _handleBackgroundPointerMove(e, viewport),
+                      onPointerUp: _handleBackgroundPointerUp,
+                      onPointerCancel: _handleBackgroundPointerCancel,
+                      onPointerSignal: _handleBackgroundPointerSignal,
+                      child: const SizedBox.expand(),
+                    ),
 
                   // Programmable Virtual Game HUD Layer (Android / optional desktop preview).
                   if (ctrl.hudVisible)
@@ -371,9 +456,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       ),
                     ),
                   ),
-                ],
-              );
-            },
+                  ],
+                );
+              },
+            ),
           ),
         );
       },

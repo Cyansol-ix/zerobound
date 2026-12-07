@@ -1,0 +1,643 @@
+//! Live remote desktop host service for `zb-agent` (TCP/47990):
+//! - Authenticates incoming client with the active 6-digit PIN (or unattended mode).
+//! - Streams live screen frames using native OS frameworks (macOS `CoreGraphics` + `ImageIO`
+//!   in-memory JPEG; Windows `GDI32`/`User32` BMP) with zero temp files and zero standby overhead.
+//! - Injects real remote mouse/wheel/keyboard events via macOS `CGEventPost` / Windows `SendInput`.
+
+use crate::imp::ipc_server::LocalIpcServer;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const MAGIC_HELLO: &[u8; 4] = b"ZBHI";
+const MAGIC_OK: &[u8; 4] = b"ZBOK";
+const MAGIC_ERR: &[u8; 4] = b"ZBER";
+
+const FRAME_TYPE_VIDEO: u8 = 0x01;
+const FRAME_TYPE_INPUT: u8 = 0x03;
+const FRAME_TYPE_PING: u8 = 0x05;
+
+const INPUT_MOUSE_ABS: u8 = 1;
+const INPUT_MOUSE_BTN: u8 = 2;
+const INPUT_MOUSE_WHEEL: u8 = 3;
+const INPUT_KEY: u8 = 4;
+
+/// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
+pub async fn run_live_host_listener(
+    port: u16,
+    ipc_server: Arc<LocalIpcServer>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let bind_addr = format!("0.0.0.0:{port}");
+    let listener = match TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::warn!(addr = %bind_addr, error = %err, "live host TCP bind failed");
+            return;
+        }
+    };
+    let _ = listener.set_ttl(64);
+    tracing::info!(addr = %bind_addr, "live host remote desktop listener ready");
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let ipc = Arc::clone(&ipc_server);
+                        tokio::spawn(async move {
+                            tracing::info!(%peer, "incoming live remote session");
+                            let _ = handle_live_client(stream, ipc).await;
+                            tracing::info!(%peer, "live remote session ended");
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "live host accept error");
+                    }
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_live_client(
+    mut stream: TcpStream,
+    ipc_server: Arc<LocalIpcServer>,
+) -> std::io::Result<()> {
+    // 1. Handshake: ZBHI + 6-byte ASCII PIN
+    let mut hello = [0u8; 10];
+    stream.read_exact(&mut hello).await?;
+    if &hello[0..4] != MAGIC_HELLO {
+        let _ = stream.write_all(MAGIC_ERR).await;
+        return Ok(());
+    }
+    let client_pin = std::str::from_utf8(&hello[4..10]).unwrap_or("");
+    let snap = ipc_server.status_snapshot();
+    let cfg = ipc_server.host_config();
+    if !cfg.allow_unattended && !snap.current_pin.is_empty() && client_pin != snap.current_pin {
+        let _ = stream.write_all(MAGIC_ERR).await;
+        return Ok(());
+    }
+
+    let (scr_w, scr_h) = platform::screen_dimensions();
+    let mut ok_resp = [0u8; 8];
+    ok_resp[0..4].copy_from_slice(MAGIC_OK);
+    ok_resp[4..6].copy_from_slice(&(scr_w as u16).to_le_bytes());
+    ok_resp[6..8].copy_from_slice(&(scr_h as u16).to_le_bytes());
+    stream.write_all(&ok_resp).await?;
+    stream.flush().await?;
+
+    let (mut reader, mut writer) = stream.into_split();
+
+    // 2. Spawn real-time input injection reader task
+    let input_task = tokio::spawn(async move {
+        let mut hdr = [0u8; 10];
+        loop {
+            if reader.read_exact(&mut hdr).await.is_err() {
+                break;
+            }
+            match hdr[0] {
+                FRAME_TYPE_INPUT => {
+                    let kind = hdr[1];
+                    let a = i32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+                    let b = i32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]);
+                    platform::inject_input(kind, a, b, scr_w, scr_h);
+                }
+                FRAME_TYPE_PING => {
+                    // Keepalive ping from client
+                }
+                _ => break,
+            }
+        }
+    });
+
+    // 3. Stream live captured frames at ~30 FPS
+    let start = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    loop {
+        tick.tick().await;
+        if input_task.is_finished() {
+            break;
+        }
+        let frame_bytes = tokio::task::spawn_blocking(platform::capture_screen_frame)
+            .await
+            .ok()
+            .flatten();
+        if let Some(bytes) = frame_bytes {
+            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+                continue;
+            }
+            let ts_us = start.elapsed().as_micros() as u64;
+            let mut frame_hdr = [0u8; 13];
+            frame_hdr[0] = FRAME_TYPE_VIDEO;
+            frame_hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            frame_hdr[5..13].copy_from_slice(&ts_us.to_le_bytes());
+            if writer.write_all(&frame_hdr).await.is_err()
+                || writer.write_all(&bytes).await.is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    input_task.abort();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+
+    type CGDirectDisplayID = u32;
+    type CGImageRef = *mut c_void;
+    type CFMutableDataRef = *mut c_void;
+    type CFStringRef = *mut c_void;
+    type CGImageDestinationRef = *mut c_void;
+    type CGEventRef = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+        fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+        fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CGImageRef;
+        fn CGImageRelease(image: CGImageRef);
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        fn CGEventCreateScrollWheelEvent(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+        ) -> CGEventRef;
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        fn CGEventPost(tap: u32, event: CGEventRef);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> CFMutableDataRef;
+        fn CFDataGetLength(the_data: CFMutableDataRef) -> isize;
+        fn CFDataGetBytePtr(the_data: CFMutableDataRef) -> *const u8;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageDestinationCreateWithData(
+            data: CFMutableDataRef,
+            uti: CFStringRef,
+            count: usize,
+            options: *const c_void,
+        ) -> CGImageDestinationRef;
+        fn CGImageDestinationAddImage(
+            idst: CGImageDestinationRef,
+            image: CGImageRef,
+            properties: *const c_void,
+        );
+        fn CGImageDestinationFinalize(idst: CGImageDestinationRef) -> bool;
+    }
+
+    pub fn screen_dimensions() -> (u32, u32) {
+        // SAFETY: CoreGraphics display dimension queries are read-only and thread-safe.
+        unsafe {
+            let id = CGMainDisplayID();
+            let w = CGDisplayPixelsWide(id) as u32;
+            let h = CGDisplayPixelsHigh(id) as u32;
+            (w.max(1280), h.max(720))
+        }
+    }
+
+    pub fn capture_screen_frame() -> Option<Vec<u8>> {
+        // SAFETY: All CoreFoundation/CoreGraphics/ImageIO handles are checked for null and
+        // released before returning.
+        unsafe {
+            let disp = CGMainDisplayID();
+            let img = CGDisplayCreateImage(disp);
+            if img.is_null() {
+                return None;
+            }
+            let data = CFDataCreateMutable(std::ptr::null(), 0);
+            if data.is_null() {
+                CGImageRelease(img);
+                return None;
+            }
+            const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+            let uti_bytes = b"public.jpeg";
+            let uti = CFStringCreateWithBytes(
+                std::ptr::null(),
+                uti_bytes.as_ptr(),
+                uti_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            if uti.is_null() {
+                CFRelease(data);
+                CGImageRelease(img);
+                return None;
+            }
+            let dest = CGImageDestinationCreateWithData(data, uti, 1, std::ptr::null());
+            CFRelease(uti);
+            if dest.is_null() {
+                CFRelease(data);
+                CGImageRelease(img);
+                return None;
+            }
+            CGImageDestinationAddImage(dest, img, std::ptr::null());
+            let finalized = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+            CGImageRelease(img);
+
+            let out = if finalized {
+                let len = CFDataGetLength(data);
+                let ptr = CFDataGetBytePtr(data);
+                if len > 0 && !ptr.is_null() {
+                    Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CFRelease(data);
+            out
+        }
+    }
+
+    pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static LAST_X: AtomicI32 = AtomicI32::new(0);
+        static LAST_Y: AtomicI32 = AtomicI32::new(0);
+
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+        const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+        const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+        const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+        const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+        const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+        const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+        const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+
+        // SAFETY: CoreGraphics events are created, posted to HID tap, and released immediately.
+        unsafe {
+            match kind {
+                INPUT_MOUSE_ABS => {
+                    let x = ((a.clamp(0, 65535) as f64) / 65535.0) * (scr_w as f64);
+                    let y = ((b.clamp(0, 65535) as f64) / 65535.0) * (scr_h as f64);
+                    LAST_X.store(x as i32, Ordering::Relaxed);
+                    LAST_Y.store(y as i32, Ordering::Relaxed);
+                    let ev = CGEventCreateMouseEvent(
+                        std::ptr::null(),
+                        K_CG_EVENT_MOUSE_MOVED,
+                        CGPoint { x, y },
+                        0,
+                    );
+                    if !ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
+                    }
+                }
+                INPUT_MOUSE_BTN => {
+                    let pt = CGPoint {
+                        x: LAST_X.load(Ordering::Relaxed) as f64,
+                        y: LAST_Y.load(Ordering::Relaxed) as f64,
+                    };
+                    let pressed = b != 0;
+                    let (ev_type, btn) = match a {
+                        1 => (
+                            if pressed {
+                                K_CG_EVENT_LEFT_MOUSE_DOWN
+                            } else {
+                                K_CG_EVENT_LEFT_MOUSE_UP
+                            },
+                            0,
+                        ),
+                        2 => (
+                            if pressed {
+                                K_CG_EVENT_RIGHT_MOUSE_DOWN
+                            } else {
+                                K_CG_EVENT_RIGHT_MOUSE_UP
+                            },
+                            1,
+                        ),
+                        _ => (
+                            if pressed {
+                                K_CG_EVENT_OTHER_MOUSE_DOWN
+                            } else {
+                                K_CG_EVENT_OTHER_MOUSE_UP
+                            },
+                            2,
+                        ),
+                    };
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
+                    if !ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
+                    }
+                }
+                INPUT_MOUSE_WHEEL => {
+                    let ev = CGEventCreateScrollWheelEvent(std::ptr::null(), 0, 2, b, a);
+                    if !ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
+                    }
+                }
+                INPUT_KEY => {
+                    let ev = CGEventCreateKeyboardEvent(std::ptr::null(), a as u16, b != 0);
+                    if !ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    union InputUnion {
+        mi: std::mem::ManuallyDrop<MouseInput>,
+        ki: std::mem::ManuallyDrop<KeybdInput>,
+    }
+
+    #[repr(C)]
+    struct WinInput {
+        r#type: u32,
+        u: InputUnion,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+    }
+
+    pub fn screen_dimensions() -> (u32, u32) {
+        // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query.
+        unsafe {
+            let w = GetSystemMetrics(0).max(1280) as u32;
+            let h = GetSystemMetrics(1).max(720) as u32;
+            (w, h)
+        }
+    }
+
+    pub fn capture_screen_frame() -> Option<Vec<u8>> {
+        // SAFETY: All GDI handles are checked and released on every return path.
+        unsafe {
+            let (w, h) = screen_dimensions();
+            let hdc_screen = GetDC(std::ptr::null_mut());
+            if hdc_screen.is_null() {
+                return None;
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let hbm = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+            if hdc_mem.is_null() || hbm.is_null() {
+                if !hbm.is_null() {
+                    DeleteObject(hbm);
+                }
+                if !hdc_mem.is_null() {
+                    DeleteDC(hdc_mem);
+                }
+                ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                return None;
+            }
+            let old = SelectObject(hdc_mem, hbm);
+            let _ = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, 0x00CC_0020);
+            let row_stride = ((w * 3 + 3) & !3) as usize;
+            let img_bytes = row_stride * (h as usize);
+            let mut bmp = vec![0u8; 54 + img_bytes];
+            bmp[0] = b'B';
+            bmp[1] = b'M';
+            let total_size = bmp.len() as u32;
+            bmp[2..6].copy_from_slice(&total_size.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            let mut bi = BitmapInfoHeader {
+                bi_size: 40,
+                bi_width: w as i32,
+                bi_height: h as i32,
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: 0,
+                bi_size_image: img_bytes as u32,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            };
+            let copied = GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                h,
+                bmp[54..].as_mut_ptr().cast::<c_void>(),
+                &mut bi,
+                0,
+            );
+            // Copy BITMAPINFOHEADER into BMP file header
+            let bi_slice =
+                std::slice::from_raw_parts((&bi as *const BitmapInfoHeader).cast::<u8>(), 40);
+            bmp[14..54].copy_from_slice(bi_slice);
+
+            SelectObject(hdc_mem, old);
+            DeleteObject(hbm);
+            DeleteDC(hdc_mem);
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            if copied > 0 { Some(bmp) } else { None }
+        }
+    }
+
+    pub fn inject_input(kind: u8, a: i32, b: i32, _scr_w: u32, _scr_h: u32) {
+        const INPUT_MOUSE: u32 = 0;
+        const INPUT_KEYBOARD: u32 = 1;
+        const MOUSEEVENTF_MOVE: u32 = 0x0001;
+        const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+        const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+        const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+        const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+        const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+        const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+        const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+        const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+        let inp = match kind {
+            INPUT_MOUSE_ABS => WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: std::mem::ManuallyDrop::new(MouseInput {
+                        dx: a.clamp(0, 65535),
+                        dy: b.clamp(0, 65535),
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    }),
+                },
+            },
+            INPUT_MOUSE_BTN => {
+                let pressed = b != 0;
+                let flags = match a {
+                    1 => if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP },
+                    2 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
+                    _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
+                };
+                WinInput {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: std::mem::ManuallyDrop::new(MouseInput {
+                            dx: 0,
+                            dy: 0,
+                            mouse_data: 0,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        }),
+                    },
+                }
+            }
+            INPUT_MOUSE_WHEEL => WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: std::mem::ManuallyDrop::new(MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: (b * 120) as u32,
+                        dw_flags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dw_extra_info: 0,
+                    }),
+                },
+            },
+            INPUT_KEY => WinInput {
+                r#type: INPUT_KEYBOARD,
+                u: InputUnion {
+                    ki: std::mem::ManuallyDrop::new(KeybdInput {
+                        w_vk: a as u16,
+                        w_scan: 0,
+                        dw_flags: if b == 0 { KEYEVENTF_KEYUP } else { 0 },
+                        time: 0,
+                        dw_extra_info: 0,
+                    }),
+                },
+            },
+            _ => return,
+        };
+        // SAFETY: `inp` is a properly initialized Win32 `INPUT` struct.
+        unsafe {
+            let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    pub fn screen_dimensions() -> (u32, u32) {
+        (1920, 1080)
+    }
+    pub fn capture_screen_frame() -> Option<Vec<u8>> {
+        None
+    }
+    pub fn inject_input(_kind: u8, _a: i32, _b: i32, _scr_w: u32, _scr_h: u32) {}
+}

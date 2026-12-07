@@ -9,6 +9,7 @@
 
 pub mod desktop_bridge;
 pub mod ipc_server;
+pub mod live_host;
 pub mod session0_uac;
 pub mod standby_loop;
 pub mod wol;
