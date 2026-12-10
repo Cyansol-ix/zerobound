@@ -357,110 +357,114 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           body: Focus(
             autofocus: true,
             onKeyEvent: _handleKeyEvent,
-            child: LayoutBuilder(
-              builder: (BuildContext context, BoxConstraints constraints) {
-                final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-                final frameBytes = ctrl.latestFrameBytes;
-                return Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    // Live remote desktop frame layer (rendered when live_host stream is active).
-                    if (frameBytes != null)
-                      Positioned.fill(
-                        child: ColoredBox(
-                          color: Colors.black,
-                          child: Image.memory(
-                            frameBytes,
-                            gaplessPlayback: true,
-                            fit: BoxFit.contain,
-                            filterQuality: FilterQuality.medium,
+            child: Column(
+              children: <Widget>[
+                // UU Remote-style Top Bar placed ABOVE the remote desktop (never occludes screen).
+                SafeArea(
+                  bottom: false,
+                  child: _buildUuTopControlBar(metrics, isMigrating),
+                ),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (BuildContext context, BoxConstraints constraints) {
+                      final viewport = Size(constraints.maxWidth, constraints.maxHeight);
+                      final frameBytes = ctrl.latestFrameBytes;
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          // Live remote desktop frame layer (rendered when live_host stream is active).
+                          if (frameBytes != null)
+                            Positioned.fill(
+                              child: ColoredBox(
+                                color: Colors.black,
+                                child: Image.memory(
+                                  frameBytes,
+                                  gaplessPlayback: true,
+                                  fit: BoxFit.contain,
+                                  filterQuality: FilterQuality.medium,
+                                ),
+                              ),
+                            )
+                          else
+                            const Positioned.fill(
+                              child: ColoredBox(
+                                color: Color(0xFF090D16),
+                                child: Center(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      CircularProgressIndicator(strokeWidth: 2.5),
+                                      SizedBox(height: 14),
+                                      Text(
+                                        '已建立连接，正在接收远端桌面画面...',
+                                        style: TextStyle(color: Colors.white70, fontSize: 13),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                          // Pointer & hover capture layer for desktop / direct-touch / trackpad input.
+                          Positioned.fill(
+                            child: MouseRegion(
+                              onHover: (PointerHoverEvent e) =>
+                                  _handleBackgroundPointerHover(e, viewport),
+                              child: Listener(
+                                behavior: HitTestBehavior.opaque,
+                                onPointerDown: (PointerDownEvent e) =>
+                                    _handleBackgroundPointerDown(e, viewport),
+                                onPointerMove: (PointerMoveEvent e) =>
+                                    _handleBackgroundPointerMove(e, viewport),
+                                onPointerUp: _handleBackgroundPointerUp,
+                                onPointerCancel: _handleBackgroundPointerCancel,
+                                onPointerSignal: _handleBackgroundPointerSignal,
+                                child: const SizedBox.expand(),
+                              ),
+                            ),
                           ),
-                        ),
-                      )
-                    else
-                      const Positioned.fill(
-                        child: ColoredBox(
-                          color: Color(0xFF090D16),
-                          child: Center(
+
+                          // Programmable Virtual Game HUD Layer (Android / optional desktop preview).
+                          if (ctrl.hudVisible)
+                            ...profile.controls.map(
+                              (HudControl hudCtrl) => _buildLiveHudControl(
+                                hudCtrl,
+                                viewport,
+                                profile.globalOpacity,
+                              ),
+                            ),
+
+                          // Floating Banners & Cascading "控制中心" Popover below Top Bar
+                          Positioned(
+                            top: 8,
+                            left: 12,
+                            right: 12,
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.end,
                               children: <Widget>[
-                                CircularProgressIndicator(strokeWidth: 2.5),
-                                SizedBox(height: 14),
-                                Text(
-                                  '已建立连接，正在接收远端桌面画面...',
-                                  style: TextStyle(color: Colors.white70, fontSize: 13),
-                                ),
+                                if (isMigrating) ...<Widget>[
+                                  _buildMigrationProtectionBanner(),
+                                  const SizedBox(height: 6),
+                                ],
+                                if (ctrl.privacyScreenEnabled) ...<Widget>[
+                                  _buildPrivacyWatchdogBadge(),
+                                  const SizedBox(height: 6),
+                                ],
+                                if (_uacStatusNotice != null) ...<Widget>[
+                                  _buildUacStatusNoticeBanner(_uacStatusNotice!),
+                                  const SizedBox(height: 6),
+                                ],
+                                if (_toolbarExpanded) _buildUuControlCenterPopover(),
                               ],
                             ),
                           ),
-                        ),
-                      ),
-
-                    // Pointer & hover capture layer for desktop / direct-touch / trackpad input.
-                    Positioned.fill(
-                      child: MouseRegion(
-                        onHover: (PointerHoverEvent e) =>
-                            _handleBackgroundPointerHover(e, viewport),
-                        child: Listener(
-                          behavior: HitTestBehavior.opaque,
-                          onPointerDown: (PointerDownEvent e) =>
-                              _handleBackgroundPointerDown(e, viewport),
-                          onPointerMove: (PointerMoveEvent e) =>
-                              _handleBackgroundPointerMove(e, viewport),
-                          onPointerUp: _handleBackgroundPointerUp,
-                          onPointerCancel: _handleBackgroundPointerCancel,
-                          onPointerSignal: _handleBackgroundPointerSignal,
-                          child: const SizedBox.expand(),
-                        ),
-                      ),
-                    ),
-
-                  // Programmable Virtual Game HUD Layer (Android / optional desktop preview).
-                  if (ctrl.hudVisible)
-                    ...profile.controls.map(
-                      (HudControl hudCtrl) => _buildLiveHudControl(
-                        hudCtrl,
-                        viewport,
-                        profile.globalOpacity,
-                      ),
-                    ),
-
-                  // UU Remote-style Top Bar & Cascading "控制中心" Frosted Menu
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: SafeArea(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: <Widget>[
-                          _buildUuTopControlBar(metrics, isMigrating),
-                          if (isMigrating) ...<Widget>[
-                            const SizedBox(height: 6),
-                            _buildMigrationProtectionBanner(),
-                          ],
-                          if (ctrl.privacyScreenEnabled) ...<Widget>[
-                            const SizedBox(height: 6),
-                            _buildPrivacyWatchdogBadge(),
-                          ],
-                          if (_uacStatusNotice != null) ...<Widget>[
-                            const SizedBox(height: 6),
-                            _buildUacStatusNoticeBanner(_uacStatusNotice!),
-                          ],
-                          if (_toolbarExpanded)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 6, right: 12),
-                              child: _buildUuControlCenterPopover(),
-                            ),
                         ],
-                      ),
-                    ),
+                      );
+                    },
                   ),
-                  ],
-                );
-              },
+                ),
+              ],
             ),
           ),
         );
@@ -643,6 +647,16 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         children: <Widget>[
           if (submenu == 'display') ...<Widget>[
             _buildUuCheckRow(
+              label: '极速高帧 (1280 × 720)',
+              checked: cfg.width == 1280,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720)),
+            ),
+            _buildUuCheckRow(
+              label: '流畅均衡 (1600 × 900)',
+              checked: cfg.width == 1600,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900)),
+            ),
+            _buildUuCheckRow(
               label: '跟随被控端 (1920 × 1080)',
               checked: cfg.width == 1920,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080)),
@@ -651,11 +665,6 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               label: '2K 清晰 (2560 × 1440)',
               checked: cfg.width == 2560,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440)),
-            ),
-            _buildUuCheckRow(
-              label: '带鱼屏 (3440 × 1440)',
-              checked: cfg.width == 3440,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3440, height: 1440)),
             ),
             _buildUuCheckRow(
               label: '4K 超清 (3840 × 2160)',
