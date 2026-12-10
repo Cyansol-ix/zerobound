@@ -133,6 +133,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   bool _toolbarExpanded = false;
   bool _displayMenuExpanded = false;
+  String? _activeControlSubmenu; // 'display' | 'quality' | 'safety' | 'peripherals'
   int _selectedDisplayIndex = 0;
   String? _uacStatusNotice;
   Timer? _noticeTimer;
@@ -425,16 +426,17 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       ),
                     ),
 
-                  // Top Floating Capsule: Real-Time Link Topology Badge, Safety Badges & Quick Controls.
+                  // UU Remote-style Top Bar & Cascading "控制中心" Frosted Menu
                   Positioned(
-                    top: 12,
-                    left: 12,
-                    right: 12,
+                    top: 0,
+                    left: 0,
+                    right: 0,
                     child: SafeArea(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.end,
                         children: <Widget>[
-                          _buildTopLinkBadgeCapsule(metrics, isMigrating),
+                          _buildUuTopControlBar(metrics, isMigrating),
                           if (isMigrating) ...<Widget>[
                             const SizedBox(height: 6),
                             _buildMigrationProtectionBanner(),
@@ -447,14 +449,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                             const SizedBox(height: 6),
                             _buildUacStatusNoticeBanner(_uacStatusNotice!),
                           ],
-                          if (_toolbarExpanded) ...<Widget>[
-                            const SizedBox(height: 8),
-                            _buildQuickControlToolbar(),
-                          ],
-                          if (_toolbarExpanded && _displayMenuExpanded) ...<Widget>[
-                            const SizedBox(height: 8),
-                            _buildMultiMonitorIddMenu(),
-                          ],
+                          if (_toolbarExpanded)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6, right: 12),
+                              child: _buildUuControlCenterPopover(),
+                            ),
                         ],
                       ),
                     ),
@@ -466,6 +465,348 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildUuTopControlBar(ZbSessionMetrics metrics, bool isMigrating) {
+    final badgeColor = _badgeColor(metrics.linkBadge);
+    final bitrateMbps = (metrics.bitrateKbps / 1000.0).toStringAsFixed(1);
+    return Container(
+      height: 38,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: const BoxDecoration(
+        color: Color(0xECF3F6FA),
+        border: Border(bottom: BorderSide(color: Color(0xFFDCE3EC))),
+      ),
+      child: Row(
+        children: <Widget>[
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              color: isMigrating ? Colors.amber : badgeColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            isMigrating ? '0-RTT 迁移中' : metrics.linkBadge.label,
+            style: const TextStyle(
+              color: Color(0xFF1F2937),
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Text(
+            '${metrics.fps.toStringAsFixed(0)} FPS · $bitrateMbps Mbps · RTT ${metrics.rttMs.toStringAsFixed(1)}ms',
+            style: const TextStyle(color: Color(0xFF4B5563), fontSize: 12),
+          ),
+          const Spacer(),
+          Material(
+            color: _toolbarExpanded ? const Color(0xFFDCE8FA) : const Color(0xFFE2E8F0),
+            borderRadius: BorderRadius.circular(16),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => setState(() {
+                _toolbarExpanded = !_toolbarExpanded;
+                if (!_toolbarExpanded) {
+                  _activeControlSubmenu = null;
+                }
+              }),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(Icons.tune_rounded, size: 14, color: Color(0xFF1F2937)),
+                    SizedBox(width: 6),
+                    Text(
+                      '控制中心',
+                      style: TextStyle(
+                        color: Color(0xFF111827),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUuControlCenterPopover() {
+    final ctrl = widget.controller;
+    final cfg = ctrl.streamConfig;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        if (_activeControlSubmenu != null) ...<Widget>[
+          _buildUuSubmenuCard(_activeControlSubmenu!, cfg),
+          const SizedBox(width: 6),
+        ],
+        Container(
+          width: 210,
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+          decoration: BoxDecoration(
+            color: const Color(0xF5EBF3FE),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFBBD6FA)),
+            boxShadow: const <BoxShadow>[
+              BoxShadow(
+                color: Color(0x28000000),
+                blurRadius: 18,
+                offset: Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              _buildUuMenuRow(
+                icon: Icons.monitor_outlined,
+                label: '显示屏 1',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'display',
+                onTap: () => setState(() => _activeControlSubmenu = 'display'),
+              ),
+              _buildUuMenuRow(
+                icon: Icons.photo_size_select_actual_outlined,
+                label: '画质',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'quality',
+                onTap: () => setState(() => _activeControlSubmenu = 'quality'),
+              ),
+              _buildUuMenuRow(
+                icon: Icons.shield_outlined,
+                label: '安全',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'safety',
+                onTap: () => setState(() => _activeControlSubmenu = 'safety'),
+              ),
+              _buildUuMenuRow(
+                icon: Icons.usb_rounded,
+                label: '外设',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'peripherals',
+                onTap: () => setState(() => _activeControlSubmenu = 'peripherals'),
+              ),
+              _buildUuMenuRow(
+                icon: Icons.folder_copy_outlined,
+                label: '文件传输与剪贴板',
+                onTap: () {
+                  setState(() => _toolbarExpanded = false);
+                  widget.onOpenTransferPanel();
+                },
+              ),
+              const Divider(height: 10, color: Color(0xFFC7DCFA)),
+              _buildUuMenuRow(
+                icon: Icons.logout_rounded,
+                label: '退出远控',
+                isDestructive: true,
+                onTap: () async {
+                  await ctrl.disconnect();
+                  widget.onDisconnected();
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildUuSubmenuCard(String submenu, ZbStreamConfig cfg) {
+    final ctrl = widget.controller;
+    return Container(
+      width: 245,
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xF5EBF3FE),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFBBD6FA)),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(
+            color: Color(0x28000000),
+            blurRadius: 18,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (submenu == 'display') ...<Widget>[
+            _buildUuCheckRow(
+              label: '跟随被控端 (1920 × 1080)',
+              checked: cfg.width == 1920,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080)),
+            ),
+            _buildUuCheckRow(
+              label: '2K 清晰 (2560 × 1440)',
+              checked: cfg.width == 2560,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440)),
+            ),
+            _buildUuCheckRow(
+              label: '带鱼屏 (3440 × 1440)',
+              checked: cfg.width == 3440,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3440, height: 1440)),
+            ),
+            _buildUuCheckRow(
+              label: '4K 超清 (3840 × 2160)',
+              checked: cfg.width == 3840,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160)),
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            _buildUuCheckRow(
+              label: '切换使用 IDD 虚拟屏',
+              checked: cfg.useVirtualMonitor,
+              onTap: () => ctrl.updateStreamConfig(
+                cfg.copyWith(useVirtualMonitor: !cfg.useVirtualMonitor),
+              ),
+            ),
+          ] else if (submenu == 'quality') ...<Widget>[
+            _buildUuCheckRow(
+              label: '原画 30M',
+              checked: cfg.bitrateKbps >= 30000,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(bitrateKbps: 30000)),
+            ),
+            _buildUuCheckRow(
+              label: '超清 14M',
+              checked: cfg.bitrateKbps == 14000,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(bitrateKbps: 14000)),
+            ),
+            _buildUuCheckRow(
+              label: '高清 8M',
+              checked: cfg.bitrateKbps <= 8000,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(bitrateKbps: 8000)),
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            for (final fps in const <int>[144, 90, 60, 30])
+              _buildUuCheckRow(
+                label: '$fps 帧',
+                checked: cfg.fps == fps,
+                onTap: () => ctrl.updateStreamConfig(cfg.copyWith(fps: fps)),
+              ),
+          ] else if (submenu == 'safety') ...<Widget>[
+            _buildUuCheckRow(
+              label: '隐私屏 (5s 看门狗)',
+              checked: ctrl.privacyScreenEnabled,
+              onTap: ctrl.togglePrivacyScreen,
+            ),
+            _buildUuMenuRow(
+              icon: Icons.admin_panel_settings_outlined,
+              label: '发送 Ctrl+Alt+Del (UAC)',
+              onTap: _triggerUacSasPenetration,
+            ),
+            _buildUuMenuRow(
+              icon: Icons.keyboard_hide_outlined,
+              label: '一键释放卡键',
+              onTap: ctrl.releaseAllKeys,
+            ),
+          ] else if (submenu == 'peripherals') ...<Widget>[
+            _buildUuCheckRow(
+              label: 'FPS 鼠标锁定',
+              checked: ctrl.relativePointerLocked,
+              onTap: () => ctrl.setRelativePointerLock(!ctrl.relativePointerLocked),
+            ),
+            _buildUuCheckRow(
+              label: '显示游戏 HUD',
+              checked: ctrl.hudVisible,
+              onTap: () => ctrl.setHudVisible(!ctrl.hudVisible),
+            ),
+            _buildUuMenuRow(
+              icon: Icons.edit_outlined,
+              label: '打开 HUD 编辑器',
+              onTap: () {
+                setState(() => _toolbarExpanded = false);
+                widget.onOpenHudEditor();
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUuMenuRow({
+    required IconData icon,
+    required String label,
+    bool hasArrow = false,
+    bool active = false,
+    bool isDestructive = false,
+    required VoidCallback onTap,
+  }) {
+    final fg = active
+        ? Colors.white
+        : (isDestructive ? const Color(0xFFDC2626) : const Color(0xFF1F2937));
+    return Material(
+      color: active ? const Color(0xFF1677FF) : Colors.transparent,
+      borderRadius: BorderRadius.circular(7),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(7),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: Row(
+            children: <Widget>[
+              Icon(icon, size: 15, color: fg),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(fontSize: 12.5, color: fg, fontWeight: FontWeight.w500),
+                ),
+              ),
+              if (hasArrow) Icon(Icons.chevron_right_rounded, size: 16, color: fg),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUuCheckRow({
+    required String label,
+    required bool checked,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(7),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(7),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: Row(
+            children: <Widget>[
+              SizedBox(
+                width: 18,
+                child: checked
+                    ? const Icon(Icons.check_rounded, size: 15, color: Color(0xFF1677FF))
+                    : null,
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: const Color(0xFF1F2937),
+                    fontWeight: checked ? FontWeight.w600 : FontWeight.w400,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
