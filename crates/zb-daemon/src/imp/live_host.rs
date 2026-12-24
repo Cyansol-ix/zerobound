@@ -27,6 +27,7 @@ const INPUT_MOUSE_WHEEL: u8 = 3;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_KEY: u8 = 4;
 const INPUT_SET_CONFIG: u8 = 5;
+const INPUT_SET_QUALITY: u8 = 6;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -103,8 +104,10 @@ async fn handle_live_client(
 
     let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(1920));
     let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(60));
+    let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(78));
     let cfg_w = Arc::clone(&target_max_width);
     let cfg_fps = Arc::clone(&target_fps);
+    let cfg_q = Arc::clone(&target_quality);
 
     // 2. Spawn real-time input injection & live config reader task
     let input_task = tokio::spawn(async move {
@@ -120,13 +123,27 @@ async fn handle_live_client(
                     let b = i32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]);
                     if kind == INPUT_SET_CONFIG {
                         if a >= 640 {
-                            cfg_w.store(a.clamp(640, 3840) as u32, std::sync::atomic::Ordering::Relaxed);
+                            cfg_w.store(
+                                a.clamp(640, 3840) as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                         }
                         if b >= 15 {
-                            cfg_fps.store(b.clamp(15, 144) as u32, std::sync::atomic::Ordering::Relaxed);
+                            cfg_fps.store(
+                                b.clamp(15, 144) as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    } else if kind == INPUT_SET_QUALITY {
+                        if a >= 30 {
+                            cfg_q.store(
+                                a.clamp(35, 95) as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                         }
                     } else {
-                        platform::inject_input(kind, a, b, scr_w, scr_h);
+                        let (cur_w, cur_h) = platform::screen_dimensions();
+                        platform::inject_input(kind, a, b, cur_w, cur_h);
                     }
                 }
                 FRAME_TYPE_PING => {
@@ -137,38 +154,69 @@ async fn handle_live_client(
         }
     });
 
-    // 3. Stream live captured frames with dynamic resolution & FPS
+    // 3. Pipelined capture thread + async TCP writer (overlaps capture/encode with network I/O)
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cap_stop = Arc::clone(&stop_flag);
+    let cap_w = Arc::clone(&target_max_width);
+    let cap_fps = Arc::clone(&target_fps);
+    let cap_q = Arc::clone(&target_quality);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+
+    let capture_handle = std::thread::Builder::new()
+        .name("zb-live-cap".to_string())
+        .spawn(move || {
+            while !cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let frame_start = Instant::now();
+                let max_w = cap_w.load(std::sync::atomic::Ordering::Relaxed);
+                let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+                let quality = cap_q.load(std::sync::atomic::Ordering::Relaxed).clamp(35, 95);
+                if let Some(bytes) = platform::capture_screen_frame(max_w, quality) {
+                    if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
+                        match frame_tx.try_send(bytes) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                // Drop stale frame if TCP writer is busy so latency stays ultra-low.
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                }
+                let target_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+                if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
+            }
+        })
+        .ok();
+
     let start = Instant::now();
     loop {
         if input_task.is_finished() {
             break;
         }
-        let frame_start = Instant::now();
-        let max_w = target_max_width.load(std::sync::atomic::Ordering::Relaxed);
-        let fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
-        let frame_bytes = tokio::task::spawn_blocking(move || platform::capture_screen_frame(max_w))
-            .await
-            .ok()
-            .flatten();
-        if let Some(bytes) = frame_bytes {
-            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-                continue;
-            }
-            let ts_us = start.elapsed().as_micros() as u64;
-            let mut frame_hdr = [0u8; 13];
-            frame_hdr[0] = FRAME_TYPE_VIDEO;
-            frame_hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            frame_hdr[5..13].copy_from_slice(&ts_us.to_le_bytes());
-            if writer.write_all(&frame_hdr).await.is_err()
-                || writer.write_all(&bytes).await.is_err()
-            {
-                break;
-            }
+        let next_frame = tokio::select! {
+            f = frame_rx.recv() => f,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+        };
+        let Some(bytes) = next_frame else {
+            break;
+        };
+        let ts_us = start.elapsed().as_micros() as u64;
+        let mut frame_hdr = [0u8; 13];
+        frame_hdr[0] = FRAME_TYPE_VIDEO;
+        frame_hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frame_hdr[5..13].copy_from_slice(&ts_us.to_le_bytes());
+        if writer.write_all(&frame_hdr).await.is_err()
+            || writer.write_all(&bytes).await.is_err()
+        {
+            break;
         }
-        let target_interval = Duration::from_micros(1_000_000 / u64::from(fps));
-        if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
-            tokio::time::sleep(remaining).await;
-        }
+    }
+
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(frame_rx);
+    if let Some(handle) = capture_handle {
+        let _ = handle.join();
     }
 
     input_task.abort();
@@ -281,7 +329,7 @@ mod platform {
         }
     }
 
-    pub fn capture_screen_frame(max_width: u32) -> Option<Vec<u8>> {
+    pub fn capture_screen_frame(max_width: u32, quality_pct: u32) -> Option<Vec<u8>> {
         // SAFETY: All CoreFoundation/CoreGraphics/ImageIO handles are checked for null and
         // released before returning.
         unsafe {
@@ -328,7 +376,7 @@ mod platform {
                 K_CF_STRING_ENCODING_UTF8,
                 0,
             );
-            let quality: f64 = 0.72;
+            let quality: f64 = (quality_pct.clamp(35, 95) as f64) / 100.0;
             let q_val = CFNumberCreate(
                 std::ptr::null(),
                 K_CF_NUMBER_FLOAT64_TYPE,
@@ -534,11 +582,26 @@ mod platform {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct EncoderParameter {
+        guid: Guid,
+        number_of_values: u32,
+        value_type: u32,
+        value: *const c_void,
+    }
+
+    #[repr(C)]
+    struct EncoderParameters {
+        count: u32,
+        parameter: [EncoderParameter; 1],
     }
 
     #[repr(C)]
@@ -639,8 +702,9 @@ mod platform {
                 suppress_background_thread: 0,
                 suppress_external_codecs: 0,
             };
-            // SAFETY: One-time GDI+ initialization for in-memory JPEG encoding.
+            // SAFETY: One-time DPI awareness & GDI+ initialization for crisp physical capture.
             unsafe {
+                let _ = SetProcessDPIAware();
                 let _ = GdiplusStartup(&mut tok, &inp, std::ptr::null_mut());
             }
             tok
@@ -648,6 +712,7 @@ mod platform {
     }
 
     pub fn screen_dimensions() -> (u32, u32) {
+        ensure_gdiplus();
         // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query.
         unsafe {
             let w = GetSystemMetrics(0).max(1280) as u32;
@@ -656,13 +721,19 @@ mod platform {
         }
     }
 
-    pub fn capture_screen_frame(max_width: u32) -> Option<Vec<u8>> {
+    pub fn capture_screen_frame(max_width: u32, quality_pct: u32) -> Option<Vec<u8>> {
         ensure_gdiplus();
         const CLSID_JPEG: Guid = Guid {
             data1: 0x557C_F401,
             data2: 0x1A04,
             data3: 0x11D3,
             data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+        };
+        const ENCODER_QUALITY_GUID: Guid = Guid {
+            data1: 0x1D5B_E4B5,
+            data2: 0xFA4A,
+            data3: 0x452D,
+            data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
         };
         // SAFETY: All GDI/GDI+/COM handles are checked and released on every return path.
         unsafe {
@@ -729,7 +800,22 @@ mod platform {
                 return None;
             }
 
-            let st_save = GdipSaveImageToStream(gp_bmp, pstm, &CLSID_JPEG, std::ptr::null());
+            let quality_val: u32 = quality_pct.clamp(35, 95);
+            let enc_params = EncoderParameters {
+                count: 1,
+                parameter: [EncoderParameter {
+                    guid: ENCODER_QUALITY_GUID,
+                    number_of_values: 1,
+                    value_type: 4, // EncoderParameterValueTypeLong
+                    value: (&quality_val as *const u32).cast::<c_void>(),
+                }],
+            };
+            let st_save = GdipSaveImageToStream(
+                gp_bmp,
+                pstm,
+                &CLSID_JPEG,
+                (&enc_params as *const EncoderParameters).cast::<c_void>(),
+            );
             GdipDisposeImage(gp_bmp);
 
             let out = if st_save == 0 {
@@ -859,7 +945,7 @@ mod platform {
     pub fn screen_dimensions() -> (u32, u32) {
         (1920, 1080)
     }
-    pub fn capture_screen_frame(_max_width: u32) -> Option<Vec<u8>> {
+    pub fn capture_screen_frame(_max_width: u32, _quality_pct: u32) -> Option<Vec<u8>> {
         None
     }
     pub fn inject_input(_kind: u8, _a: i32, _b: i32, _scr_w: u32, _scr_h: u32) {}

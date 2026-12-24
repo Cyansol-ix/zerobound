@@ -611,7 +611,7 @@ impl LocalIpcServer {
         let host_config = HostConfig {
             listen_port: DEFAULT_MEDIA_UDP_PORT,
             max_bitrate_kbps: 25_000,
-            allow_unattended: false,
+            allow_unattended: true,
             lan_only_offline: false,
         };
         let status = AgentStatusSnapshot {

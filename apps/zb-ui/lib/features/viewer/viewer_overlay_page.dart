@@ -273,6 +273,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   void _handleBackgroundPointerDown(PointerDownEvent ev, Size viewport) {
+    if (_toolbarExpanded) {
+      setState(() {
+        _toolbarExpanded = false;
+        _activeControlSubmenu = null;
+      });
+    }
     _activePointers[ev.pointer] = ev.localPosition;
     final btn = _mouseButtonFromMask(ev.buttons);
     _pointerButtons[ev.pointer] = btn;
@@ -380,7 +386,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                                 child: Image.memory(
                                   frameBytes,
                                   gaplessPlayback: true,
-                                  fit: BoxFit.contain,
+                                  fit: ctrl.fillViewport ? BoxFit.fill : BoxFit.contain,
                                   filterQuality: FilterQuality.medium,
                                 ),
                               ),
@@ -503,7 +509,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           ),
           const SizedBox(width: 12),
           Text(
-            '${metrics.fps.toStringAsFixed(0)} FPS · $bitrateMbps Mbps · RTT ${metrics.rttMs.toStringAsFixed(1)}ms',
+            '${metrics.fps.toStringAsFixed(0)} FPS · $bitrateMbps Mbps · RTT ${metrics.rttMs.toStringAsFixed(1)}ms · ${widget.controller.streamConfig.width}p / 画质 ${widget.controller.jpegQuality}%',
             style: const TextStyle(color: Color(0xFF4B5563), fontSize: 12),
           ),
           const Spacer(),
@@ -574,39 +580,31 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             children: <Widget>[
               _buildUuMenuRow(
                 icon: Icons.monitor_outlined,
-                label: '显示屏 1',
+                label: '分辨率 (${cfg.width}×${cfg.height})',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'display',
                 onTap: () => setState(() => _activeControlSubmenu = 'display'),
               ),
               _buildUuMenuRow(
                 icon: Icons.photo_size_select_actual_outlined,
-                label: '画质',
+                label: '画质与帧率',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'quality',
                 onTap: () => setState(() => _activeControlSubmenu = 'quality'),
               ),
               _buildUuMenuRow(
-                icon: Icons.shield_outlined,
-                label: '安全',
+                icon: Icons.aspect_ratio_rounded,
+                label: '画面显示',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'scale',
+                onTap: () => setState(() => _activeControlSubmenu = 'scale'),
+              ),
+              _buildUuMenuRow(
+                icon: Icons.keyboard_command_key_rounded,
+                label: '快捷操作',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'safety',
                 onTap: () => setState(() => _activeControlSubmenu = 'safety'),
-              ),
-              _buildUuMenuRow(
-                icon: Icons.usb_rounded,
-                label: '外设',
-                hasArrow: true,
-                active: _activeControlSubmenu == 'peripherals',
-                onTap: () => setState(() => _activeControlSubmenu = 'peripherals'),
-              ),
-              _buildUuMenuRow(
-                icon: Icons.folder_copy_outlined,
-                label: '文件传输与剪贴板',
-                onTap: () {
-                  setState(() => _toolbarExpanded = false);
-                  widget.onOpenTransferPanel();
-                },
               ),
               const Divider(height: 10, color: Color(0xFFC7DCFA)),
               _buildUuMenuRow(
@@ -667,47 +665,50 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440)),
             ),
             _buildUuCheckRow(
-              label: '4K 超清 (3840 × 2160)',
+              label: '4K 原生 (3840 × 2160)',
               checked: cfg.width == 3840,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160)),
             ),
-            const Divider(height: 10, color: Color(0xFFC7DCFA)),
-            _buildUuCheckRow(
-              label: '切换使用 IDD 虚拟屏',
-              checked: cfg.useVirtualMonitor,
-              onTap: () => ctrl.updateStreamConfig(
-                cfg.copyWith(useVirtualMonitor: !cfg.useVirtualMonitor),
-              ),
-            ),
           ] else if (submenu == 'quality') ...<Widget>[
             _buildUuCheckRow(
-              label: '原画 30M',
-              checked: cfg.bitrateKbps >= 30000,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(bitrateKbps: 30000)),
+              label: '原画清晰 (95%)',
+              checked: ctrl.jpegQuality >= 90,
+              onTap: () => ctrl.setJpegQuality(95),
             ),
             _buildUuCheckRow(
-              label: '超清 14M',
-              checked: cfg.bitrateKbps == 14000,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(bitrateKbps: 14000)),
+              label: '超清清晰 (85%)',
+              checked: ctrl.jpegQuality >= 80 && ctrl.jpegQuality < 90,
+              onTap: () => ctrl.setJpegQuality(85),
             ),
             _buildUuCheckRow(
-              label: '高清 8M',
-              checked: cfg.bitrateKbps <= 8000,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(bitrateKbps: 8000)),
+              label: '高清均衡 (72%)',
+              checked: ctrl.jpegQuality >= 65 && ctrl.jpegQuality < 80,
+              onTap: () => ctrl.setJpegQuality(72),
+            ),
+            _buildUuCheckRow(
+              label: '流畅省流 (55%)',
+              checked: ctrl.jpegQuality < 65,
+              onTap: () => ctrl.setJpegQuality(55),
             ),
             const Divider(height: 10, color: Color(0xFFC7DCFA)),
-            for (final fps in const <int>[144, 90, 60, 30])
+            for (final fps in const <int>[120, 90, 60, 30])
               _buildUuCheckRow(
                 label: '$fps 帧',
                 checked: cfg.fps == fps,
                 onTap: () => ctrl.updateStreamConfig(cfg.copyWith(fps: fps)),
               ),
-          ] else if (submenu == 'safety') ...<Widget>[
+          ] else if (submenu == 'scale') ...<Widget>[
             _buildUuCheckRow(
-              label: '隐私屏 (5s 看门狗)',
-              checked: ctrl.privacyScreenEnabled,
-              onTap: ctrl.togglePrivacyScreen,
+              label: '适应窗口（保持比例，无裁剪）',
+              checked: !ctrl.fillViewport,
+              onTap: () => ctrl.setFillViewport(false),
             ),
+            _buildUuCheckRow(
+              label: '铺满窗口（消除黑边）',
+              checked: ctrl.fillViewport,
+              onTap: () => ctrl.setFillViewport(true),
+            ),
+          ] else if (submenu == 'safety') ...<Widget>[
             _buildUuMenuRow(
               icon: Icons.admin_panel_settings_outlined,
               label: '发送 Ctrl+Alt+Del (UAC)',
@@ -717,25 +718,6 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               icon: Icons.keyboard_hide_outlined,
               label: '一键释放卡键',
               onTap: ctrl.releaseAllKeys,
-            ),
-          ] else if (submenu == 'peripherals') ...<Widget>[
-            _buildUuCheckRow(
-              label: 'FPS 鼠标锁定',
-              checked: ctrl.relativePointerLocked,
-              onTap: () => ctrl.setRelativePointerLock(!ctrl.relativePointerLocked),
-            ),
-            _buildUuCheckRow(
-              label: '显示游戏 HUD',
-              checked: ctrl.hudVisible,
-              onTap: () => ctrl.setHudVisible(!ctrl.hudVisible),
-            ),
-            _buildUuMenuRow(
-              icon: Icons.edit_outlined,
-              label: '打开 HUD 编辑器',
-              onTap: () {
-                setState(() => _toolbarExpanded = false);
-                widget.onOpenHudEditor();
-              },
             ),
           ],
         ],

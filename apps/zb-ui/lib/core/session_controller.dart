@@ -195,6 +195,8 @@ class SessionController extends ChangeNotifier {
   int _rxWindowStartMs = 0;
   int _lastMouseMoveSentMs = 0;
   double _liveRttMs = 1.0;
+  int _jpegQuality = 78;
+  bool _fillViewport = false;
 
   bool _relativePointerLocked = false;
   bool _privacyScreenEnabled = false;
@@ -232,6 +234,8 @@ class SessionController extends ChangeNotifier {
   Uint8List? get latestFrameBytes => _latestFrameBytes;
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
+  int get jpegQuality => _jpegQuality;
+  bool get fillViewport => _fillViewport;
 
   bool get relativePointerLocked => _relativePointerLocked;
   bool get privacyScreenEnabled => _privacyScreenEnabled;
@@ -502,6 +506,20 @@ class SessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setJpegQuality(int qualityPct) {
+    _jpegQuality = qualityPct.clamp(35, 95);
+    if (isStreaming && _liveSocket != null) {
+      _sendLiveInput(6, _jpegQuality, 0);
+    }
+    notifyListeners();
+  }
+
+  void setFillViewport(bool fill) {
+    if (_fillViewport == fill) return;
+    _fillViewport = fill;
+    notifyListeners();
+  }
+
   void setModifierProfile(ZbModifierMappingProfile profile) {
     _modifierProfile = profile;
     notifyListeners();
@@ -685,6 +703,7 @@ class SessionController extends ChangeNotifier {
     );
     _startMetricsPolling();
     _sendLiveInput(5, config.width, config.fps);
+    _sendLiveInput(6, _jpegQuality, 0);
     notifyListeners();
     return true;
   }

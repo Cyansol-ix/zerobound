@@ -4,12 +4,9 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'core/ffi_bridge.dart';
 import 'core/session_controller.dart';
 import 'features/discovery/discovery_page.dart';
-import 'features/hud_editor/hud_editor_page.dart';
 import 'features/settings/settings_page.dart';
-import 'features/transfer/transfer_panel.dart';
 import 'features/viewer/viewer_overlay_page.dart';
 
 void main() {
@@ -120,7 +117,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
   }
 }
 
-enum _MainSection { deviceDetail, allDevices, remoteAssist, transfer, hudEditor }
+enum _MainSection { deviceDetail, remoteAssist }
 
 class _ZeroBoundShell extends StatefulWidget {
   const _ZeroBoundShell({required this.controller});
@@ -179,18 +176,8 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         if (_inViewerOverlay && ctrl.isStreaming) {
           return ViewerOverlayPage(
             controller: ctrl,
-            onOpenHudEditor: () {
-              setState(() {
-                _inViewerOverlay = false;
-                _section = _MainSection.hudEditor;
-              });
-            },
-            onOpenTransferPanel: () {
-              setState(() {
-                _inViewerOverlay = false;
-                _section = _MainSection.transfer;
-              });
-            },
+            onOpenHudEditor: _openSettingsModal,
+            onOpenTransferPanel: _openSettingsModal,
             onOpenSettings: _openSettingsModal,
             onDisconnected: _closeViewerOverlay,
           );
@@ -281,8 +268,8 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                                 icon: Icons.grid_view_rounded,
                                 iconColor: const Color(0xFF3B82F6),
                                 label: '全部设备',
-                                selected: _section == _MainSection.allDevices,
-                                onTap: () => setState(() => _section = _MainSection.allDevices),
+                                selected: _section == _MainSection.remoteAssist,
+                                onTap: () => setState(() => _section = _MainSection.remoteAssist),
                               ),
                             ],
                             const SizedBox(height: 14),
@@ -301,18 +288,11 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                                 onTap: () => setState(() => _section = _MainSection.remoteAssist),
                               ),
                               _SidebarNavRow(
-                                icon: Icons.folder_copy_outlined,
-                                iconColor: const Color(0xFF2563EB),
-                                label: '文件与剪贴板',
-                                selected: _section == _MainSection.transfer,
-                                onTap: () => setState(() => _section = _MainSection.transfer),
-                              ),
-                              _SidebarNavRow(
-                                icon: Icons.sports_esports_outlined,
+                                icon: Icons.tune_rounded,
                                 iconColor: const Color(0xFF0EA5E9),
-                                label: '游戏 HUD',
-                                selected: _section == _MainSection.hudEditor,
-                                onTap: () => setState(() => _section = _MainSection.hudEditor),
+                                label: '画质与帧率设置',
+                                selected: false,
+                                onTap: _openSettingsModal,
                               ),
                             ],
                           ],
@@ -419,8 +399,6 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
             controller: ctrl,
             host: selectedHost,
             onEnterDesktop: () => unawaited(_connectSelectedHost(selectedHost)),
-            onOpenTransfer: () => setState(() => _section = _MainSection.transfer),
-            onOpenHud: () => setState(() => _section = _MainSection.hudEditor),
             onOpenSettings: _openSettingsModal,
             onRefreshScan: () {
               ctrl.triggerLanScan();
@@ -432,16 +410,11 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           controller: ctrl,
           onEnterStream: _openViewerOverlay,
         );
-      case _MainSection.allDevices:
       case _MainSection.remoteAssist:
         return DiscoveryPage(
           controller: ctrl,
           onEnterStream: _openViewerOverlay,
         );
-      case _MainSection.transfer:
-        return TransferPanel(controller: ctrl);
-      case _MainSection.hudEditor:
-        return HudEditorPage(controller: ctrl);
     }
   }
 }
@@ -618,8 +591,6 @@ class _UuDeviceDetailPane extends StatelessWidget {
     required this.controller,
     required this.host,
     required this.onEnterDesktop,
-    required this.onOpenTransfer,
-    required this.onOpenHud,
     required this.onOpenSettings,
     required this.onRefreshScan,
   });
@@ -627,8 +598,6 @@ class _UuDeviceDetailPane extends StatelessWidget {
   final SessionController controller;
   final DiscoveredHost host;
   final VoidCallback onEnterDesktop;
-  final VoidCallback onOpenTransfer;
-  final VoidCallback onOpenHud;
   final VoidCallback onOpenSettings;
   final VoidCallback onRefreshScan;
 
@@ -702,13 +671,7 @@ class _UuDeviceDetailPane extends StatelessWidget {
                       onPressed: onRefreshScan,
                     ),
                     IconButton(
-                      tooltip: '文件传输',
-                      visualDensity: VisualDensity.compact,
-                      icon: const Icon(Icons.folder_open_rounded, size: 18),
-                      onPressed: onOpenTransfer,
-                    ),
-                    IconButton(
-                      tooltip: '设置',
+                      tooltip: '画质与帧率设置',
                       visualDensity: VisualDensity.compact,
                       icon: const Icon(Icons.tune_rounded, size: 18),
                       onPressed: onOpenSettings,
@@ -839,34 +802,28 @@ class _UuDeviceDetailPane extends StatelessWidget {
                         ),
                       ),
 
-                      // Attached Action Strip
+                      // Attached Action Strip (100% real working actions)
                       Container(
                         height: 52,
                         color: Colors.white,
                         child: Row(
                           children: <Widget>[
                             _HeroActionCell(
-                              icon: Icons.drive_file_move_outline,
-                              label: '文件传输',
-                              onTap: onOpenTransfer,
-                            ),
-                            const VerticalDivider(width: 1, indent: 14, endIndent: 14),
-                            _HeroActionCell(
                               icon: Icons.play_circle_outline_rounded,
-                              label: '进入远控',
+                              label: '进入桌面',
                               onTap: onEnterDesktop,
                             ),
                             const VerticalDivider(width: 1, indent: 14, endIndent: 14),
                             _HeroActionCell(
-                              icon: Icons.sports_esports_outlined,
-                              label: '游戏 HUD',
-                              onTap: onOpenHud,
+                              icon: Icons.tune_rounded,
+                              label: '画质与帧率',
+                              onTap: onOpenSettings,
                             ),
                             const VerticalDivider(width: 1, indent: 14, endIndent: 14),
                             _HeroActionCell(
-                              icon: Icons.tune_rounded,
-                              label: '画质与键位',
-                              onTap: onOpenSettings,
+                              icon: Icons.refresh_rounded,
+                              label: '刷新状态',
+                              onTap: onRefreshScan,
                             ),
                           ],
                         ),
@@ -1015,7 +972,7 @@ class _UuSettingsDialog extends StatefulWidget {
 }
 
 class _UuSettingsDialogState extends State<_UuSettingsDialog> {
-  int _tab = 2; // Default to 键盘 or 常规
+  int _tab = 0; // 0: 画质与帧率, 1: 快捷键
 
   @override
   Widget build(BuildContext context) {
@@ -1055,34 +1012,22 @@ class _UuSettingsDialogState extends State<_UuSettingsDialog> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: <Widget>[
                 _SettingsTopTab(
-                  icon: Icons.settings_outlined,
-                  label: '常规',
+                  icon: Icons.tune_rounded,
+                  label: '画质与帧率',
                   selected: _tab == 0,
                   onTap: () => setState(() => _tab = 0),
                 ),
                 _SettingsTopTab(
-                  icon: Icons.lock_outline_rounded,
-                  label: '安全',
+                  icon: Icons.keyboard_alt_outlined,
+                  label: '快捷键',
                   selected: _tab == 1,
                   onTap: () => setState(() => _tab = 1),
-                ),
-                _SettingsTopTab(
-                  icon: Icons.keyboard_alt_outlined,
-                  label: '键盘',
-                  selected: _tab == 2,
-                  onTap: () => setState(() => _tab = 2),
-                ),
-                _SettingsTopTab(
-                  icon: Icons.language_rounded,
-                  label: '网络',
-                  selected: _tab == 3,
-                  onTap: () => setState(() => _tab = 3),
                 ),
               ],
             ),
             const Divider(height: 1),
             Expanded(
-              child: _tab == 2
+              child: _tab == 1
                   ? _buildKeyboardTab()
                   : SettingsPage(controller: widget.controller),
             ),
@@ -1184,7 +1129,7 @@ class _SettingsTopTab extends StatelessWidget {
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
       child: Container(
-        width: 68,
+        width: 92,
         padding: const EdgeInsets.symmetric(vertical: 8),
         margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
         decoration: BoxDecoration(
