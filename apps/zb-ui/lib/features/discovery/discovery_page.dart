@@ -168,6 +168,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                     onPressed: () {
                       ctrl.triggerLanScan();
                       unawaited(ctrl.refreshLocalDaemonStatus());
+                      unawaited(ctrl.refreshMacPermissions());
                     },
                     icon: const Icon(Icons.refresh_rounded, size: 16),
                     label: const Text('刷新设备', style: TextStyle(fontSize: 13)),
@@ -430,7 +431,68 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
               ),
             ],
           ),
+          if (Platform.isMacOS) ...<Widget>[
+            const SizedBox(height: 14),
+            const Divider(height: 1, color: Color(0xFFF1F5F9)),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                _buildPermissionChip(
+                  label: '录屏权限',
+                  granted: ctrl.macScreenRecordingGranted,
+                  onTap: () => unawaited(ctrl.requestMacScreenRecording()),
+                ),
+                _buildPermissionChip(
+                  label: '鼠标控制',
+                  granted: ctrl.macAccessibilityGranted,
+                  onTap: () => unawaited(ctrl.requestMacAccessibility()),
+                ),
+              ],
+            ),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildPermissionChip({
+    required String label,
+    required bool granted,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: granted ? null : onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: granted ? const Color(0xFFF0FDF4) : const Color(0xFFFFFBEB),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: granted ? const Color(0xFFBBF7D0) : const Color(0xFFFDE68A),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              granted ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+              size: 14,
+              color: granted ? const Color(0xFF16A34A) : const Color(0xFFD97706),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              granted ? '$label · 已授权' : '$label · 未授权（点击授权）',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: granted ? const Color(0xFF15803D) : const Color(0xFFB45309),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

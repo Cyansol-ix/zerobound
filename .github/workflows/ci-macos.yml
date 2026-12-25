@@ -90,9 +90,17 @@ jobs:
           mkdir -p dist/macos/stage
           rm -rf dist/macos/stage/ZeroBound.app dist/macos/ZeroBound-0.1.0-universal.dmg
           cp -R "${WORK_DIR}/build/macos/Build/Products/Release/zb_ui.app" dist/macos/stage/ZeroBound.app
-          /usr/libexec/PlistBuddy -c "Set :CFBundleName ZeroBound" dist/macos/stage/ZeroBound.app/Contents/Info.plist || true
-          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string ZeroBound" dist/macos/stage/ZeroBound.app/Contents/Info.plist 2>/dev/null || \
-            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName ZeroBound" dist/macos/stage/ZeroBound.app/Contents/Info.plist || true
+          APP_PLIST="dist/macos/stage/ZeroBound.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName ZeroBound" "${APP_PLIST}" || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string ZeroBound" "${APP_PLIST}" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName ZeroBound" "${APP_PLIST}" || true
+          /usr/libexec/PlistBuddy -c "Add :NSScreenCaptureUsageDescription string ZeroBound uses ScreenCaptureKit to stream your display with hardware H.264 encoding during remote sessions." "${APP_PLIST}" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSScreenCaptureUsageDescription ZeroBound uses ScreenCaptureKit to stream your display with hardware H.264 encoding during remote sessions." "${APP_PLIST}" || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string ZeroBound discovers nearby devices on your local network for low-latency direct remote desktop sessions." "${APP_PLIST}" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription ZeroBound discovers nearby devices on your local network for low-latency direct remote desktop sessions." "${APP_PLIST}" || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "${APP_PLIST}" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _zerobound._udp" "${APP_PLIST}" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSBonjourServices:0 _zerobound._udp" "${APP_PLIST}" || true
 
           # Embed Universal Rust daemon & FFI library inside ZeroBound.app
           lipo -create \

@@ -110,7 +110,7 @@ async fn handle_live_client(
 
     let (mut reader, mut writer) = stream.into_split();
 
-    let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(1920));
+    let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(scr_w));
     let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(60));
     let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(78));
     let force_idr = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -863,9 +863,26 @@ mod platform {
                 suppress_background_thread: 0,
                 suppress_external_codecs: 0,
             };
-            // SAFETY: One-time DPI awareness & GDI+ initialization for crisp physical capture.
+            // SAFETY: One-time Per-Monitor-V2 DPI awareness & GDI+ initialization so mouse
+            // coordinates and capture align 1:1 with physical pixels at any Windows DPI scale.
             unsafe {
-                let _ = SetProcessDPIAware();
+                type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+                let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast::<u8>());
+                let mut per_mon_ok = false;
+                if !user32.is_null() {
+                    let sym = GetProcAddress(
+                        user32,
+                        c"SetProcessDpiAwarenessContext".as_ptr().cast::<u8>(),
+                    );
+                    if !sym.is_null() {
+                        let f: SetDpiCtxFn = std::mem::transmute(sym);
+                        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+                        per_mon_ok = f(-4) != 0;
+                    }
+                }
+                if !per_mon_ok {
+                    let _ = SetProcessDPIAware();
+                }
                 let _ = GdiplusStartup(&mut tok, &inp, std::ptr::null_mut());
             }
             tok
@@ -1058,7 +1075,7 @@ mod platform {
                 let ay = LAST_ABS_Y.load(Ordering::Relaxed);
                 let px = ((ax as i64 * scr_w as i64) / 65535) as i32;
                 let py = ((ay as i64 * scr_h as i64) / 65535) as i32;
-                // SAFETY: Ensure cursor is positioned at exact click point before SendInput.
+                // SAFETY: Position cursor cleanly at exact target pixel before pure button event.
                 unsafe {
                     let _ = SetCursorPos(px, py);
                 }
@@ -1069,14 +1086,16 @@ mod platform {
                     1 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
                     _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
                 };
+                // Send pure button down/up without MOVE|ABSOLUTE so Windows never misroutes clicks
+                // on DPI-scaled or multi-monitor desktops.
                 WinInput {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
                         mi: std::mem::ManuallyDrop::new(MouseInput {
-                            dx: ax,
-                            dy: ay,
+                            dx: 0,
+                            dy: 0,
                             mouse_data: 0,
-                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | btn_flag,
+                            dw_flags: btn_flag,
                             time: 0,
                             dw_extra_info: 0,
                         }),
@@ -1282,13 +1301,15 @@ mod platform {
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                         }
+                        let target_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
+                        if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
+                            std::thread::sleep(remaining);
+                        }
                     } else if n < 0 {
                         std::thread::sleep(Duration::from_millis(10));
-                    }
-
-                    let target_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
-                    if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
-                        std::thread::sleep(remaining);
+                    } else if frame_start.elapsed() < Duration::from_millis(1) {
+                        // Brief yield when async HW MFT needs another input frame or screen is idle.
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
 

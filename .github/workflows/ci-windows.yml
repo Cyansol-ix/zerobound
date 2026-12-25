@@ -169,7 +169,7 @@ jobs:
           # Compile DXGI Desktop Duplication + MediaFoundation Hardware H.264 DLL (zb_live_h264.dll)
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib ole32.lib"
+          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib ole32.lib gdi32.lib user32.lib"
           cmd /c $buildDllCmd
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile zb_live_h264.dll" }
           Remove-Item -Force -ErrorAction SilentlyContinue "zb_live_h264_win.obj", "$bundleDir\zb_live_h264.lib", "$bundleDir\zb_live_h264.exp"

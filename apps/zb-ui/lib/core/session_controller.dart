@@ -188,6 +188,9 @@ class SessionController extends ChangeNotifier {
 
   // Live desktop stream over TCP (matched to MacLiveHost/MainFlutterWindowLive & live_host.rs).
   static const MethodChannel _macVideoChannel = MethodChannel('com.zerobound/live_video');
+  static const MethodChannel _macPermChannel = MethodChannel('com.zerobound/permissions');
+  bool _macScreenRecordingGranted = true;
+  bool _macAccessibilityGranted = true;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
   WinH264Decoder? _winH264Decoder;
@@ -249,6 +252,8 @@ class SessionController extends ChangeNotifier {
   int get remoteScreenHeight => _remoteScreenHeight;
   int get jpegQuality => _jpegQuality;
   bool get fillViewport => _fillViewport;
+  bool get macScreenRecordingGranted => _macScreenRecordingGranted;
+  bool get macAccessibilityGranted => _macAccessibilityGranted;
 
   bool get relativePointerLocked => _relativePointerLocked;
   bool get privacyScreenEnabled => _privacyScreenEnabled;
@@ -309,12 +314,49 @@ class SessionController extends ChangeNotifier {
     if (Platform.isMacOS) {
       // Ensure the bundled zb-agent matches this ZeroBound.app build and inherits TCC permissions.
       await _restartBundledMacAgent();
+      await refreshMacPermissions();
     } else if (Platform.isWindows) {
       // Ensure any stale/non-elevated zb-agent.exe is replaced by this elevated build's zb-agent.exe.
       await _restartBundledWinAgent();
     }
     await refreshLocalDaemonStatus();
     await startLanDiscovery();
+  }
+
+  /// Read-only macOS TCC status check (`CGPreflightScreenCaptureAccess` + `AXIsProcessTrusted`).
+  /// Never pops up system modal dialogs.
+  Future<void> refreshMacPermissions() async {
+    if (!Platform.isMacOS || _disposed) return;
+    try {
+      final res = await _macPermChannel.invokeMapMethod<String, Object?>('getStatus');
+      if (res != null) {
+        _macScreenRecordingGranted = (res['screenRecording'] as bool?) ?? true;
+        _macAccessibilityGranted = (res['accessibility'] as bool?) ?? true;
+        notifyListeners();
+      }
+    } on Object {
+      // Non-fatal in widget tests where platform channel is absent.
+    }
+  }
+
+  Future<void> requestMacScreenRecording() async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _macPermChannel.invokeMethod<bool>('requestScreenRecording');
+      await refreshMacPermissions();
+    } on Object {
+      // Ignore if channel unavailable.
+    }
+  }
+
+  Future<void> requestMacAccessibility() async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _macPermChannel.invokeMethod<bool>('requestAccessibility');
+      await refreshMacPermissions();
+    } on Object {
+      // Ignore if channel unavailable.
+    }
   }
 
   Future<void> _restartBundledWinAgent() async {
@@ -711,6 +753,8 @@ class SessionController extends ChangeNotifier {
               packetLossPct: 0.0,
             );
             notifyListeners();
+          } else if (call.method == 'onWindowBlur') {
+            releaseAllKeys();
           } else if (call.method == 'onDisconnected') {
             if (isStreaming) {
               unawaited(disconnect());
@@ -832,6 +876,20 @@ class SessionController extends ChangeNotifier {
           .timeout(const Duration(seconds: 4));
       connectSw.stop();
       _liveRttMs = (connectSw.elapsedMicroseconds / 1000.0).clamp(0.4, 200.0);
+
+      if (reply.length >= 4 &&
+          reply[0] == 0x5A &&
+          reply[1] == 0x42 &&
+          reply[2] == 0x50 &&
+          reply[3] == 0x4D) {
+        await hsSub.cancel();
+        liveSock.destroy();
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = 'Mac 被控端尚未完成「录屏与系统录音」授权（请在 Mac 端 ZeroBound 主界面点击授权后重启）';
+        notifyListeners();
+        return false;
+      }
 
       if (reply.length < 4 ||
           reply[0] != 0x5A ||
@@ -1250,18 +1308,32 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Anti-stuck-key guarantee (AGENTS.md §4.5): immediately flushes KeyUp/MouseUp for every
-  /// tracked pressed key/button upon focus loss, escape chord, or disconnect.
+  /// tracked pressed key/button upon focus loss, escape chord, or disconnect — over BOTH
+  /// the live TCP / macOS native channel and the Rust FFI path so buttons NEVER stay stuck.
   void releaseAllKeys() {
+    final keys = List<int>.from(_pressedHidKeys).reversed.toList();
+    final buttons = List<int>.from(_pressedMouseButtons);
+    _pressedHidKeys.clear();
+    _pressedMouseButtons.clear();
+
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive)) {
+      for (final hid in keys) {
+        _sendLiveInput(4, hid, 0);
+      }
+      for (final btn in buttons) {
+        _sendLiveInput(2, btn, 0);
+      }
+      return;
+    }
+
     if (_activeSessionId != 0) {
-      for (final hid in List<int>.from(_pressedHidKeys).reversed) {
+      for (final hid in keys) {
         _ffi.pushKey(_activeSessionId, hid, false);
       }
-      for (final btn in List<int>.from(_pressedMouseButtons)) {
+      for (final btn in buttons) {
         _ffi.pushMouseButton(_activeSessionId, btn, false);
       }
     }
-    _pressedHidKeys.clear();
-    _pressedMouseButtons.clear();
   }
 
   // --- File Transfer Path Sanitization & Clipboard State ---

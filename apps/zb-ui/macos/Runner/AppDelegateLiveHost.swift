@@ -14,10 +14,14 @@ import VideoToolbox
 /// (`com.zerobound.zbUi`) so macOS TCC Screen Recording and Accessibility (`CGEventPost`)
 /// match the app bundle 100%.
 ///
-/// Supports:
-/// - `ZBH2` protocol: Zero-copy `ScreenCaptureKit` (`CVPixelBuffer`/`IOSurface`) ->
-///   `VideoToolbox` Hardware H.264 (`0 B-frames`, RealTime, Annex-B `0x02` frames) at 60-120 FPS.
-/// - `ZBHI` legacy fallback: Metal `CIContext` JPEG `0x01` frames.
+/// Key invariants:
+/// - NEVER triggers unsolicited macOS Screen Recording or Accessibility system popups on incoming
+///   connections (strictly uses read-only `CGPreflightScreenCaptureAccess()` and returns `ZBPM`
+///   to the viewer if Screen Recording is not granted yet).
+/// - Caches `SCDisplay` across sessions so `SCShareableContent` is not re-queried unnecessarily.
+/// - Injects remote mouse/wheel/keyboard via `CGEventSource(.hidSystemState)` with
+///   `localEventsSuppressionInterval = 0.0` on `.cgSessionEventTap`, preserving click state and
+///   modifier flags and releasing all held buttons/keys cleanly on disconnect.
 @available(macOS 12.3, *)
 final class MacLiveHost: NSObject {
     static let shared = MacLiveHost()
@@ -25,9 +29,10 @@ final class MacLiveHost: NSObject {
     private let listenQueue = DispatchQueue(label: "com.zerobound.livehost.listen", qos: .userInteractive)
     private let sessionsLock = NSLock()
     private var activeSessions: [ObjectIdentifier: MacLiveSession] = [:]
+    private let displayLock = NSLock()
+    private var cachedMainDisplay: SCDisplay?
     private var listenFd: Int32 = -1
     private var started = false
-    fileprivate static var promptedScreenCaptureOnce = false
 
     func startIfMainApp(port: UInt16 = 47990) {
         if ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1" {
@@ -38,6 +43,19 @@ final class MacLiveHost: NSObject {
         listenQueue.async { [weak self] in
             self?.runAcceptLoop(port: port)
         }
+    }
+
+    fileprivate func getCachedDisplay() -> SCDisplay? {
+        displayLock.lock()
+        let d = cachedMainDisplay
+        displayLock.unlock()
+        return d
+    }
+
+    fileprivate func setCachedDisplay(_ display: SCDisplay?) {
+        displayLock.lock()
+        cachedMainDisplay = display
+        displayLock.unlock()
     }
 
     private func runAcceptLoop(port: UInt16) {
@@ -120,14 +138,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var ctxIndex = 0
     private let ctxLock = NSLock()
 
+    private let eventSource: CGEventSource?
+
     private var stream: SCStream?
-    private var cachedDisplay: SCDisplay?
+    private var activeDisplay: SCDisplay?
     private var vtSession: VTCompressionSession?
     private var vtWidth: Int32 = 0
     private var vtHeight: Int32 = 0
     private var useH264: Bool = true
     private var forceNextKeyFrame: Bool = true
 
+    private var displayBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     private var displayWidth: Int = 1920
     private var displayHeight: Int = 1080
     private var targetMaxWidth: Int = 1920
@@ -136,17 +157,24 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var closed = false
     private let startTime = CFAbsoluteTimeGetCurrent()
 
-    // Mouse state
+    // Mouse & modifier state
     private var lastX: CGFloat = 0
     private var lastY: CGFloat = 0
     private var leftDown = false
     private var rightDown = false
+    private var middleDown = false
     private var lastClickTime: CFAbsoluteTime = 0
     private var clickCount: Int64 = 1
+    private var activeModifiers: CGEventFlags = []
 
     init(clientFd: Int32, onClosed: @escaping (MacLiveSession) -> Void) {
         self.fd = clientFd
         self.onClosed = onClosed
+        let src = CGEventSource(stateID: .hidSystemState)
+        // Critical: disable macOS's default 0.25s post-warp event suppression so clicks immediately
+        // following cursor moves are NEVER swallowed!
+        src?.localEventsSuppressionInterval = 0.0
+        self.eventSource = src
         if let dev = MTLCreateSystemDefaultDevice() {
             self.ciContexts = [
                 CIContext(mtlDevice: dev, options: [.cacheIntermediates: false]),
@@ -175,19 +203,23 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         useH264 = (hello[3] == 0x32)
 
+        // Read-only preflight check: NEVER trigger macOS modal permission popups automatically!
+        if !CGPreflightScreenCaptureAccess() {
+            var permErr: [UInt8] = [0x5A, 0x42, 0x50, 0x4D, 0, 0, 0, 0] // "ZBPM"
+            _ = writeAll(&permErr, count: permErr.count)
+            closeSession()
+            return
+        }
+
         let mainDisp = CGMainDisplayID()
-        displayWidth = max(1280, Int(CGDisplayPixelsWide(mainDisp)))
-        displayHeight = max(720, Int(CGDisplayPixelsHigh(mainDisp)))
+        let bounds = CGDisplayBounds(mainDisp)
+        displayBounds = bounds
+        displayWidth = max(1280, Int(bounds.width.rounded()))
+        displayHeight = max(720, Int(bounds.height.rounded()))
+        lastX = bounds.midX
+        lastY = bounds.midY
         // Default targetMaxWidth to host's real display width (e.g. 2560 on 2K Mac!)
         targetMaxWidth = displayWidth
-
-        // Prompt Accessibility permission from inside ZeroBound.app if not trusted yet.
-        DispatchQueue.main.async {
-            if !AXIsProcessTrusted() {
-                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(opts)
-            }
-        }
 
         // Send 8B "ZBOK<w:u16 LE><h:u16 LE>"
         let w16 = UInt16(min(displayWidth, 65535)).littleEndian
@@ -202,7 +234,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        // 2. Start GPU ScreenCaptureKit stream (with single-prompt preflight guard)
+        // 2. Start GPU ScreenCaptureKit stream using cached SCDisplay whenever available.
         startScreenCaptureStream()
 
         // 3. Read 10B real-time input & dynamic config packets
@@ -248,7 +280,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func targetBitrateBps() -> Int {
-        // Map qualityPct (35..95) -> 6 Mbps .. 55 Mbps for razor-sharp 1080p/2K/4K H.264
+        // Map qualityPct (35..95) -> 8 Mbps .. 48 Mbps for razor-sharp 1080p/2K/4K H.264
         if qualityPct >= 90 { return 48_000_000 }
         if qualityPct >= 80 { return 28_000_000 }
         if qualityPct >= 65 { return 16_000_000 }
@@ -270,40 +302,52 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return cfg
     }
 
-    private func startScreenCaptureStream() {
-        // Prevent macOS TCC popup loops: check preflight first, only request once per app launch.
-        if !CGPreflightScreenCaptureAccess() {
-            if !MacLiveHost.promptedScreenCaptureOnce {
-                MacLiveHost.promptedScreenCaptureOnce = true
-                _ = CGRequestScreenCaptureAccess()
+    private func attachAndStartStream(display: SCDisplay) {
+        guard !closed else { return }
+        activeDisplay = display
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let cfg = buildStreamConfig(display: display)
+        let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+        do {
+            try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            scStream.startCapture { [weak self] err in
+                if err != nil {
+                    // Cached display may have changed (monitor plugged/unplugged); invalidate cache.
+                    MacLiveHost.shared.setCachedDisplay(nil)
+                    self?.closeSession()
+                }
             }
+            self.stream = scStream
+        } catch {
+            MacLiveHost.shared.setCachedDisplay(nil)
+            closeSession()
+        }
+    }
+
+    private func startScreenCaptureStream() {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        if let cached = MacLiveHost.shared.getCachedDisplay() {
+            attachAndStartStream(display: cached)
             return
         }
-
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in
             guard let self = self, !self.closed, err == nil, let display = content?.displays.first else {
                 return
             }
-            self.cachedDisplay = display
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let cfg = self.buildStreamConfig(display: display)
-            let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
-            do {
-                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
-                scStream.startCapture { _ in }
-                self.stream = scStream
-            } catch {
-                self.closeSession()
-            }
+            MacLiveHost.shared.setCachedDisplay(display)
+            self.attachAndStartStream(display: display)
         }
     }
 
     private func applyStreamConfiguration() {
-        // Use cached SCDisplay directly — NEVER re-call SCShareableContent (avoids TCC prompts!).
-        guard let scStream = stream, let display = cachedDisplay else { return }
+        guard let scStream = stream, let display = activeDisplay else { return }
         let cfg = buildStreamConfig(display: display)
         scStream.updateConfiguration(cfg) { _ in }
         vtLock.lock()
+        if let vt = vtSession {
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+        }
         forceNextKeyFrame = true
         vtLock.unlock()
     }
@@ -350,6 +394,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
@@ -430,7 +475,6 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         var annexB = Data()
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-        // Detect keyframe and prepend SPS + PPS in Annex-B format
         var isKeyFrame = false
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]],
            let first = attachments.first {
@@ -459,7 +503,6 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
 
-        // Convert AVCC 4-byte length-prefixed NALUs -> Annex-B 00 00 00 01
         var totalLen = 0
         var dataPtr: UnsafeMutablePointer<Int8>?
         guard CMBlockBufferGetDataPointer(blockBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == noErr,
@@ -508,11 +551,13 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func injectInput(kind: UInt8, a: Int32, b: Int32) {
-        let tap = CGEventTapLocation.cghidEventTap
+        let tap = CGEventTapLocation.cgSessionEventTap
         switch kind {
         case 1: // MOUSE_ABS
-            let x = (CGFloat(min(max(Int(a), 0), 65535)) / 65535.0) * CGFloat(displayWidth)
-            let y = (CGFloat(min(max(Int(b), 0), 65535)) / 65535.0) * CGFloat(displayHeight)
+            let normX = CGFloat(min(max(Int(a), 0), 65535)) / 65535.0
+            let normY = CGFloat(min(max(Int(b), 0), 65535)) / 65535.0
+            let x = displayBounds.origin.x + normX * displayBounds.width
+            let y = displayBounds.origin.y + normY * displayBounds.height
             lastX = x
             lastY = y
             let pt = CGPoint(x: x, y: y)
@@ -524,13 +569,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             } else if rightDown {
                 evType = .rightMouseDragged
                 btn = .right
+            } else if middleDown {
+                evType = .otherMouseDragged
+                btn = .center
             } else {
                 evType = .mouseMoved
                 btn = .left
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                CGWarpMouseCursorPosition(pt)
             }
-            CGWarpMouseCursorPosition(pt)
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
+                ev.flags = activeModifiers
                 ev.post(tap: tap)
             }
 
@@ -548,6 +597,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if a == 0 { leftDown = pressed }
             if a == 1 { rightDown = pressed }
+            if a == 2 { middleDown = pressed }
 
             let (evType, btn): (CGEventType, CGMouseButton)
             switch a {
@@ -558,27 +608,35 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             default:
                 (evType, btn) = (pressed ? .otherMouseDown : .otherMouseUp, .center)
             }
-            CGWarpMouseCursorPosition(pt)
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
+            // Do NOT warp cursor immediately before posting mouseDown/mouseUp; `eventSource`
+            // already carries the exact target coordinates and zero suppression interval.
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(a))
+                ev.flags = activeModifiers
                 ev.post(tap: tap)
             }
 
         case 3: // MOUSE_WHEEL
             if let ev = CGEvent(
-                scrollWheelEvent2Source: nil,
+                scrollWheelEvent2Source: eventSource,
                 units: .line,
                 wheelCount: 2,
-                wheel1: b,
-                wheel2: a,
+                wheel1: b * 3,
+                wheel2: a * 3,
                 wheel3: 0
             ) {
+                ev.flags = activeModifiers
                 ev.post(tap: tap)
             }
 
         case 4: // KEY (USB HID Usage Page 0x07 -> macOS CGKeyCode)
-            if let vk = Self.hidToMacKeyCode(UInt16(a & 0xFF)) {
-                if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: b != 0) {
+            let hid = UInt16(a & 0xFF)
+            let isDown = (b != 0)
+            updateModifierFlags(hid: hid, down: isDown)
+            if let vk = Self.hidToMacKeyCode(hid) {
+                if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: isDown) {
+                    ev.flags = activeModifiers
                     ev.post(tap: tap)
                 }
             }
@@ -586,6 +644,46 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         default:
             break
         }
+    }
+
+    private func updateModifierFlags(hid: UInt16, down: Bool) {
+        let flag: CGEventFlags
+        switch hid {
+        case 0xE0, 0xE4: flag = .maskControl
+        case 0xE1, 0xE5: flag = .maskShift
+        case 0xE2, 0xE6: flag = .maskAlternate
+        case 0xE3, 0xE7: flag = .maskCommand
+        default: return
+        }
+        if down {
+            activeModifiers.insert(flag)
+        } else {
+            activeModifiers.remove(flag)
+        }
+    }
+
+    private func releaseHeldInputs() {
+        let tap = CGEventTapLocation.cgSessionEventTap
+        let pt = CGPoint(x: lastX, y: lastY)
+        if leftDown {
+            leftDown = false
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                ev.post(tap: tap)
+            }
+        }
+        if rightDown {
+            rightDown = false
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
+                ev.post(tap: tap)
+            }
+        }
+        if middleDown {
+            middleDown = false
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
+                ev.post(tap: tap)
+            }
+        }
+        activeModifiers = []
     }
 
     private static func hidToMacKeyCode(_ hid: UInt16) -> CGKeyCode? {
@@ -692,6 +790,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private func closeSession() {
         guard !closed else { return }
         closed = true
+        releaseHeldInputs()
         stream?.stopCapture { _ in }
         stream = nil
         vtLock.lock()

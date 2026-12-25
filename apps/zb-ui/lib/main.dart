@@ -294,7 +294,9 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive ||
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_controller.refreshMacPermissions());
+    } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _controller.releaseAllKeys();

@@ -1,52 +1,88 @@
+import ApplicationServices
 import AVFoundation
 import Cocoa
+import CoreGraphics
 import CoreMedia
 import FlutterMacOS
 import Foundation
 import ImageIO
 
-/// macOS `MainFlutterWindow` hosting a native zero-copy `AVSampleBufferDisplayLayer`
-/// directly underneath the transparent `FlutterViewController` for true 60/90/120 FPS
-/// hardware H.264 decoding (`VideoToolbox` -> `IOSurface` -> WindowServer, zero `FlutterTexture`).
-class MainFlutterWindow: NSWindow, NSWindowDelegate {
-    private var flutterVC: FlutterViewController?
-    private let videoHostView = ZBVideoHostView(frame: .zero)
-    private var liveClient: ZBMacLiveClient?
-    private var videoChannel: FlutterMethodChannel?
+/// Container `NSViewController` that owns both the zero-copy `ZBVideoHostView` (bottom)
+/// and the transparent `FlutterViewController` (top) without ever detaching
+/// `window.contentViewController` or breaking AppKit's responder/mouse tracking chain.
+private final class ZBRootViewController: NSViewController {
+    let videoHostView: ZBVideoHostView
+    let flutterVC: FlutterViewController
 
-    override func awakeFromNib() {
-        let controller = FlutterViewController()
-        controller.backgroundColor = .clear
-        self.flutterVC = controller
-        let windowFrame = self.frame
-        self.contentViewController = controller
-        self.setFrame(windowFrame, display: true)
+    init(videoHostView: ZBVideoHostView, flutterVC: FlutterViewController) {
+        self.videoHostView = videoHostView
+        self.flutterVC = flutterVC
+        super.init(nibName: nil, bundle: nil)
+    }
 
-        RegisterGeneratedPlugins(registry: controller)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
-        // Two-layer native video architecture:
-        // Bottom: `ZBVideoHostView` (AVSampleBufferDisplayLayer + JPEG fallback layer)
-        // Top: Transparent `FlutterViewController` view (`backgroundColor = .clear`) for UU top bar.
-        let flutterView = controller.view
-        flutterView.wantsLayer = true
-        flutterView.layer?.isOpaque = false
-        flutterView.layer?.backgroundColor = NSColor.clear.cgColor
-
-        let root = NSView(frame: flutterView.bounds)
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
         root.autoresizingMask = [.width, .height]
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.black.cgColor
 
         videoHostView.frame = root.bounds
         videoHostView.autoresizingMask = [.width, .height]
+
+        let flutterView = flutterVC.view
         flutterView.frame = root.bounds
         flutterView.autoresizingMask = [.width, .height]
+        flutterView.wantsLayer = true
+        flutterView.layer?.isOpaque = false
+        flutterView.layer?.backgroundColor = NSColor.clear.cgColor
 
+        addChild(flutterVC)
         root.addSubview(videoHostView)
         root.addSubview(flutterView, positioned: .above, relativeTo: videoHostView)
-        self.contentView = root
-        self.isOpaque = false
+        self.view = root
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        videoHostView.frame = view.bounds
+        flutterVC.view.frame = view.bounds
+    }
+}
+
+/// macOS `MainFlutterWindow` hosting a native zero-copy `AVSampleBufferDisplayLayer`
+/// directly underneath the transparent `FlutterViewController` for true 60/90/120 FPS
+/// hardware H.264 decoding (`VideoToolbox` -> `IOSurface` -> WindowServer, zero `FlutterTexture`).
+class MainFlutterWindow: NSWindow, NSWindowDelegate {
+    private var flutterVC: FlutterViewController?
+    private var rootVC: ZBRootViewController?
+    private let videoHostView = ZBVideoHostView(frame: .zero)
+    private var liveClient: ZBMacLiveClient?
+    private var videoChannel: FlutterMethodChannel?
+    private var permChannel: FlutterMethodChannel?
+
+    override func awakeFromNib() {
+        let controller = FlutterViewController()
+        controller.backgroundColor = .clear
+        self.flutterVC = controller
+        RegisterGeneratedPlugins(registry: controller)
+
+        let container = ZBRootViewController(videoHostView: videoHostView, flutterVC: controller)
+        self.rootVC = container
+
+        let windowFrame = self.frame
+        self.contentViewController = container
+        self.setFrame(windowFrame, display: true)
+
+        // Keep the NSWindow itself opaque so macOS WindowServer NEVER passes mouse clicks
+        // through alpha=0 regions of `flutterView` (only `flutterView` is transparent inside).
+        self.isOpaque = true
         self.backgroundColor = NSColor.black
+        self.acceptsMouseMovedEvents = true
+        self.makeFirstResponder(controller.view)
 
         let channel = FlutterMethodChannel(
             name: "com.zerobound/live_video",
@@ -55,6 +91,16 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         self.videoChannel = channel
         channel.setMethodCallHandler { [weak self] call, result in
             self?.handleVideoCall(call, result: result)
+        }
+
+        // Zero-popup permission status & explicit user-initiated grant channel.
+        let permissions = FlutterMethodChannel(
+            name: "com.zerobound/permissions",
+            binaryMessenger: controller.engine.binaryMessenger
+        )
+        self.permChannel = permissions
+        permissions.setMethodCallHandler { [weak self] call, result in
+            self?.handlePermissionsCall(call, result: result)
         }
 
         self.delegate = self
@@ -68,6 +114,38 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         super.awakeFromNib()
     }
 
+    private func handlePermissionsCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        switch call.method {
+        case "getStatus":
+            // Strictly read-only preflight queries — NEVER pop up system modals automatically.
+            let screenOk = CGPreflightScreenCaptureAccess()
+            let axOk = AXIsProcessTrusted()
+            result([
+                "screenRecording": screenOk,
+                "accessibility": axOk,
+            ])
+
+        case "requestScreenRecording":
+            _ = CGRequestScreenCaptureAccess()
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+            result(CGPreflightScreenCaptureAccess())
+
+        case "requestAccessibility":
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            let trusted = AXIsProcessTrustedWithOptions(opts)
+            if !trusted,
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+            result(trusted)
+
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
     private func handleVideoCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         let args = call.arguments as? [String: Any] ?? [:]
         switch call.method {
@@ -75,7 +153,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let host = (args["host"] as? String) ?? "127.0.0.1"
             let port = UInt16((args["port"] as? Int) ?? 47990)
             let pin = (args["pin"] as? String) ?? "000000"
-            let width = Int32((args["width"] as? Int) ?? 1920)
+            let width = Int32((args["width"] as? Int) ?? 0)
             let fps = Int32((args["fps"] as? Int) ?? 60)
             let quality = Int32((args["quality"] as? Int) ?? 78)
             let fill = (args["fill"] as? Bool) ?? false
@@ -84,6 +162,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             videoHostView.setTopInset(topInset)
             videoHostView.setFillViewport(fill)
             videoHostView.isHidden = false
+            self.acceptsMouseMovedEvents = true
+            if let fv = self.flutterVC?.view {
+                self.makeFirstResponder(fv)
+            }
 
             liveClient?.stop()
             let client = ZBMacLiveClient(
@@ -104,6 +186,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             client.start(host: host, port: port, pin: pin, width: width, fps: fps, quality: quality) { ok, w, h, rttMs, errMsg in
                 DispatchQueue.main.async {
                     if ok {
+                        if let fv = self.flutterVC?.view {
+                            self.makeFirstResponder(fv)
+                        }
                         result(["ok": true, "width": w, "height": h, "rttMs": rttMs])
                     } else {
                         result(["ok": false, "error": errMsg ?? "连接失败"])
@@ -139,6 +224,17 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        self.acceptsMouseMovedEvents = true
+        if let fv = self.flutterVC?.view {
+            self.makeFirstResponder(fv)
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        videoChannel?.invokeMethod("onWindowBlur", arguments: nil)
+    }
+
     func windowWillClose(_ notification: Notification) {
         liveClient?.stop()
         liveClient = nil
@@ -167,6 +263,11 @@ private final class ZBVideoHostView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    // Never intercept pointer events; let FlutterView above handle 100% of UI & remote input.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        return nil
     }
 
     func setTopInset(_ inset: CGFloat) {
@@ -213,7 +314,8 @@ private final class ZBMacLiveClient {
     private let onClosed: (String?) -> Void
 
     private let ioQueue = DispatchQueue(label: "com.zerobound.liveclient.io", qos: .userInteractive)
-    private let sendLock = NSLock()
+    private let sendQueue = DispatchQueue(label: "com.zerobound.liveclient.send", qos: .userInteractive)
+    private let stateLock = NSLock()
     private var fd: Int32 = -1
     private var stopped = false
 
@@ -255,19 +357,30 @@ private final class ZBMacLiveClient {
                 completion(false, 0, 0, 0, "连接远端主机 \(host):\(port) 失败（请检查 IP 与防火墙）")
                 return
             }
+            self.stateLock.lock()
             self.fd = sock
+            self.stateLock.unlock()
 
             let pin6 = pin.count == 6 ? pin : "000000"
             var hello = Array("ZBH2\(pin6)".utf8)
-            guard self.writeAll(&hello, count: 10) else {
+            guard self.writeAllDirect(sock: sock, ptr: &hello, count: 10) else {
                 self.closeInternal(reason: "握手发送失败")
                 completion(false, 0, 0, 0, "握手发送失败")
                 return
             }
 
             var reply = [UInt8](repeating: 0, count: 8)
-            guard self.readExact(&reply, count: 8),
-                  reply[0] == 0x5A, reply[1] == 0x42, reply[2] == 0x4F, reply[3] == 0x4B else {
+            guard self.readExact(sock: sock, &reply, count: 8) else {
+                self.closeInternal(reason: "远端主机未响应握手")
+                completion(false, 0, 0, 0, "远端主机未响应握手")
+                return
+            }
+            if reply[0] == 0x5A, reply[1] == 0x42, reply[2] == 0x50, reply[3] == 0x4D {
+                self.closeInternal(reason: "远端 Mac 尚未授予「录屏与系统录音」权限")
+                completion(false, 0, 0, 0, "远端 Mac 尚未授予「录屏与系统录音」权限，请在 Mac 端 ZeroBound 主界面完成授权并重启")
+                return
+            }
+            guard reply[0] == 0x5A, reply[1] == 0x42, reply[2] == 0x4F, reply[3] == 0x4B else {
                 self.closeInternal(reason: "配对密码错误或主机拒绝连接")
                 completion(false, 0, 0, 0, "配对密码错误或主机拒绝连接")
                 return
@@ -278,50 +391,58 @@ private final class ZBMacLiveClient {
             self.remoteH = Int(UInt16(reply[6]) | (UInt16(reply[7]) << 8))
             self.windowStart = CFAbsoluteTimeGetCurrent()
 
-            // Follow host's native resolution by default unless caller explicitly requested smaller
+            // Clear recv timeout after handshake so static 0fps screens never time out.
+            var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
+
+            // Follow host's native resolution by default unless caller explicitly requested a width.
             let effectiveW = width > 0 ? width : Int32(self.remoteW)
             self.sendInput(kind: 5, a: effectiveW, b: fps)
             self.sendInput(kind: 6, a: quality, b: 0)
             self.sendInput(kind: 7, a: 0, b: 0) // Request immediate IDR keyframe
 
-            // Clear recv timeout after handshake so static 0fps screens never time out.
-            var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
-            setsockopt(self.fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-
             completion(true, self.remoteW, self.remoteH, self.rttMs, nil)
-            self.readLoop()
+            self.readLoop(sock: sock)
         }
     }
 
+    /// Asynchronously writes a 10-byte input/config packet on a dedicated high-priority serial
+    /// queue so AppKit main thread mouse/keyboard handlers NEVER block on TCP I/O.
     func sendInput(kind: UInt8, a: Int32, b: Int32) {
-        sendLock.lock()
-        defer { sendLock.unlock() }
-        guard fd >= 0 && !stopped else { return }
-        var aLe = a.littleEndian
-        var bLe = b.littleEndian
-        var pkt = [UInt8](repeating: 0, count: 10)
-        pkt[0] = 0x03
-        pkt[1] = kind
-        withUnsafeBytes(of: &aLe) { pkt.replaceSubrange(2..<6, with: $0) }
-        withUnsafeBytes(of: &bLe) { pkt.replaceSubrange(6..<10, with: $0) }
-        _ = writeAllLocked(&pkt, count: 10)
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let s = self.fd
+            let isStopped = self.stopped
+            self.stateLock.unlock()
+            guard s >= 0 && !isStopped else { return }
+
+            var aLe = a.littleEndian
+            var bLe = b.littleEndian
+            var pkt = [UInt8](repeating: 0, count: 10)
+            pkt[0] = 0x03
+            pkt[1] = kind
+            withUnsafeBytes(of: &aLe) { pkt.replaceSubrange(2..<6, with: $0) }
+            withUnsafeBytes(of: &bLe) { pkt.replaceSubrange(6..<10, with: $0) }
+            _ = self.writeAllDirect(sock: s, ptr: &pkt, count: 10)
+        }
     }
 
     func stop() {
         closeInternal(reason: nil)
     }
 
-    private func readLoop() {
+    private func readLoop(sock: Int32) {
         var hdr = [UInt8](repeating: 0, count: 13)
         var payloadBuf = [UInt8]()
-        while !stopped && readExact(&hdr, count: 13) {
+        while !isStopped() && readExact(sock: sock, &hdr, count: 13) {
             let ftype = hdr[0]
             let frameLen = Int(UInt32(littleEndian: hdr.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self) }))
             guard frameLen > 0 && frameLen <= 12 * 1024 * 1024 else { break }
             if payloadBuf.count < frameLen {
                 payloadBuf = [UInt8](repeating: 0, count: frameLen)
             }
-            guard readExact(&payloadBuf, count: frameLen) else { break }
+            guard readExact(sock: sock, &payloadBuf, count: frameLen) else { break }
 
             if ftype == 0x02 {
                 // Hardware H.264 Annex-B -> AVSampleBufferDisplayLayer zero-copy decode
@@ -360,9 +481,16 @@ private final class ZBMacLiveClient {
                 windowStart = now
             }
         }
-        if !stopped {
+        if !isStopped() {
             closeInternal(reason: "远端连接已断开")
         }
+    }
+
+    private func isStopped() -> Bool {
+        stateLock.lock()
+        let v = stopped
+        stateLock.unlock()
+        return v
     }
 
     private func enqueueAnnexBH264(_ data: Data) {
@@ -528,7 +656,6 @@ private final class ZBMacLiveClient {
         let sock = Darwin.socket(first.pointee.ai_family, first.pointee.ai_socktype, first.pointee.ai_protocol)
         guard sock >= 0 else { return -1 }
 
-        // Non-blocking connect with timeout
         let flags = fcntl(sock, F_GETFL, 0)
         _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
         let rc = Darwin.connect(sock, first.pointee.ai_addr, first.pointee.ai_addrlen)
@@ -562,12 +689,12 @@ private final class ZBMacLiveClient {
         return sock
     }
 
-    private func readExact(_ buf: inout [UInt8], count: Int) -> Bool {
+    private func readExact(sock: Int32, _ buf: inout [UInt8], count: Int) -> Bool {
         var offset = 0
         while offset < count {
             let n = buf.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return Darwin.recv(fd, base.advanced(by: offset), count - offset, 0)
+                return Darwin.recv(sock, base.advanced(by: offset), count - offset, 0)
             }
             if n <= 0 { return false }
             offset += n
@@ -575,16 +702,10 @@ private final class ZBMacLiveClient {
         return true
     }
 
-    private func writeAll(_ buf: inout [UInt8], count: Int) -> Bool {
-        sendLock.lock()
-        defer { sendLock.unlock() }
-        return writeAllLocked(&buf, count: count)
-    }
-
-    private func writeAllLocked(_ ptr: UnsafeRawPointer, count: Int) -> Bool {
+    private func writeAllDirect(sock: Int32, ptr: UnsafeRawPointer, count: Int) -> Bool {
         var offset = 0
         while offset < count {
-            let n = Darwin.send(fd, ptr.advanced(by: offset), count - offset, 0)
+            let n = Darwin.send(sock, ptr.advanced(by: offset), count - offset, 0)
             if n <= 0 { return false }
             offset += n
         }
@@ -592,15 +713,15 @@ private final class ZBMacLiveClient {
     }
 
     private func closeInternal(reason: String?) {
-        sendLock.lock()
+        stateLock.lock()
         if stopped {
-            sendLock.unlock()
+            stateLock.unlock()
             return
         }
         stopped = true
         let s = fd
         fd = -1
-        sendLock.unlock()
+        stateLock.unlock()
         if s >= 0 {
             Darwin.shutdown(s, SHUT_RDWR)
             Darwin.close(s)
