@@ -94,8 +94,11 @@ final class MacLiveHost: NSObject {
             var one: Int32 = 1
             setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var sndBuf: Int32 = 4 * 1024 * 1024
+            // Keep send buffer compact (512 KB) + DSCP EF (0xB8) to prevent Wi-Fi TCP bufferbloat
+            var sndBuf: Int32 = 512 * 1024
             setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+            var tos: Int32 = 0xB8
+            setsockopt(clientFd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
 
             let session = MacLiveSession(clientFd: clientFd) { [weak self] finished in
                 self?.removeSession(finished)
@@ -280,11 +283,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func targetBitrateBps() -> Int {
-        // Map qualityPct (35..95) -> 8 Mbps .. 48 Mbps for razor-sharp 1080p/2K/4K H.264
-        if qualityPct >= 90 { return 48_000_000 }
-        if qualityPct >= 80 { return 28_000_000 }
-        if qualityPct >= 65 { return 16_000_000 }
-        return 8_000_000
+        // Balanced low-latency LAN bitrates (6..32 Mbps) prevent Wi-Fi micro-burst bufferbloat.
+        if qualityPct >= 90 { return 32_000_000 }
+        if qualityPct >= 80 { return 20_000_000 }
+        if qualityPct >= 65 { return 12_000_000 }
+        return 6_000_000
     }
 
     private func buildStreamConfig(display: SCDisplay) -> SCStreamConfiguration {
@@ -297,7 +300,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.height = capH & ~1
         cfg.pixelFormat = useH264 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(targetFps, 144))))
-        cfg.queueDepth = 3
+        cfg.queueDepth = 2
         cfg.showsCursor = true
         return cfg
     }
@@ -395,10 +398,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        // CRITICAL: Baseline Profile emits `profile_idc=66, poc_type=2`, guaranteeing ZERO reorder
+        // frame buffering (0 ms decoder queue delay) in Windows MediaFoundation H.264 Decoder MFT!
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: targetBitrateBps() as CFNumber)
+        let bps = targetBitrateBps()
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+        let limitBytesPerSec = max(500_000, (bps / 8) * 3 / 2)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [limitBytesPerSec, 1] as CFArray)
         VTCompressionSessionPrepareToEncodeFrames(vt)
 
         vtSession = vt

@@ -197,6 +197,7 @@ class SessionController extends ChangeNotifier {
   WinNativeViewer? _winNativeViewer;
   Timer? _winViewerPollTimer;
   VoidCallback? _onNativeVideoClicked;
+  String _decodeEngineBadge = '';
   WinH264Decoder? _winH264Decoder;
   Socket? _liveSocket;
   StreamSubscription<Uint8List>? _liveSub;
@@ -253,6 +254,7 @@ class SessionController extends ChangeNotifier {
   ui.Image? get decodedFrame => _decodedFrame;
   bool get isNativeVideoActive => _nativeMacVideoActive || _winNativeViewer != null;
   bool get isWinNativeViewerActive => _winNativeViewer != null;
+  String get decodeEngineBadge => _decodeEngineBadge;
   set onNativeVideoClicked(VoidCallback? cb) => _onNativeVideoClicked = cb;
 
   void setWinPopoverHole({required bool open, int widthDip = 0, int heightDip = 0}) {
@@ -790,6 +792,7 @@ class SessionController extends ChangeNotifier {
         );
         if (res != null && res['ok'] == true) {
           _nativeMacVideoActive = true;
+          _decodeEngineBadge = 'VT硬解';
           _remoteScreenWidth = (res['width'] as num?)?.toInt() ?? 1920;
           _remoteScreenHeight = (res['height'] as num?)?.toInt() ?? 1080;
           _streamConfig = _streamConfig.copyWith(
@@ -849,6 +852,7 @@ class SessionController extends ChangeNotifier {
         }
         if (snap.state == 1 && !_disposed) {
           _winNativeViewer = nativeViewer;
+          _decodeEngineBadge = snap.decodeBadge;
           _remoteScreenWidth = snap.remoteWidth;
           _remoteScreenHeight = snap.remoteHeight;
           _streamConfig = _streamConfig.copyWith(
@@ -886,6 +890,7 @@ class SessionController extends ChangeNotifier {
     // 1B. Fallback TCP ZBH2 / ZBHI path (e.g. Linux / tests / missing DLL)
     _winH264Decoder?.dispose();
     _winH264Decoder = WinH264Decoder.tryOpen();
+    _decodeEngineBadge = _winH264Decoder != null ? 'CPU软解回退' : 'JPEG';
     final helloMagic = _winH264Decoder != null ? 'ZBH2' : 'ZBHI';
 
     final connectSw = Stopwatch()..start();
@@ -1171,11 +1176,14 @@ class SessionController extends ChangeNotifier {
         unawaited(disconnect());
         return;
       }
+      final nextBadge = snap.decodeBadge;
       final changed = snap.remoteWidth != _remoteScreenWidth ||
           snap.remoteHeight != _remoteScreenHeight ||
+          nextBadge != _decodeEngineBadge ||
           (snap.fps - _metrics.fps).abs() >= 0.5 ||
           (snap.bitrateKbps - _metrics.bitrateKbps).abs() >= 50;
       if (changed) {
+        _decodeEngineBadge = nextBadge;
         _remoteScreenWidth = snap.remoteWidth;
         _remoteScreenHeight = snap.remoteHeight;
         _liveRttMs = snap.rttMs > 0 ? snap.rttMs : _liveRttMs;
@@ -1183,7 +1191,7 @@ class SessionController extends ChangeNotifier {
           sessionId: _activeSessionId,
           linkBadge: _metrics.linkBadge,
           rttMs: _liveRttMs,
-          pipelineLatencyMs: _liveRttMs + 2.0,
+          pipelineLatencyMs: _liveRttMs + snap.decodeMs,
           fps: snap.fps,
           bitrateKbps: snap.bitrateKbps,
           packetLossPct: 0.0,

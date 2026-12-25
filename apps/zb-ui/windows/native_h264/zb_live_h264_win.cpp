@@ -924,12 +924,15 @@ struct ZbWinNativeViewer {
     std::atomic<bool> need_resize{false};
     std::atomic<bool> user_clicked_video{false};
 
-    // Live metrics polled lock-free by Dart UI every 250ms
+    // Live metrics polled lock-free by Dart UI every 80ms
     std::atomic<uint32_t> remote_w{1920};
     std::atomic<uint32_t> remote_h{1080};
     std::atomic<uint32_t> fps_x10{0};
     std::atomic<uint32_t> bitrate_kbps{0};
     std::atomic<uint32_t> rtt_x10{10};
+    // 0=init, 1=D3D11VA zero-copy GPU, 2=GPU NV12 upload
+    std::atomic<uint32_t> decode_mode{0};
+    std::atomic<uint32_t> decode_ms_x10{0};
 
     // Window handles (created on Flutter's UI thread)
     HWND parent_hwnd = nullptr;
@@ -1220,7 +1223,10 @@ struct ZbWinNativeViewer {
     }
 
     bool AttachToParentWindow() {
-        parent_hwnd = FindCurrentProcessMainHwnd();
+        for (int attempt = 0; attempt < 20 && !parent_hwnd; ++attempt) {
+            parent_hwnd = FindCurrentProcessMainHwnd();
+            if (!parent_hwnd) Sleep(25);
+        }
         if (!parent_hwnd) return false;
 
         WNDCLASSEXW wc{};
@@ -1412,7 +1418,7 @@ struct ZbWinNativeViewer {
         sc_h = nh;
     }
 
-    bool InitHardwareDecoder() {
+    bool InitHardwareDecoder(uint32_t init_w_hint, uint32_t init_h_hint, uint32_t init_fps_hint) {
         if (FAILED(CoCreateInstance(
                 CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER,
                 IID_PPV_ARGS(&dec_mft)))) {
@@ -1420,6 +1426,8 @@ struct ZbWinNativeViewer {
         }
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(dec_mft->GetAttributes(&attrs))) {
+            // Set BOTH MF_LOW_LATENCY and CODECAPI_AVLowLatencyMode so MFT flushes 0-delay output!
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             attrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
             UINT32 d3d11_aware = 0;
             if (dxgi_mgr &&
@@ -1431,11 +1439,26 @@ struct ZbWinNativeViewer {
                 dxva_active = SUCCEEDED(hr_mgr);
             }
         }
+        ComPtr<ICodecAPI> dec_api;
+        if (SUCCEEDED(dec_mft.As(&dec_api))) {
+            VARIANT v{};
+            v.vt = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            dec_api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+        }
 
         ComPtr<IMFMediaType> in_type;
         if (FAILED(MFCreateMediaType(&in_type))) return false;
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (init_w_hint > 0 && init_h_hint > 0) {
+            MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, init_w_hint, init_h_hint);
+            dec_w = init_w_hint;
+            dec_h = init_h_hint;
+            dec_stride = init_w_hint;
+        }
+        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, std::max(15u, init_fps_hint), 1);
         if (FAILED(dec_mft->SetInputType(0, in_type.Get(), 0))) return false;
 
         SelectDecoderNv12Output();
@@ -1550,6 +1573,7 @@ struct ZbWinNativeViewer {
                 if (SUCCEEDED(dxgi_buf->GetResource(IID_PPV_ARGS(&gpu_tex))) &&
                     SUCCEEDED(dxgi_buf->GetSubresourceIndex(&sub_idx))) {
                     if (PresentNv12Texture(gpu_tex.Get(), sub_idx, dec_w, dec_h)) {
+                        decode_mode.store(1, std::memory_order_relaxed);
                         return;
                     }
                     // GPU-to-GPU VRAM copy fallback if decoder texture array lacks VP input support
@@ -1559,6 +1583,7 @@ struct ZbWinNativeViewer {
                     if (upload_nv12) {
                         ctx->CopySubresourceRegion(upload_nv12.Get(), 0, 0, 0, 0, gpu_tex.Get(), sub_idx, nullptr);
                         if (PresentNv12Texture(upload_nv12.Get(), 0, dec_w, dec_h)) {
+                            decode_mode.store(1, std::memory_order_relaxed);
                             return;
                         }
                     }
@@ -1578,7 +1603,9 @@ struct ZbWinNativeViewer {
             EnsureUploadNv12Texture(dec_w, dec_h);
             if (upload_nv12) {
                 ctx->UpdateSubresource(upload_nv12.Get(), 0, nullptr, nv12_ptr, row_stride, 0);
-                PresentNv12Texture(upload_nv12.Get(), 0, dec_w, dec_h);
+                if (PresentNv12Texture(upload_nv12.Get(), 0, dec_w, dec_h)) {
+                    decode_mode.store(2, std::memory_order_relaxed);
+                }
             }
         }
         flat->Unlock();
@@ -1586,6 +1613,21 @@ struct ZbWinNativeViewer {
 
     bool DecodeAndPresentAnnexB(const uint8_t* data, uint32_t len) {
         if (!dec_mft || !data || len == 0) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        bool is_idr = false;
+        for (uint32_t i = 0; i + 4 < len; ++i) {
+            if (data[i] == 0 && data[i + 1] == 0) {
+                uint32_t sc = (data[i + 2] == 1) ? 3 : ((data[i + 2] == 0 && data[i + 3] == 1) ? 4 : 0);
+                if (sc > 0 && i + sc < len) {
+                    if ((data[i + sc] & 0x1F) == 5) {
+                        is_idr = true;
+                        break;
+                    }
+                    i += sc;
+                }
+            }
+        }
 
         ComPtr<IMFSample> in_sample;
         ComPtr<IMFMediaBuffer> in_buf;
@@ -1599,8 +1641,13 @@ struct ZbWinNativeViewer {
             in_buf->SetCurrentLength(len);
         }
         in_sample->AddBuffer(in_buf.Get());
+        const int64_t frame_dur = 10000000LL / std::max<int32_t>(15, init_fps);
         in_sample->SetSampleTime(dec_pts);
-        dec_pts += 166667;
+        in_sample->SetSampleDuration(frame_dur);
+        dec_pts += frame_dur;
+        if (is_idr) {
+            in_sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
+        }
 
         HRESULT hr = dec_mft->ProcessInput(0, in_sample.Get(), 0);
         if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return false;
@@ -1630,6 +1677,11 @@ struct ZbWinNativeViewer {
 
             PresentDecodedSample(odb.pSample);
             presented = true;
+            const double dec_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            decode_ms_x10.store(
+                static_cast<uint32_t>(std::lround(std::clamp(dec_ms, 0.1, 999.0) * 10.0)),
+                std::memory_order_relaxed);
 
             if (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) {
                 odb.pSample->Release();
@@ -1687,7 +1739,7 @@ struct ZbWinNativeViewer {
         ioctlsocket(s, FIONBIO, &nb);
         BOOL nodelay = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        int rcv_buf = 4 * 1024 * 1024;
+        int rcv_buf = 512 * 1024;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcv_buf), sizeof(rcv_buf));
         DWORD hs_timeout_ms = 4000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&hs_timeout_ms), sizeof(hs_timeout_ms));
@@ -1709,8 +1761,8 @@ struct ZbWinNativeViewer {
         EnsureMfStarted();
         EnsureWsaStarted();
 
-        if (!InitD3DAndSwapChain() || !InitHardwareDecoder()) {
-            SetError("初始化 Windows D3D11VA 硬件解码渲染器失败");
+        if (!InitD3DAndSwapChain()) {
+            SetError("初始化 Windows D3D11 渲染器失败");
             CoUninitialize();
             return;
         }
@@ -1772,8 +1824,20 @@ struct ZbWinNativeViewer {
         uint16_t rw = 1920, rh = 1080;
         std::memcpy(&rw, reply + 4, 2);
         std::memcpy(&rh, reply + 6, 2);
-        remote_w.store(rw > 0 ? rw : 1920, std::memory_order_relaxed);
-        remote_h.store(rh > 0 ? rh : 1080, std::memory_order_relaxed);
+        const uint32_t host_w = rw > 0 ? rw : 1920;
+        const uint32_t host_h = rh > 0 ? rh : 1080;
+        remote_w.store(host_w, std::memory_order_relaxed);
+        remote_h.store(host_h, std::memory_order_relaxed);
+
+        // Initialize D3D11VA hardware decoder AFTER handshake with exact host resolution & FPS!
+        if (!InitHardwareDecoder(host_w, host_h, static_cast<uint32_t>(std::max(15, init_fps)))) {
+            SetError("初始化 Windows D3D11VA 硬件解码器失败");
+            std::lock_guard<std::mutex> lk(send_mu);
+            closesocket(s);
+            sock = INVALID_SOCKET;
+            CoUninitialize();
+            return;
+        }
 
         // Clear recv timeout after handshake so static 0fps screens never time out.
         DWORD zero_to = 0;
@@ -2003,7 +2067,9 @@ __declspec(dllexport) int32_t zb_win_viewer_poll(
     uint32_t* out_rtt_x10,
     uint32_t* out_w,
     uint32_t* out_h,
-    int32_t* out_video_clicked) {
+    int32_t* out_video_clicked,
+    uint32_t* out_decode_mode,
+    uint32_t* out_decode_ms_x10) {
     if (!v) return 2;
     if (out_fps_x10) *out_fps_x10 = v->fps_x10.load(std::memory_order_relaxed);
     if (out_kbps) *out_kbps = v->bitrate_kbps.load(std::memory_order_relaxed);
@@ -2013,6 +2079,8 @@ __declspec(dllexport) int32_t zb_win_viewer_poll(
     if (out_video_clicked) {
         *out_video_clicked = v->user_clicked_video.exchange(false, std::memory_order_relaxed) ? 1 : 0;
     }
+    if (out_decode_mode) *out_decode_mode = v->decode_mode.load(std::memory_order_relaxed);
+    if (out_decode_ms_x10) *out_decode_ms_x10 = v->decode_ms_x10.load(std::memory_order_relaxed);
     return v->state.load(std::memory_order_acquire);
 }
 

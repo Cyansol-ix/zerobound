@@ -563,7 +563,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           ),
           const SizedBox(width: 12),
           Text(
-            '${metrics.fps.toStringAsFixed(0)} FPS · $bitrateMbps Mbps · RTT ${metrics.rttMs.toStringAsFixed(1)}ms · ${widget.controller.streamConfig.width}p / 画质 ${widget.controller.jpegQuality}%',
+            '${metrics.fps.toStringAsFixed(0)} FPS · $bitrateMbps Mbps · RTT ${metrics.rttMs.toStringAsFixed(1)}ms · ${widget.controller.streamConfig.width}p${widget.controller.decodeEngineBadge.isNotEmpty ? ' · ${widget.controller.decodeEngineBadge}' : ''}',
             style: const TextStyle(color: Color(0xFF4B5563), fontSize: 12),
           ),
           const Spacer(),

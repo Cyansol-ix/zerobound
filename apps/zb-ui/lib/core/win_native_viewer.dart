@@ -58,6 +58,8 @@ typedef _PollNative = ffi.Int32 Function(
   ffi.Pointer<ffi.Uint32>,
   ffi.Pointer<ffi.Uint32>,
   ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
 );
 typedef _PollDart = int Function(
   ffi.Pointer<ffi.Void>,
@@ -67,6 +69,8 @@ typedef _PollDart = int Function(
   ffi.Pointer<ffi.Uint32>,
   ffi.Pointer<ffi.Uint32>,
   ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
 );
 
 typedef _GetErrorNative = ffi.Int32 Function(
@@ -97,6 +101,8 @@ class WinViewerPollSnapshot {
     required this.remoteWidth,
     required this.remoteHeight,
     required this.videoClicked,
+    this.decodeMode = 0,
+    this.decodeMs = 0.0,
   });
 
   /// 0 = connecting, 1 = streaming, 2 = closed/error, 3 = remote permission missing
@@ -107,6 +113,15 @@ class WinViewerPollSnapshot {
   final int remoteWidth;
   final int remoteHeight;
   final bool videoClicked;
+  /// 0 = init, 1 = D3D11VA zero-copy GPU, 2 = GPU-NV12
+  final int decodeMode;
+  final double decodeMs;
+
+  String get decodeBadge {
+    if (decodeMode == 1) return 'D3D11VA ${decodeMs.toStringAsFixed(1)}ms';
+    if (decodeMode == 2) return 'GPU-NV12 ${decodeMs.toStringAsFixed(1)}ms';
+    return 'D3D11';
+  }
 }
 
 /// Zero-copy Windows D3D11VA hardware H.264 decoder + DXGI `FLIP_DISCARD` SwapChain viewer
@@ -222,7 +237,7 @@ class WinNativeViewer {
       freeFn(pinPtr.cast());
       if (handle == ffi.nullptr) return null;
 
-      final scratchU32 = mallocFn(5 * 4).cast<ffi.Uint32>();
+      final scratchU32 = mallocFn(7 * 4).cast<ffi.Uint32>();
       final scratchI32 = mallocFn(4).cast<ffi.Int32>();
       final errBuf = mallocFn(512).cast<ffi.Uint8>();
       if (scratchU32 == ffi.nullptr || scratchI32 == ffi.nullptr || errBuf == ffi.nullptr) {
@@ -298,6 +313,8 @@ class WinNativeViewer {
       _scratchU32 + 3,
       _scratchU32 + 4,
       _scratchI32,
+      _scratchU32 + 5,
+      _scratchU32 + 6,
     );
     return WinViewerPollSnapshot(
       state: state,
@@ -307,6 +324,8 @@ class WinNativeViewer {
       remoteWidth: _scratchU32[3] > 0 ? _scratchU32[3] : 1920,
       remoteHeight: _scratchU32[4] > 0 ? _scratchU32[4] : 1080,
       videoClicked: _scratchI32.value != 0,
+      decodeMode: _scratchU32[5],
+      decodeMs: _scratchU32[6] / 10.0,
     );
   }
 
