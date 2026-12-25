@@ -104,9 +104,18 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         }
 
         self.delegate = self
-        if ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1",
-           let name = ProcessInfo.processInfo.environment["ZB_VIEWER_NAME"], !name.isEmpty {
-            self.title = "ZeroBound · \(name)"
+        if ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1" {
+            // Unified UU-style single titlebar: traffic lights integrate cleanly inside our 34pt
+            // top bar (Fig 4) and slide away cleanly on fullscreen (Fig 3)!
+            self.styleMask.insert(.fullSizeContentView)
+            self.titlebarAppearsTransparent = true
+            self.titleVisibility = .hidden
+            self.isMovableByWindowBackground = false
+            if let name = ProcessInfo.processInfo.environment["ZB_VIEWER_NAME"], !name.isEmpty {
+                self.title = "ZeroBound · \(name)"
+            } else {
+                self.title = "ZeroBound"
+            }
         } else {
             self.title = "ZeroBound"
         }
@@ -154,10 +163,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let port = UInt16((args["port"] as? Int) ?? 47990)
             let pin = (args["pin"] as? String) ?? "000000"
             let width = Int32((args["width"] as? Int) ?? 0)
-            let fps = Int32((args["fps"] as? Int) ?? 60)
+            let fps = Int32((args["fps"] as? Int) ?? 120)
             let quality = Int32((args["quality"] as? Int) ?? 78)
             let fill = (args["fill"] as? Bool) ?? false
-            let topInset = CGFloat((args["topInset"] as? Double) ?? 38.0)
+            let topInset = CGFloat((args["topInset"] as? Double) ?? 34.0)
 
             videoHostView.setTopInset(topInset)
             videoHostView.setFillViewport(fill)
@@ -209,8 +218,29 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             result(nil)
 
         case "setTopInset":
-            let inset = CGFloat((args["topInset"] as? Double) ?? 38.0)
+            let inset = CGFloat((args["topInset"] as? Double) ?? 34.0)
             videoHostView.setTopInset(inset)
+            result(nil)
+
+        case "toggleFullScreen":
+            self.toggleFullScreen(nil)
+            result(self.styleMask.contains(.fullScreen))
+
+        case "setFullScreen":
+            let want = (args["fullScreen"] as? Bool) ?? false
+            let cur = self.styleMask.contains(.fullScreen)
+            if want != cur {
+                self.toggleFullScreen(nil)
+            }
+            result(want)
+
+        case "isFullScreen":
+            result(self.styleMask.contains(.fullScreen))
+
+        case "startWindowDrag":
+            if let ev = NSApp.currentEvent {
+                self.performDrag(with: ev)
+            }
             result(nil)
 
         case "stop":
@@ -222,6 +252,22 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         default:
             result(FlutterMethodNotImplemented)
         }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        self.acceptsMouseMovedEvents = true
+        if let fv = self.flutterVC?.view {
+            self.makeFirstResponder(fv)
+        }
+        videoChannel?.invokeMethod("onFullScreenChanged", arguments: ["fullScreen": true])
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        self.acceptsMouseMovedEvents = true
+        if let fv = self.flutterVC?.view {
+            self.makeFirstResponder(fv)
+        }
+        videoChannel?.invokeMethod("onFullScreenChanged", arguments: ["fullScreen": false])
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -242,11 +288,11 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 }
 
 /// Native macOS view holding `AVSampleBufferDisplayLayer` (zero-copy hardware H.264)
-/// positioned cleanly below the 38pt UU-style top control bar.
+/// positioned cleanly below the 34pt UU-style top control bar (or 0pt when auto-hidden/fullscreen).
 private final class ZBVideoHostView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
     let fallbackLayer = CALayer()
-    private var topInset: CGFloat = 38.0
+    private var topInset: CGFloat = 34.0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)

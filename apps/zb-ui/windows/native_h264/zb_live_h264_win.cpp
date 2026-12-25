@@ -35,7 +35,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <mutex>
 #include <set>
@@ -47,10 +49,65 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+struct ZbProcessPowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+};
+
+struct ThreadHiResTimer {
+    HANDLE handle = nullptr;
+    ThreadHiResTimer() {
+        constexpr DWORD kHighResFlag = 0x00000002;  // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        handle = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+        if (!handle) {
+            handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+    }
+    ~ThreadHiResTimer() {
+        if (handle) CloseHandle(handle);
+    }
+};
+
+void SleepMicrosecondsHiRes(int64_t wait_us) {
+    if (wait_us <= 0) return;
+    LARGE_INTEGER freq{}, start{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    const int64_t target_ticks = start.QuadPart + (wait_us * freq.QuadPart) / 1000000LL;
+
+    if (wait_us > 700) {
+        thread_local ThreadHiResTimer timer;
+        if (timer.handle) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -((wait_us - 450) * 10LL);
+            if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(timer.handle, 50);
+            }
+        }
+    }
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= target_ticks) break;
+        SwitchToThread();
+    }
+}
+
 std::once_flag g_mf_once;
 void EnsureMfStarted() {
     std::call_once(g_mf_once, []() {
-        // Drop Windows timer granularity from 15.6 ms -> 1.0 ms for jitter-free 60/120/144 FPS pacing!
+        // Critical on Windows 11: windowless host processes (`zb-agent.exe`) have timeBeginPeriod(1)
+        // ignored and throttled back to 15.625ms ticks (capping FPS at 32!) unless EcoQoS and
+        // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION are explicitly disabled.
+        using SetProcessInfoFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+        if (auto* fn = reinterpret_cast<SetProcessInfoFn>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"))) {
+            ZbProcessPowerThrottlingState ppts{};
+            ppts.Version = 1;
+            ppts.ControlMask = 0x1u | 0x4u;  // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION
+            ppts.StateMask = 0;              // Disable both throttles!
+            fn(GetCurrentProcess(), 4, &ppts, sizeof(ppts));
+        }
         timeBeginPeriod(1);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -730,6 +787,78 @@ struct ZbWinH264Enc {
         return true;
     }
 
+    void ApplyLowLatencyCodecApi(ComPtr<ICodecAPI>& api, bool async_hw) {
+        if (!api) return;
+        VARIANT v{};
+        v.vt = VT_BOOL;
+        v.boolVal = VARIANT_TRUE;
+        api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+
+        v.vt = VT_UI4;
+        v.ulVal = 0;
+        api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+
+        v.vt = VT_UI4;
+        v.ulVal = 0;
+        api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
+
+        v.vt = VT_UI4;
+        v.ulVal = eAVEncCommonRateControlMode_CBR;
+        api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+
+        v.vt = VT_UI4;
+        v.ulVal = bitrate_bps;
+        api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+        v.vt = VT_UI4;
+        v.ulVal = fps * 10;  // Lossless TCP: avoid 2s keyframe spikes on Wi-Fi!
+        api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+
+        if (!async_hw) {
+            v.vt = VT_UI4;
+            v.ulVal = 4;  // Cap CPU fallback threads <= 4 per AGENTS.md §4.1
+            api->SetValue(&CODECAPI_AVEncNumWorkerThreads, &v);
+        }
+    }
+
+    bool TrySetEncoderOutputType(ComPtr<IMFTransform>& candidate, uint32_t profile, bool with_bt709) {
+        ComPtr<IMFMediaType> out_type;
+        if (FAILED(MFCreateMediaType(&out_type))) return false;
+        out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
+        out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, profile);
+        if (with_bt709) {
+            out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+            out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        }
+        MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
+        MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        return SUCCEEDED(candidate->SetOutputType(0, out_type.Get(), 0));
+    }
+
+    bool TrySetEncoderInputType(ComPtr<IMFTransform>& candidate, bool with_bt709) {
+        ComPtr<IMFMediaType> in_type;
+        if (FAILED(MFCreateMediaType(&in_type))) return false;
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (with_bt709) {
+            in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+            in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        }
+        MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
+        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        return SUCCEEDED(candidate->SetInputType(0, in_type.Get(), 0));
+    }
+
     bool ConfigureMft(ComPtr<IMFTransform> candidate, bool async_hw) {
         bool accepted_dxgi = false;
         if (async_hw) {
@@ -745,63 +874,42 @@ struct ZbWinH264Enc {
         }
 
         ComPtr<ICodecAPI> api;
-        if (SUCCEEDED(candidate.As(&api))) {
-            VARIANT v{};
-            v.vt = VT_BOOL;
-            v.boolVal = VARIANT_TRUE;
-            api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+        candidate.As(&api);
+        ApplyLowLatencyCodecApi(api, async_hw);
 
-            v.vt = VT_UI4;
-            v.ulVal = 0;
-            api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+        // Resilient negotiation: many NVENC/AMF/QSV HW MFTs reject MF color attributes on
+        // SetOutputType/SetInputType even though our GPU VideoProcessor already emits accurate
+        // Studio-Range BT.709 NV12. Fall back cleanly so HW MFT NEVER downgrades to CPU SW!
+        bool out_ok =
+            TrySetEncoderOutputType(candidate, eAVEncH264VProfile_High, true) ||
+            TrySetEncoderOutputType(candidate, eAVEncH264VProfile_Main, true) ||
+            TrySetEncoderOutputType(candidate, eAVEncH264VProfile_High, false) ||
+            TrySetEncoderOutputType(candidate, eAVEncH264VProfile_Main, false) ||
+            TrySetEncoderOutputType(candidate, eAVEncH264VProfile_Base, false);
+        if (!out_ok) return false;
 
-            v.vt = VT_UI4;
-            v.ulVal = 0;
-            api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
-
-            v.vt = VT_UI4;
-            v.ulVal = eAVEncCommonRateControlMode_CBR;
-            api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
-
-            v.vt = VT_UI4;
-            v.ulVal = bitrate_bps;
-            api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-
-            v.vt = VT_UI4;
-            v.ulVal = fps * 10;  // Lossless TCP: avoid 2s keyframe spikes on Wi-Fi!
-            api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+        bool in_ok =
+            TrySetEncoderInputType(candidate, true) ||
+            TrySetEncoderInputType(candidate, false);
+        if (!in_ok) {
+            for (DWORD i = 0;; ++i) {
+                ComPtr<IMFMediaType> avail;
+                if (FAILED(candidate->GetInputAvailableType(0, i, &avail))) break;
+                GUID sub{};
+                if (SUCCEEDED(avail->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
+                    MFSetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
+                    MFSetAttributeRatio(avail.Get(), MF_MT_FRAME_RATE, fps, 1);
+                    if (SUCCEEDED(candidate->SetInputType(0, avail.Get(), 0))) {
+                        in_ok = true;
+                        break;
+                    }
+                }
+            }
         }
+        if (!in_ok) return false;
 
-        ComPtr<IMFMediaType> out_type;
-        if (FAILED(MFCreateMediaType(&out_type))) return false;
-        out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
-        out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-        // Explicitly tag BT.709 Studio Range (16..235) so macOS VideoToolbox never double-stretches colors!
-        out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
-        out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-        out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
-        out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
-        MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
-        MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        if (FAILED(candidate->SetOutputType(0, out_type.Get(), 0))) return false;
-
-        ComPtr<IMFMediaType> in_type;
-        if (FAILED(MFCreateMediaType(&in_type))) return false;
-        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
-        in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-        in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
-        in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
-        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
-        MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        if (FAILED(candidate->SetInputType(0, in_type.Get(), 0))) return false;
+        // Re-apply low-latency ICodecAPI after SetInputType (required by Intel QSV / NVENC MFT).
+        ApplyLowLatencyCodecApi(api, async_hw);
 
         if (FAILED(candidate->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return false;
         if (FAILED(candidate->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return false;
@@ -1120,9 +1228,11 @@ struct ZbWinH264Enc {
 
         if (is_async_hw && event_gen) {
             int32_t ready_out = PumpAsyncEventsNonBlocking(out_buf, out_cap);
-            if (pending_need_input == 0 && frames_in_flight == 0) {
-                for (int w = 0; w < 10 && pending_need_input == 0; ++w) {
-                    Sleep(1);
+            // Sub-millisecond wait (NEVER Sleep(1)!) so HW MFT accepts every captured frame cleanly.
+            if (pending_need_input == 0) {
+                const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+                while (pending_need_input == 0 && std::chrono::steady_clock::now() < wait_deadline) {
+                    SleepMicrosecondsHiRes(250);
                     int32_t o = PumpAsyncEventsNonBlocking(out_buf, out_cap);
                     if (o > 0) ready_out = o;
                 }
@@ -1135,13 +1245,13 @@ struct ZbWinH264Enc {
                 }
             }
             if (ready_out > 0) return ready_out;
-            for (int wait_ms = 0; wait_ms < 8; ++wait_ms) {
+            // Wait up to 6ms with sub-ms hi-res timer for HW encode completion (NVENC/QSV/AMF
+            // finishes in 1-2.5ms) so every captured frame emits immediately with zero FPS halving!
+            const auto out_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+            while (std::chrono::steady_clock::now() < out_deadline) {
                 int32_t out = PumpAsyncEventsNonBlocking(out_buf, out_cap);
                 if (out > 0) return out;
-                if (pending_need_input > 0 && frames_in_flight <= 1) {
-                    return 0;
-                }
-                Sleep(1);
+                SleepMicrosecondsHiRes(250);
             }
             return PumpAsyncEventsNonBlocking(out_buf, out_cap);
         }
@@ -1298,6 +1408,10 @@ struct ZbWinNativeViewer {
     std::atomic<bool> fill_viewport{false};
     std::atomic<bool> need_resize{false};
     std::atomic<bool> user_clicked_video{false};
+    std::atomic<bool> top_edge_hovered{false};
+    std::atomic<bool> corner_btn_clicked{false};
+    std::atomic<bool> is_fullscreen{false};
+    std::atomic<bool> stats_hud_visible{true};
 
     // Live metrics polled lock-free by Dart UI every 80ms
     std::atomic<uint32_t> remote_w{1920};
@@ -1308,15 +1422,21 @@ struct ZbWinNativeViewer {
     // 0=init, 1=D3D11VA zero-copy GPU, 2=GPU NV12 upload
     std::atomic<uint32_t> decode_mode{0};
     std::atomic<uint32_t> decode_ms_x10{0};
+    std::chrono::steady_clock::time_point session_start_tp = std::chrono::steady_clock::now();
 
     // Window handles (created on Flutter's UI thread)
     HWND parent_hwnd = nullptr;
     HWND video_hwnd = nullptr;
+    HWND corner_btn_hwnd = nullptr;
+    HWND stats_hwnd = nullptr;
     WNDPROC orig_parent_proc = nullptr;
-    int32_t top_inset_dip = 38;
+    int32_t top_inset_dip = 34;
     bool popover_open = false;
     int32_t popover_w_dip = 0;
     int32_t popover_h_dip = 0;
+    LONG saved_style = 0;
+    LONG saved_ex_style = 0;
+    WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
 
     // Network config
     std::string host;
@@ -1376,7 +1496,10 @@ struct ZbWinNativeViewer {
     std::thread worker;
 
     static constexpr const wchar_t* kVideoWndClass = L"ZeroBoundNativeVideoChildWnd";
+    static constexpr const wchar_t* kCornerBtnClass = L"ZeroBoundCornerControlBtn";
+    static constexpr const wchar_t* kStatsHudClass = L"ZeroBoundStatsOverlayHud";
     static constexpr const wchar_t* kParentProp = L"ZB_NATIVE_VIEWER_PTR";
+    static constexpr UINT kMsgRefreshStats = WM_APP + 11;
 
     void SetError(const std::string& msg, int32_t st = 2) {
         {
@@ -1386,9 +1509,60 @@ struct ZbWinNativeViewer {
         state.store(st, std::memory_order_release);
     }
 
-    int TopBarPx() const {
+    int DipToPx(int dip) const {
         UINT dpi = QueryWindowDpi(parent_hwnd);
-        return std::max(0, static_cast<int>(std::lround(top_inset_dip * (dpi / 96.0))));
+        return static_cast<int>(std::lround(dip * (dpi / 96.0)));
+    }
+
+    int TopBarPx() const {
+        return std::max(0, DipToPx(top_inset_dip));
+    }
+
+    void UpdateFloatingOverlays() {
+        if (!parent_hwnd) return;
+        RECT prc{};
+        GetClientRect(parent_hwnd, &prc);
+        const int cw = std::max(1, static_cast<int>(prc.right - prc.left));
+        const int ch = std::max(1, static_cast<int>(prc.bottom - prc.top));
+        const bool minimized = IsIconic(parent_hwnd) != FALSE;
+
+        // 1. Floating top-right corner "控制中心" icon pill (shown ONLY when top bar is hidden!)
+        if (corner_btn_hwnd) {
+            const bool show_corner = !minimized && top_inset_dip == 0 && state.load(std::memory_order_relaxed) == 1;
+            if (show_corner) {
+                const int bw = DipToPx(30);
+                const int bh = DipToPx(26);
+                const int margin_r = DipToPx(12);
+                const int margin_t = DipToPx(8);
+                const int bx = std::max(4, cw - bw - margin_r);
+                SetWindowPos(corner_btn_hwnd, HWND_TOP, bx, margin_t, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                HRGN rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, DipToPx(8), DipToPx(8));
+                SetWindowRgn(corner_btn_hwnd, rgn, TRUE);
+                InvalidateRect(corner_btn_hwnd, nullptr, FALSE);
+            } else {
+                ShowWindow(corner_btn_hwnd, SW_HIDE);
+            }
+        }
+
+        // 2. Bottom-right dark translucent monospace stats HUD (matches UU Remote Figs 3 & 4!)
+        if (stats_hwnd) {
+            const bool show_hud = !minimized &&
+                                  stats_hud_visible.load(std::memory_order_relaxed) &&
+                                  state.load(std::memory_order_relaxed) == 1;
+            if (show_hud) {
+                const int hw = DipToPx(122);
+                const int hh = DipToPx(106);
+                const int margin = DipToPx(10);
+                POINT br{std::max(0, cw - hw - margin), std::max(0, ch - hh - margin)};
+                ClientToScreen(parent_hwnd, &br);
+                SetWindowPos(stats_hwnd, HWND_TOP, br.x, br.y, hw, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                HRGN rgn = CreateRoundRectRgn(0, 0, hw + 1, hh + 1, DipToPx(6), DipToPx(6));
+                SetWindowRgn(stats_hwnd, rgn, TRUE);
+                InvalidateRect(stats_hwnd, nullptr, FALSE);
+            } else {
+                ShowWindow(stats_hwnd, SW_HIDE);
+            }
+        }
     }
 
     void UpdateVideoRectAndRegion() {
@@ -1401,10 +1575,60 @@ struct ZbWinNativeViewer {
         SetWindowPos(
             video_hwnd, HWND_TOP, 0, top_px, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        // Never punch rectangular holes into video_hwnd (eliminates black Flutter backdrop corners);
-        // Control Center uses a native Windows 11 cascading TrackPopupMenuEx floating above video!
         SetWindowRgn(video_hwnd, nullptr, TRUE);
         need_resize.store(true, std::memory_order_release);
+        UpdateFloatingOverlays();
+    }
+
+    void SetTopInset(int32_t inset_dip) {
+        const int32_t clamped = std::max(0, inset_dip);
+        if (top_inset_dip == clamped) {
+            UpdateFloatingOverlays();
+            return;
+        }
+        top_inset_dip = clamped;
+        UpdateVideoRectAndRegion();
+    }
+
+    void SetFullscreen(bool enable) {
+        if (!parent_hwnd) return;
+        const bool cur = is_fullscreen.load(std::memory_order_relaxed);
+        if (cur == enable) return;
+        if (enable) {
+            saved_style = GetWindowLongW(parent_hwnd, GWL_STYLE);
+            saved_ex_style = GetWindowLongW(parent_hwnd, GWL_EXSTYLE);
+            saved_placement.length = sizeof(WINDOWPLACEMENT);
+            GetWindowPlacement(parent_hwnd, &saved_placement);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            HMONITOR mon = MonitorFromWindow(parent_hwnd, MONITOR_DEFAULTTONEAREST);
+            if (GetMonitorInfoW(mon, &mi)) {
+                SetWindowLongW(parent_hwnd, GWL_STYLE, (saved_style & ~(WS_OVERLAPPEDWINDOW)) | WS_POPUP);
+                SetWindowPos(
+                    parent_hwnd, HWND_TOP,
+                    mi.rcMonitor.left, mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                is_fullscreen.store(true, std::memory_order_release);
+                UpdateVideoRectAndRegion();
+            }
+        } else {
+            if (saved_style != 0) {
+                SetWindowLongW(parent_hwnd, GWL_STYLE, saved_style);
+                SetWindowLongW(parent_hwnd, GWL_EXSTYLE, saved_ex_style);
+                SetWindowPlacement(parent_hwnd, &saved_placement);
+                SetWindowPos(
+                    parent_hwnd, nullptr, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            }
+            is_fullscreen.store(false, std::memory_order_release);
+            UpdateVideoRectAndRegion();
+        }
+    }
+
+    void SetStatsHudVisible(bool visible) {
+        stats_hud_visible.store(visible, std::memory_order_relaxed);
+        UpdateFloatingOverlays();
     }
 
     /// Displays a crisp native Windows 11 cascading popup menu directly below the "控制中心"
@@ -1417,7 +1641,10 @@ struct ZbWinNativeViewer {
         int32_t cur_fps,
         int32_t cur_q,
         bool fill_mode,
-        bool super_screen_on) {
+        bool super_screen_on,
+        bool fullscreen_on,
+        bool auto_hide_top_on,
+        bool stats_hud_on) {
         if (!parent_hwnd) return 0;
 
         HMENU root = CreatePopupMenu();
@@ -1459,9 +1686,12 @@ struct ZbWinNativeViewer {
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 60 ? MF_CHECKED : 0), 213, L"60 帧");
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 30 ? MF_CHECKED : 0), 214, L"30 帧");
 
-        // 4. 画面显示
+        // 4. 窗口与显示
         AppendMenuW(sub_scale, MF_STRING | (!fill_mode ? MF_CHECKED : 0), 301, L"适应窗口（保持比例，无裁剪）");
         AppendMenuW(sub_scale, MF_STRING | (fill_mode ? MF_CHECKED : 0), 302, L"铺满窗口（消除黑边）");
+        AppendMenuW(sub_scale, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_scale, MF_STRING | (auto_hide_top_on ? MF_CHECKED : 0), 311, L"自动上移隐藏顶部栏");
+        AppendMenuW(sub_scale, MF_STRING | (stats_hud_on ? MF_CHECKED : 0), 312, L"显示右下角性能浮窗");
 
         // 5. 快捷操作
         AppendMenuW(sub_tools, MF_STRING, 401, L"发送 Ctrl+Alt+Del (UAC)");
@@ -1472,17 +1702,17 @@ struct ZbWinNativeViewer {
                     super_screen_on ? L"超级屏 (虚拟显示器 · 已开启)" : L"超级屏 (虚拟显示器)");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_res), res_title.c_str());
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_qual), L"画质与帧率");
-        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_scale), L"画面显示");
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_scale), L"窗口与画面");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_tools), L"快捷操作");
         AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(root, MF_STRING, 310, fullscreen_on ? L"退出全屏" : L"进入全屏");
         AppendMenuW(root, MF_STRING, 600, L"退出远控");
 
         RECT prc{};
         GetClientRect(parent_hwnd, &prc);
-        UINT dpi = QueryWindowDpi(parent_hwnd);
         POINT pt{};
-        pt.x = std::max<LONG>(10, prc.right - static_cast<LONG>(std::lround(14 * (dpi / 96.0))));
-        pt.y = TopBarPx();
+        pt.x = std::max<LONG>(10, prc.right - DipToPx(12));
+        pt.y = top_inset_dip == 0 ? DipToPx(38) : TopBarPx();
         ClientToScreen(parent_hwnd, &pt);
 
         SetForegroundWindow(parent_hwnd);
@@ -1649,9 +1879,15 @@ struct ZbWinNativeViewer {
                     return TRUE;
                 }
                 break;
-            case WM_MOUSEMOVE:
-                self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), false);
+            case WM_MOUSEMOVE: {
+                const int mx = GET_X_LPARAM(lp);
+                const int my = GET_Y_LPARAM(lp);
+                if (self->top_inset_dip == 0 && my <= self->DipToPx(6)) {
+                    self->top_edge_hovered.store(true, std::memory_order_relaxed);
+                }
+                self->SendMouseMoveFromPoint(mx, my, false);
                 return 0;
+            }
             case WM_LBUTTONDOWN:
             case WM_RBUTTONDOWN:
             case WM_MBUTTONDOWN: {
@@ -1729,6 +1965,130 @@ struct ZbWinNativeViewer {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
+    static LRESULT CALLBACK CornerBtnWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_SETCURSOR:
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));  // IDC_HAND
+                return TRUE;
+            case WM_LBUTTONUP:
+                self->corner_btn_clicked.store(true, std::memory_order_release);
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH bg = CreateSolidBrush(RGB(236, 243, 252));
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg);
+                HPEN border = CreatePen(PS_SOLID, 1, RGB(180, 206, 240));
+                HGDIOBJ old_pen = SelectObject(hdc, border);
+                HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(border);
+
+                // Draw crisp 2-slider control-center icon matching UU Remote Fig 3!
+                const int w = rc.right - rc.left;
+                const int h = rc.bottom - rc.top;
+                HPEN line_pen = CreatePen(PS_SOLID, std::max(1, h / 14), RGB(40, 56, 78));
+                old_pen = SelectObject(hdc, line_pen);
+                const int lx = w / 4;
+                const int rx = w - lx;
+                const int y1 = h * 38 / 100;
+                const int y2 = h * 64 / 100;
+                MoveToEx(hdc, lx, y1, nullptr);
+                LineTo(hdc, rx, y1);
+                MoveToEx(hdc, lx, y2, nullptr);
+                LineTo(hdc, rx, y2);
+                const int r = std::max(2, h / 9);
+                HBRUSH knob = CreateSolidBrush(RGB(22, 119, 255));
+                old_brush = SelectObject(hdc, knob);
+                Ellipse(hdc, lx + (rx - lx) * 65 / 100 - r, y1 - r, lx + (rx - lx) * 65 / 100 + r, y1 + r);
+                Ellipse(hdc, lx + (rx - lx) * 35 / 100 - r, y2 - r, lx + (rx - lx) * 35 / 100 + r, y2 + r);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(knob);
+                DeleteObject(line_pen);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    static LRESULT CALLBACK StatsHudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case kMsgRefreshStats:
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH bg = CreateSolidBrush(RGB(30, 35, 44));
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg);
+
+                const auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - self->session_start_tp).count();
+                const int hh = static_cast<int>((elapsed_s / 3600) % 100);
+                const int mm = static_cast<int>((elapsed_s / 60) % 60);
+                const int ss = static_cast<int>(elapsed_s % 60);
+                const double fps = self->fps_x10.load(std::memory_order_relaxed) / 10.0;
+                const double mbps = self->bitrate_kbps.load(std::memory_order_relaxed) / 1000.0;
+                const double rtt = self->rtt_x10.load(std::memory_order_relaxed) / 10.0;
+                const double dec = self->decode_ms_x10.load(std::memory_order_relaxed) / 10.0;
+                const uint32_t rh = self->remote_h.load(std::memory_order_relaxed);
+                const uint32_t dm = self->decode_mode.load(std::memory_order_relaxed);
+
+                wchar_t lines[256]{};
+                swprintf_s(
+                    lines,
+                    L"%02d:%02d:%02d\nLAN 直连\n%.0f fps\n%.1f Mbps\n%.1f ms / %.1fms\n%uP · %s",
+                    hh, mm, ss,
+                    fps, mbps, rtt, dec,
+                    rh > 0 ? rh : 1080u,
+                    dm == 1 ? L"D3D11VA" : L"GPU");
+
+                const int font_h = -self->DipToPx(11);
+                HFONT font = CreateFontW(
+                    font_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+                HGDIOBJ old_font = SelectObject(hdc, font);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, RGB(236, 242, 248));
+                RECT trc = rc;
+                const int pad = self->DipToPx(7);
+                trc.left += pad;
+                trc.top += pad - 1;
+                trc.right -= pad;
+                trc.bottom -= pad;
+                DrawTextW(hdc, lines, -1, &trc, DT_LEFT | DT_TOP | DT_NOPREFIX);
+                SelectObject(hdc, old_font);
+                DeleteObject(font);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
     static LRESULT CALLBACK ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetPropW(hwnd, kParentProp));
         WNDPROC orig = self ? self->orig_parent_proc : nullptr;
@@ -1736,6 +2096,8 @@ struct ZbWinNativeViewer {
         if (self) {
             if (msg == WM_SIZE || msg == WM_DPICHANGED) {
                 self->UpdateVideoRectAndRegion();
+            } else if (msg == WM_MOVE) {
+                self->UpdateFloatingOverlays();
             } else if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) {
                 self->ReleaseAllHeld();
             }
@@ -1760,6 +2122,23 @@ struct ZbWinNativeViewer {
         wc.lpszClassName = kVideoWndClass;
         RegisterClassExW(&wc);
 
+        WNDCLASSEXW cwc{};
+        cwc.cbSize = sizeof(cwc);
+        cwc.style = CS_HREDRAW | CS_VREDRAW;
+        cwc.lpfnWndProc = CornerBtnWndProc;
+        cwc.hInstance = GetModuleHandleW(nullptr);
+        cwc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
+        cwc.lpszClassName = kCornerBtnClass;
+        RegisterClassExW(&cwc);
+
+        WNDCLASSEXW swc{};
+        swc.cbSize = sizeof(swc);
+        swc.style = CS_HREDRAW | CS_VREDRAW;
+        swc.lpfnWndProc = StatsHudWndProc;
+        swc.hInstance = GetModuleHandleW(nullptr);
+        swc.lpszClassName = kStatsHudClass;
+        RegisterClassExW(&swc);
+
         RECT prc{};
         GetClientRect(parent_hwnd, &prc);
         const int top_px = TopBarPx();
@@ -1773,6 +2152,26 @@ struct ZbWinNativeViewer {
             parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!video_hwnd) return false;
 
+        corner_btn_hwnd = CreateWindowExW(
+            0, kCornerBtnClass, L"",
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0, 0, 30, 26,
+            parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (corner_btn_hwnd) {
+            SetWindowLongPtrW(corner_btn_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        }
+
+        stats_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kStatsHudClass, L"",
+            WS_POPUP,
+            0, 0, 122, 106,
+            parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (stats_hwnd) {
+            SetWindowLongPtrW(stats_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            SetLayeredWindowAttributes(stats_hwnd, 0, 198, LWA_ALPHA);
+        }
+
         EnumChildWindows(parent_hwnd, EnsureChildClipSiblingsProc, 0);
         SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         SetPropW(parent_hwnd, kParentProp, this);
@@ -1783,16 +2182,30 @@ struct ZbWinNativeViewer {
 
     void ShowVideoChild() {
         if (!video_hwnd) return;
+        session_start_tp = std::chrono::steady_clock::now();
         UpdateVideoRectAndRegion();
         ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
         SetFocus(video_hwnd);
     }
 
     void DetachFromParentWindow() {
+        if (is_fullscreen.load(std::memory_order_relaxed)) {
+            SetFullscreen(false);
+        }
         if (parent_hwnd && orig_parent_proc) {
             SetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_parent_proc));
             RemovePropW(parent_hwnd, kParentProp);
             orig_parent_proc = nullptr;
+        }
+        if (stats_hwnd) {
+            SetWindowLongPtrW(stats_hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(stats_hwnd);
+            stats_hwnd = nullptr;
+        }
+        if (corner_btn_hwnd) {
+            SetWindowLongPtrW(corner_btn_hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(corner_btn_hwnd);
+            corner_btn_hwnd = nullptr;
         }
         if (video_hwnd) {
             SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, 0);
@@ -2413,6 +2826,9 @@ struct ZbWinNativeViewer {
                 const uint32_t kbps = static_cast<uint32_t>(std::lround((bytes_in_win * 8.0) / (dt * 1000.0)));
                 fps_x10.store(fx10, std::memory_order_relaxed);
                 bitrate_kbps.store(kbps, std::memory_order_relaxed);
+                if (stats_hwnd && stats_hud_visible.load(std::memory_order_relaxed)) {
+                    PostMessageW(stats_hwnd, kMsgRefreshStats, 0, 0);
+                }
                 frames_in_win = 0;
                 bytes_in_win = 0;
                 win_start = now;
@@ -2531,6 +2947,10 @@ __declspec(dllexport) void zb_win_h264_enc_set_bitrate(ZbWinH264Enc* enc, uint32
     }
 }
 
+__declspec(dllexport) void zb_win_h264_enc_pace_us(int64_t wait_us) {
+    SleepMicrosecondsHiRes(wait_us);
+}
+
 __declspec(dllexport) void zb_win_h264_enc_destroy(ZbWinH264Enc* enc) {
     delete enc;
 }
@@ -2601,10 +3021,47 @@ __declspec(dllexport) int32_t zb_win_viewer_open_menu(
     int32_t cur_fps,
     int32_t cur_q,
     int32_t fill_mode,
-    int32_t super_screen_on) {
+    int32_t super_screen_on,
+    int32_t fullscreen_on,
+    int32_t auto_hide_top_on,
+    int32_t stats_hud_on) {
     if (!v) return 0;
     return v->OpenNativeControlMenu(
-        cur_w, cur_h, rem_w, rem_h, cur_fps, cur_q, fill_mode != 0, super_screen_on != 0);
+        cur_w, cur_h, rem_w, rem_h, cur_fps, cur_q,
+        fill_mode != 0, super_screen_on != 0,
+        fullscreen_on != 0, auto_hide_top_on != 0, stats_hud_on != 0);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_top_inset(ZbWinNativeViewer* v, int32_t top_inset_dip) {
+    if (!v) return;
+    v->SetTopInset(top_inset_dip);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_fullscreen(ZbWinNativeViewer* v, int32_t fullscreen) {
+    if (!v) return;
+    v->SetFullscreen(fullscreen != 0);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_stats_hud(ZbWinNativeViewer* v, int32_t visible) {
+    if (!v) return;
+    v->SetStatsHudVisible(visible != 0);
+}
+
+__declspec(dllexport) void zb_win_viewer_poll_ui_events(
+    ZbWinNativeViewer* v,
+    int32_t* out_top_edge,
+    int32_t* out_corner_clicked,
+    int32_t* out_is_fullscreen) {
+    if (!v) return;
+    if (out_top_edge) {
+        *out_top_edge = v->top_edge_hovered.exchange(false, std::memory_order_relaxed) ? 1 : 0;
+    }
+    if (out_corner_clicked) {
+        *out_corner_clicked = v->corner_btn_clicked.exchange(false, std::memory_order_acquire) ? 1 : 0;
+    }
+    if (out_is_fullscreen) {
+        *out_is_fullscreen = v->is_fullscreen.load(std::memory_order_relaxed) ? 1 : 0;
+    }
 }
 
 __declspec(dllexport) void zb_win_viewer_show(ZbWinNativeViewer* v) {

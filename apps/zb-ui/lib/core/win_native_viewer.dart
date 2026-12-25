@@ -94,6 +94,9 @@ typedef _OpenMenuNative = ffi.Int32 Function(
   ffi.Int32,
   ffi.Int32,
   ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
 );
 typedef _OpenMenuDart = int Function(
   ffi.Pointer<ffi.Void>,
@@ -105,6 +108,31 @@ typedef _OpenMenuDart = int Function(
   int,
   int,
   int,
+  int,
+  int,
+  int,
+);
+
+typedef _SetTopInsetNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
+typedef _SetTopInsetDart = void Function(ffi.Pointer<ffi.Void>, int);
+
+typedef _SetFullscreenNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
+typedef _SetFullscreenDart = void Function(ffi.Pointer<ffi.Void>, int);
+
+typedef _SetStatsHudNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
+typedef _SetStatsHudDart = void Function(ffi.Pointer<ffi.Void>, int);
+
+typedef _PollUiEventsNative = ffi.Void Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+);
+typedef _PollUiEventsDart = void Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
 );
 
 typedef _SuperAvailNative = ffi.Int32 Function();
@@ -129,6 +157,9 @@ class WinViewerPollSnapshot {
     required this.videoClicked,
     this.decodeMode = 0,
     this.decodeMs = 0.0,
+    this.topEdgeHovered = false,
+    this.cornerBtnClicked = false,
+    this.isFullscreen = false,
   });
 
   /// 0 = connecting, 1 = streaming, 2 = closed/error, 3 = remote permission missing
@@ -142,6 +173,9 @@ class WinViewerPollSnapshot {
   /// 0 = init, 1 = D3D11VA zero-copy GPU, 2 = GPU-NV12
   final int decodeMode;
   final double decodeMs;
+  final bool topEdgeHovered;
+  final bool cornerBtnClicked;
+  final bool isFullscreen;
 
   String get decodeBadge {
     if (decodeMode == 1) return 'D3D11VA ${decodeMs.toStringAsFixed(1)}ms';
@@ -162,6 +196,10 @@ class WinNativeViewer {
     required _PollDart pollFn,
     required _GetErrorDart getErrorFn,
     required _OpenMenuDart openMenuFn,
+    required _SetTopInsetDart setTopInsetFn,
+    required _SetFullscreenDart setFullscreenFn,
+    required _SetStatsHudDart setStatsHudFn,
+    required _PollUiEventsDart pollUiEventsFn,
     required _DestroyDart destroyFn,
     required _FreeDart freeFn,
     required ffi.Pointer<ffi.Void> handle,
@@ -176,6 +214,10 @@ class WinNativeViewer {
         _pollFn = pollFn,
         _getErrorFn = getErrorFn,
         _openMenuFn = openMenuFn,
+        _setTopInsetFn = setTopInsetFn,
+        _setFullscreenFn = setFullscreenFn,
+        _setStatsHudFn = setStatsHudFn,
+        _pollUiEventsFn = pollUiEventsFn,
         _destroyFn = destroyFn,
         _freeFn = freeFn,
         _handle = handle,
@@ -191,6 +233,10 @@ class WinNativeViewer {
   final _PollDart _pollFn;
   final _GetErrorDart _getErrorFn;
   final _OpenMenuDart _openMenuFn;
+  final _SetTopInsetDart _setTopInsetFn;
+  final _SetFullscreenDart _setFullscreenFn;
+  final _SetStatsHudDart _setStatsHudFn;
+  final _PollUiEventsDart _pollUiEventsFn;
   final _DestroyDart _destroyFn;
   final _FreeDart _freeFn;
 
@@ -218,7 +264,7 @@ class WinNativeViewer {
     required int fps,
     required int quality,
     required bool fillViewport,
-    int topInsetDip = 38,
+    int topInsetDip = 34,
   }) {
     if (!Platform.isWindows) return null;
     try {
@@ -244,6 +290,14 @@ class WinNativeViewer {
           lib.lookupFunction<_GetErrorNative, _GetErrorDart>('zb_win_viewer_get_error');
       final openMenuFn =
           lib.lookupFunction<_OpenMenuNative, _OpenMenuDart>('zb_win_viewer_open_menu');
+      final setTopInsetFn =
+          lib.lookupFunction<_SetTopInsetNative, _SetTopInsetDart>('zb_win_viewer_set_top_inset');
+      final setFullscreenFn =
+          lib.lookupFunction<_SetFullscreenNative, _SetFullscreenDart>('zb_win_viewer_set_fullscreen');
+      final setStatsHudFn =
+          lib.lookupFunction<_SetStatsHudNative, _SetStatsHudDart>('zb_win_viewer_set_stats_hud');
+      final pollUiEventsFn =
+          lib.lookupFunction<_PollUiEventsNative, _PollUiEventsDart>('zb_win_viewer_poll_ui_events');
       final destroyFn = lib.lookupFunction<_DestroyNative, _DestroyDart>('zb_win_viewer_destroy');
 
       final hostPtr = _allocCString(mallocFn, host);
@@ -269,7 +323,7 @@ class WinNativeViewer {
       if (handle == ffi.nullptr) return null;
 
       final scratchU32 = mallocFn(7 * 4).cast<ffi.Uint32>();
-      final scratchI32 = mallocFn(4).cast<ffi.Int32>();
+      final scratchI32 = mallocFn(4 * 4).cast<ffi.Int32>();
       final errBuf = mallocFn(512).cast<ffi.Uint8>();
       if (scratchU32 == ffi.nullptr || scratchI32 == ffi.nullptr || errBuf == ffi.nullptr) {
         if (scratchU32 != ffi.nullptr) freeFn(scratchU32.cast());
@@ -288,6 +342,10 @@ class WinNativeViewer {
         pollFn: pollFn,
         getErrorFn: getErrorFn,
         openMenuFn: openMenuFn,
+        setTopInsetFn: setTopInsetFn,
+        setFullscreenFn: setFullscreenFn,
+        setStatsHudFn: setStatsHudFn,
+        pollUiEventsFn: pollUiEventsFn,
         destroyFn: destroyFn,
         freeFn: freeFn,
         handle: handle,
@@ -348,6 +406,12 @@ class WinNativeViewer {
       _scratchU32 + 5,
       _scratchU32 + 6,
     );
+    _pollUiEventsFn(
+      _handle,
+      _scratchI32 + 1,
+      _scratchI32 + 2,
+      _scratchI32 + 3,
+    );
     return WinViewerPollSnapshot(
       state: state,
       fps: _scratchU32[0] / 10.0,
@@ -355,10 +419,28 @@ class WinNativeViewer {
       rttMs: _scratchU32[2] / 10.0,
       remoteWidth: _scratchU32[3] > 0 ? _scratchU32[3] : 1920,
       remoteHeight: _scratchU32[4] > 0 ? _scratchU32[4] : 1080,
-      videoClicked: _scratchI32.value != 0,
+      videoClicked: _scratchI32[0] != 0,
       decodeMode: _scratchU32[5],
       decodeMs: _scratchU32[6] / 10.0,
+      topEdgeHovered: _scratchI32[1] != 0,
+      cornerBtnClicked: _scratchI32[2] != 0,
+      isFullscreen: _scratchI32[3] != 0,
     );
+  }
+
+  void setTopInset(int topInsetDip) {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _setTopInsetFn(_handle, topInsetDip);
+  }
+
+  void setFullscreen(bool fullscreen) {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _setFullscreenFn(_handle, fullscreen ? 1 : 0);
+  }
+
+  void setStatsHudVisible(bool visible) {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _setStatsHudFn(_handle, visible ? 1 : 0);
   }
 
   int openNativeMenu({
@@ -370,6 +452,9 @@ class WinNativeViewer {
     required int curQuality,
     required bool fillViewport,
     required bool superScreenEnabled,
+    required bool isFullscreen,
+    required bool autoHideTopBar,
+    required bool statsHudVisible,
   }) {
     if (_disposed || _handle == ffi.nullptr) return 0;
     return _openMenuFn(
@@ -382,6 +467,9 @@ class WinNativeViewer {
       curQuality,
       fillViewport ? 1 : 0,
       superScreenEnabled ? 1 : 0,
+      isFullscreen ? 1 : 0,
+      autoHideTopBar ? 1 : 0,
+      statsHudVisible ? 1 : 0,
     );
   }
 

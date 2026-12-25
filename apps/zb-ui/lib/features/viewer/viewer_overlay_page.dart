@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
+import 'dart:ui' show FontFeature;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -133,12 +134,24 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     ),
   ];
 
+  static const double _topBarHeight = 34.0;
+
   bool _toolbarExpanded = false;
   bool _displayMenuExpanded = false;
-  String? _activeControlSubmenu; // 'display' | 'quality' | 'safety' | 'peripherals'
+  String? _activeControlSubmenu; // 'super' | 'display' | 'quality' | 'scale' | 'safety'
   int _selectedDisplayIndex = 0;
   String? _uacStatusNotice;
   Timer? _noticeTimer;
+
+  bool _topBarRevealed = true;
+  bool _hoveringTopBar = false;
+  bool _lastIsFullscreen = false;
+  bool _lastAutoHide = false;
+  double _appliedTopInset = _topBarHeight;
+  Timer? _autoHideTimer;
+  final DateTime _sessionStartedAt = DateTime.now();
+  Timer? _elapsedTimer;
+  String _elapsedLabel = '00:00:00';
 
   final Map<int, Offset> _activePointers = <int, Offset>{};
   final Map<String, Offset> _stickOffsets = <String, Offset>{};
@@ -148,6 +161,14 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   final Set<String> _pressedControlIds = <String>{};
   final Set<String> _toggledControlIds = <String>{};
 
+  bool get _isAutoHideActive =>
+      widget.controller.isFullscreen || widget.controller.autoHideTopBar;
+
+  bool get _isMacUnifiedTitlebar =>
+      Platform.isMacOS &&
+      Platform.environment['ZB_VIEWER_MODE'] == '1' &&
+      !widget.controller.isFullscreen;
+
   @override
   void initState() {
     super.initState();
@@ -156,11 +177,105 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     if (widget.controller.streamConfig.useVirtualMonitor) {
       _selectedDisplayIndex = 3;
     }
+    _lastIsFullscreen = widget.controller.isFullscreen;
+    _lastAutoHide = widget.controller.autoHideTopBar;
+    _topBarRevealed = !_isAutoHideActive;
+
+    widget.controller.addListener(_onControllerUpdated);
     widget.controller.onNativeVideoClicked = () {
       if (mounted && _toolbarExpanded) {
         _setControlCenterState(expanded: false, submenu: null);
       }
     };
+    widget.controller.onWinTopEdgeHover = () {
+      if (mounted && _isAutoHideActive && !_topBarRevealed) {
+        _revealTopBar();
+      }
+    };
+    widget.controller.onWinCornerMenuRequested = () {
+      if (mounted && widget.controller.isWinNativeViewerActive) {
+        _openWindowsNativeControlMenu();
+      }
+    };
+
+    _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final d = DateTime.now().difference(_sessionStartedAt);
+      final hh = (d.inHours % 100).toString().padLeft(2, '0');
+      final mm = (d.inMinutes % 60).toString().padLeft(2, '0');
+      final ss = (d.inSeconds % 60).toString().padLeft(2, '0');
+      setState(() => _elapsedLabel = '$hh:$mm:$ss');
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncNativeTopInset(force: true);
+    });
+  }
+
+  void _onControllerUpdated() {
+    if (!mounted) return;
+    final ctrl = widget.controller;
+    final fsChanged = ctrl.isFullscreen != _lastIsFullscreen;
+    final ahChanged = ctrl.autoHideTopBar != _lastAutoHide;
+    if (!fsChanged && !ahChanged) return;
+
+    _lastIsFullscreen = ctrl.isFullscreen;
+    _lastAutoHide = ctrl.autoHideTopBar;
+
+    if (ctrl.isFullscreen) {
+      // Entering fullscreen: immediately hide top bar to match UU Remote Fig 3!
+      _autoHideTimer?.cancel();
+      setState(() {
+        _topBarRevealed = false;
+        _toolbarExpanded = false;
+        _activeControlSubmenu = null;
+      });
+    } else if (!ctrl.autoHideTopBar) {
+      // Returning to windowed mode: show slim unified Fig 4 bar cleanly!
+      _autoHideTimer?.cancel();
+      setState(() => _topBarRevealed = true);
+    } else {
+      _scheduleAutoHide();
+    }
+    _syncNativeTopInset(force: true);
+  }
+
+  void _syncNativeTopInset({bool force = false}) {
+    final ctrl = widget.controller;
+    final double targetInset;
+    if (ctrl.isWinNativeViewerActive) {
+      // On Windows, native SwapChain sits over Flutter: give 34dp when bar is visible, 0 when hidden.
+      targetInset = (_isAutoHideActive && !_topBarRevealed) ? 0.0 : _topBarHeight;
+    } else {
+      // On macOS, Flutter floats transparently over AVSampleBufferDisplayLayer:
+      // in fullscreen/auto-hide, keep inset=0 so bar slides over video with ZERO resize jump!
+      targetInset = _isAutoHideActive ? 0.0 : _topBarHeight;
+    }
+    if (force || (targetInset - _appliedTopInset).abs() > 0.1) {
+      _appliedTopInset = targetInset;
+      ctrl.setNativeTopInset(targetInset);
+    }
+  }
+
+  void _revealTopBar() {
+    _autoHideTimer?.cancel();
+    if (!_topBarRevealed) {
+      setState(() => _topBarRevealed = true);
+      _syncNativeTopInset();
+    }
+    if (_isAutoHideActive && !_hoveringTopBar && !_toolbarExpanded) {
+      _scheduleAutoHide();
+    }
+  }
+
+  void _scheduleAutoHide() {
+    _autoHideTimer?.cancel();
+    if (!_isAutoHideActive) return;
+    _autoHideTimer = Timer(const Duration(milliseconds: 2200), () {
+      if (!mounted || !_isAutoHideActive || _hoveringTopBar || _toolbarExpanded) return;
+      setState(() => _topBarRevealed = false);
+      _syncNativeTopInset();
+    });
   }
 
   void _setControlCenterState({required bool expanded, String? submenu}) {
@@ -168,6 +283,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       _toolbarExpanded = expanded;
       _activeControlSubmenu = expanded ? submenu : null;
     });
+    if (!expanded && _isAutoHideActive && !_hoveringTopBar) {
+      _scheduleAutoHide();
+    } else if (expanded) {
+      _autoHideTimer?.cancel();
+    }
   }
 
   void _openWindowsNativeControlMenu() {
@@ -215,6 +335,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ctrl.setFillViewport(false);
       case 302:
         ctrl.setFillViewport(true);
+      case 310:
+        unawaited(ctrl.toggleFullscreen());
+      case 311:
+        ctrl.setAutoHideTopBar(!ctrl.autoHideTopBar);
+      case 312:
+        ctrl.setShowStatsHud(!ctrl.showStatsHud);
       case 401:
         _triggerUacSasPenetration();
       case 402:
@@ -228,8 +354,13 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerUpdated);
     widget.controller.onNativeVideoClicked = null;
+    widget.controller.onWinTopEdgeHover = null;
+    widget.controller.onWinCornerMenuRequested = null;
     widget.controller.setWinPopoverHole(open: false);
+    _autoHideTimer?.cancel();
+    _elapsedTimer?.cancel();
     _noticeTimer?.cancel();
     _activePointers.clear();
     _stickOffsets.clear();
@@ -438,6 +569,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         final metrics = ctrl.metrics;
         final profile = ctrl.activeHudProfile;
         final isMigrating = ctrl.lifecycle == SessionLifecycleState.migrating;
+        final autoHide = _isAutoHideActive;
+        final double videoTopPadding =
+            ctrl.isWinNativeViewerActive
+                ? ((autoHide && !_topBarRevealed) ? 0.0 : _topBarHeight)
+                : (autoHide ? 0.0 : _topBarHeight);
 
         return Scaffold(
           // MANDATORY: alpha = 0 transparent surface exposing native GPU video layer underneath.
@@ -445,14 +581,13 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           body: Focus(
             autofocus: true,
             onKeyEvent: _handleKeyEvent,
-            child: Column(
+            child: Stack(
+              fit: StackFit.expand,
               children: <Widget>[
-                // UU Remote-style Top Bar placed ABOVE the remote desktop (never occludes screen).
-                SafeArea(
-                  bottom: false,
-                  child: _buildUuTopControlBar(metrics, isMigrating),
-                ),
-                Expanded(
+                // 1. Video Viewport & Remote Pointer Layer (sits at top=34 in pinned windowed mode,
+                //    top=0 in fullscreen / auto-hide mode so remote screen fills 100% with 0px jump!).
+                Positioned.fill(
+                  top: videoTopPadding,
                   child: LayoutBuilder(
                     builder: (BuildContext context, BoxConstraints constraints) {
                       final viewport = Size(constraints.maxWidth, constraints.maxHeight);
@@ -460,7 +595,6 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       return Stack(
                         fit: StackFit.expand,
                         children: <Widget>[
-                          // Native macOS zero-copy AVSampleBufferDisplayLayer sits underneath (alpha = 0).
                           if (ctrl.isNativeVideoActive)
                             const Positioned.fill(
                               child: ColoredBox(color: Colors.transparent),
@@ -524,37 +658,94 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                                 profile.globalOpacity,
                               ),
                             ),
-
-                          // Floating Banners & Cascading "控制中心" Popover below Top Bar
-                          Positioned(
-                            top: 8,
-                            left: 12,
-                            right: 12,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: <Widget>[
-                                if (isMigrating) ...<Widget>[
-                                  _buildMigrationProtectionBanner(),
-                                  const SizedBox(height: 6),
-                                ],
-                                if (ctrl.privacyScreenEnabled) ...<Widget>[
-                                  _buildPrivacyWatchdogBadge(),
-                                  const SizedBox(height: 6),
-                                ],
-                                if (_uacStatusNotice != null) ...<Widget>[
-                                  _buildUacStatusNoticeBanner(_uacStatusNotice!),
-                                  const SizedBox(height: 6),
-                                ],
-                                if (_toolbarExpanded) _buildUuControlCenterPopover(),
-                              ],
-                            ),
-                          ),
                         ],
                       );
                     },
                   ),
                 ),
+
+                // 2. Top-edge hover sensor (when auto-hidden on macOS/fallback, moving cursor to
+                //    top 6px smoothly slides the slim top bar down without shifting the video).
+                if (autoHide && !_topBarRevealed && !ctrl.isWinNativeViewerActive)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 52,
+                    height: 6,
+                    child: MouseRegion(
+                      opaque: false,
+                      onEnter: (_) => _revealTopBar(),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+
+                // 3. Auto-hiding UU Remote Top Control Bar (Windowed = Fig 4; Fullscreen slides up!)
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  top: (!autoHide || _topBarRevealed) ? 0 : -(_topBarHeight + 4),
+                  left: 0,
+                  right: 0,
+                  height: _topBarHeight,
+                  child: MouseRegion(
+                    onEnter: (_) {
+                      _hoveringTopBar = true;
+                      _autoHideTimer?.cancel();
+                    },
+                    onExit: (_) {
+                      _hoveringTopBar = false;
+                      if (_isAutoHideActive && !_toolbarExpanded) {
+                        _scheduleAutoHide();
+                      }
+                    },
+                    child: _buildUuTopControlBar(metrics, isMigrating),
+                  ),
+                ),
+
+                // 4. Fullscreen / Auto-Hidden Top-Right Floating "控制中心" Icon Pill (Fig 3!)
+                if (autoHide && !_topBarRevealed && !ctrl.isWinNativeViewerActive)
+                  Positioned(
+                    top: 8,
+                    right: 12,
+                    child: _buildCornerControlPill(),
+                  ),
+
+                // 5. Floating Banners & Cascading Light-Blue UU "控制中心" Popover
+                Positioned(
+                  top: (!autoHide || _topBarRevealed) ? (_topBarHeight + 6) : 40,
+                  left: 12,
+                  right: 12,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      if (isMigrating) ...<Widget>[
+                        _buildMigrationProtectionBanner(),
+                        const SizedBox(height: 6),
+                      ],
+                      if (ctrl.privacyScreenEnabled) ...<Widget>[
+                        _buildPrivacyWatchdogBadge(),
+                        const SizedBox(height: 6),
+                      ],
+                      if (_uacStatusNotice != null) ...<Widget>[
+                        _buildUacStatusNoticeBanner(_uacStatusNotice!),
+                        const SizedBox(height: 6),
+                      ],
+                      if (_toolbarExpanded) _buildUuControlCenterPopover(),
+                    ],
+                  ),
+                ),
+
+                // 6. Compact Dark Translucent Bottom-Right Stats HUD (matches UU Figs 3 & 4!)
+                //    (Windows renders an identical native WS_EX_LAYERED HUD above D3D11 SwapChain.)
+                if (ctrl.showStatsHud && !ctrl.isWinNativeViewerActive)
+                  Positioned(
+                    right: 10,
+                    bottom: 10,
+                    child: IgnorePointer(
+                      child: _buildBottomRightStatsHud(metrics),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -563,57 +754,143 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     );
   }
 
+  /// Crisp 34px UU Remote windowed top bar (Fig 4): ONLY hostname + active screen pill +
+  /// green signal bars + elapsed timer on the left, and clean "控制中心" on the right.
   Widget _buildUuTopControlBar(ZbSessionMetrics metrics, bool isMigrating) {
+    final ctrl = widget.controller;
+    final cfg = ctrl.streamConfig;
     final badgeColor = _badgeColor(metrics.linkBadge);
-    final bitrateMbps = (metrics.bitrateKbps / 1000.0).toStringAsFixed(1);
+    final screenTag = ctrl.superScreenEnabled
+        ? (cfg.width >= 3800
+            ? '超级屏 4K'
+            : (cfg.width == 3440 ? '带鱼超级屏' : '超级屏 2K'))
+        : '物理屏';
+
     return Container(
-      height: 38,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
+      height: _topBarHeight,
+      padding: EdgeInsets.only(left: _isMacUnifiedTitlebar ? 74 : 12, right: 10),
       decoration: const BoxDecoration(
-        color: Color(0xECF3F6FA),
-        border: Border(bottom: BorderSide(color: Color(0xFFDCE3EC))),
+        color: Color(0xF2EEF2F7),
+        border: Border(bottom: BorderSide(color: Color(0xFFD6DFEA))),
       ),
       child: Row(
         children: <Widget>[
           if (widget.remoteHostName != null && widget.remoteHostName!.isNotEmpty) ...<Widget>[
             Text(
               widget.remoteHostName!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
-                color: Color(0xFF0F172A),
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
+                color: Color(0xFF1E293B),
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
           ],
           Container(
-            width: 8,
-            height: 8,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
             decoration: BoxDecoration(
-              color: isMigrating ? Colors.amber : badgeColor,
-              shape: BoxShape.circle,
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color: ctrl.superScreenEnabled
+                    ? const Color(0xFF93C5FD)
+                    : const Color(0xFFD5DFEC),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  ctrl.superScreenEnabled
+                      ? Icons.auto_awesome_mosaic_outlined
+                      : Icons.desktop_windows_outlined,
+                  size: 12,
+                  color: ctrl.superScreenEnabled
+                      ? const Color(0xFF1677FF)
+                      : const Color(0xFF475569),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  screenTag,
+                  style: TextStyle(
+                    color: ctrl.superScreenEnabled
+                        ? const Color(0xFF1677FF)
+                        : const Color(0xFF1E293B),
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 10),
+          Icon(
+            Icons.signal_cellular_alt_rounded,
+            size: 14,
+            color: isMigrating ? Colors.amber : badgeColor,
+          ),
+          const SizedBox(width: 4),
           Text(
-            isMigrating ? '0-RTT 迁移中' : metrics.linkBadge.label,
+            _elapsedLabel,
             style: const TextStyle(
-              color: Color(0xFF1F2937),
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
+              color: Color(0xFF475569),
+              fontSize: 11.5,
+              fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
             ),
           ),
-          const SizedBox(width: 12),
-          Text(
-            '${metrics.fps.toStringAsFixed(0)} FPS · $bitrateMbps Mbps · RTT ${metrics.rttMs.toStringAsFixed(1)}ms · ${widget.controller.streamConfig.width}p${widget.controller.decodeEngineBadge.isNotEmpty ? ' · ${widget.controller.decodeEngineBadge}' : ''}',
-            style: const TextStyle(color: Color(0xFF4B5563), fontSize: 12),
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onPanStart: (_) => ctrl.startMacWindowDrag(),
+              onDoubleTap: () => unawaited(ctrl.toggleFullscreen()),
+              child: const SizedBox.expand(),
+            ),
           ),
-          const Spacer(),
-          Material(
-            color: _toolbarExpanded ? const Color(0xFFDCE8FA) : const Color(0xFFE2E8F0),
-            borderRadius: BorderRadius.circular(16),
+          Tooltip(
+            message: ctrl.autoHideTopBar ? '固定顶部栏' : '自动上移隐藏顶部栏',
             child: InkWell(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => ctrl.setAutoHideTopBar(!ctrl.autoHideTopBar),
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(
+                  ctrl.autoHideTopBar
+                      ? Icons.push_pin_outlined
+                      : Icons.vertical_align_top_rounded,
+                  size: 14,
+                  color: ctrl.autoHideTopBar
+                      ? const Color(0xFF1677FF)
+                      : const Color(0xFF64748B),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
+          Tooltip(
+            message: ctrl.isFullscreen ? '退出全屏' : '进入全屏',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => unawaited(ctrl.toggleFullscreen()),
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(
+                  ctrl.isFullscreen
+                      ? Icons.fullscreen_exit_rounded
+                      : Icons.fullscreen_rounded,
+                  size: 15,
+                  color: const Color(0xFF475569),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Material(
+            color: _toolbarExpanded ? const Color(0xFFDCE8FA) : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
               onTap: () {
                 if (widget.controller.isWinNativeViewerActive) {
                   _openWindowsNativeControlMenu();
@@ -625,18 +902,18 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 );
               },
               child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    Icon(Icons.tune_rounded, size: 14, color: Color(0xFF1F2937)),
-                    SizedBox(width: 6),
+                    Icon(Icons.tune_rounded, size: 14, color: Color(0xFF334155)),
+                    SizedBox(width: 5),
                     Text(
                       '控制中心',
                       style: TextStyle(
-                        color: Color(0xFF111827),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF1E293B),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ],
@@ -645,6 +922,74 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Minimal top-right corner icon pill matching UU Remote Fullscreen (Fig 3).
+  Widget _buildCornerControlPill() {
+    return Material(
+      color: _toolbarExpanded ? const Color(0xF5DCEBFE) : const Color(0xE8F1F6FC),
+      borderRadius: BorderRadius.circular(8),
+      elevation: 3,
+      shadowColor: const Color(0x38000000),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: () {
+          _setControlCenterState(
+            expanded: !_toolbarExpanded,
+            submenu: null,
+          );
+        },
+        child: Container(
+          width: 30,
+          height: 26,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFFBBD6FA)),
+          ),
+          child: const Icon(
+            Icons.tune_rounded,
+            size: 15,
+            color: Color(0xFF1E293B),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Compact bottom-right dark translucent monospace telemetry box (matches UU Figs 3 & 4).
+  Widget _buildBottomRightStatsHud(ZbSessionMetrics metrics) {
+    final ctrl = widget.controller;
+    final bitrateMbps = (metrics.bitrateKbps / 1000.0).toStringAsFixed(1);
+    final resH = ctrl.remoteScreenHeight > 0 ? ctrl.remoteScreenHeight : ctrl.streamConfig.height;
+    final engine = ctrl.decodeEngineBadge.isNotEmpty ? ' · ${ctrl.decodeEngineBadge}' : '';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xBF1E232B),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: DefaultTextStyle(
+        style: const TextStyle(
+          color: Color(0xF0EDF2F7),
+          fontSize: 10.5,
+          height: 1.32,
+          fontFamily: 'Menlo',
+          fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(_elapsedLabel),
+            Text(metrics.linkBadge.label),
+            Text('${metrics.fps.toStringAsFixed(0)} fps'),
+            Text('$bitrateMbps Mbps'),
+            Text('${metrics.rttMs.toStringAsFixed(1)} ms'),
+            Text('${resH}P$engine'),
+          ],
+        ),
       ),
     );
   }
@@ -701,7 +1046,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               ),
               _buildUuMenuRow(
                 icon: Icons.aspect_ratio_rounded,
-                label: '画面显示',
+                label: '窗口与画面',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'scale',
                 onTap: () => _setControlCenterState(expanded: true, submenu: 'scale'),
@@ -714,6 +1059,16 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 onTap: () => _setControlCenterState(expanded: true, submenu: 'safety'),
               ),
               const Divider(height: 10, color: Color(0xFFC7DCFA)),
+              _buildUuMenuRow(
+                icon: ctrl.isFullscreen
+                    ? Icons.fullscreen_exit_rounded
+                    : Icons.fullscreen_rounded,
+                label: ctrl.isFullscreen ? '退出全屏' : '进入全屏',
+                onTap: () {
+                  _setControlCenterState(expanded: false, submenu: null);
+                  unawaited(ctrl.toggleFullscreen());
+                },
+              ),
               _buildUuMenuRow(
                 icon: Icons.logout_rounded,
                 label: '退出远控',
@@ -844,6 +1199,17 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               label: '铺满窗口（消除黑边）',
               checked: ctrl.fillViewport,
               onTap: () => ctrl.setFillViewport(true),
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            _buildUuCheckRow(
+              label: '自动上移隐藏顶部栏',
+              checked: ctrl.autoHideTopBar,
+              onTap: () => ctrl.setAutoHideTopBar(!ctrl.autoHideTopBar),
+            ),
+            _buildUuCheckRow(
+              label: '显示右下角性能浮窗',
+              checked: ctrl.showStatsHud,
+              onTap: () => ctrl.setShowStatsHud(!ctrl.showStatsHud),
             ),
           ] else if (submenu == 'safety') ...<Widget>[
             _buildUuMenuRow(

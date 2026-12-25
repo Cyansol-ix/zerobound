@@ -42,7 +42,7 @@ class _ViewerLaunchArgs {
         pin: env['ZB_VIEWER_PIN'],
         width: int.tryParse(env['ZB_VIEWER_WIDTH'] ?? '') ?? 1920,
         height: int.tryParse(env['ZB_VIEWER_HEIGHT'] ?? '') ?? 1080,
-        fps: int.tryParse(env['ZB_VIEWER_FPS'] ?? '') ?? 60,
+        fps: int.tryParse(env['ZB_VIEWER_FPS'] ?? '') ?? 120,
         quality: int.tryParse(env['ZB_VIEWER_QUALITY'] ?? '') ?? 78,
         fillViewport: env['ZB_VIEWER_FILL'] == '1',
       );
@@ -54,7 +54,7 @@ class _ViewerLaunchArgs {
     String? pin;
     int width = 1920;
     int height = 1080;
-    int fps = 60;
+    int fps = 120;
     int quality = 78;
     bool fill = false;
     for (final arg in args) {

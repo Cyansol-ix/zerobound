@@ -1211,6 +1211,7 @@ mod platform {
     type EncGetRectFn = unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32, *mut u32, *mut u32);
     type EncStepFn = unsafe extern "C" fn(*mut c_void, u32, i32, *mut u8, u32) -> i32;
     type EncSetBitrateFn = unsafe extern "C" fn(*mut c_void, u32);
+    type EncPaceUsFn = unsafe extern "C" fn(i64);
     type EncDestroyFn = unsafe extern "C" fn(*mut c_void);
 
     fn quality_to_bitrate_bps(q: u32) -> u32 {
@@ -1239,7 +1240,7 @@ mod platform {
     ) -> Option<std::thread::JoinHandle<()>> {
         // Dynamically load zb_live_h264.dll on demand (zero eager GPU DLL imports during standby).
         // SAFETY: Standard Win32 LoadLibraryA/GetProcAddress for our bundled DLL next to zb-agent.exe.
-        let (create_ex_fn, get_rect_fn, step_fn, set_br_fn, destroy_fn) = unsafe {
+        let (create_ex_fn, get_rect_fn, step_fn, set_br_fn, pace_us_fn, destroy_fn) = unsafe {
             let hmod = LoadLibraryA(c"zb_live_h264.dll".as_ptr().cast::<u8>());
             if hmod.is_null() {
                 return None;
@@ -1248,6 +1249,7 @@ mod platform {
             let p_rect = GetProcAddress(hmod, c"zb_win_h264_enc_get_capture_rect".as_ptr().cast::<u8>());
             let p_step = GetProcAddress(hmod, c"zb_win_h264_enc_step".as_ptr().cast::<u8>());
             let p_br = GetProcAddress(hmod, c"zb_win_h264_enc_set_bitrate".as_ptr().cast::<u8>());
+            let p_pace = GetProcAddress(hmod, c"zb_win_h264_enc_pace_us".as_ptr().cast::<u8>());
             let p_destroy = GetProcAddress(hmod, c"zb_win_h264_enc_destroy".as_ptr().cast::<u8>());
             if p_create.is_null()
                 || p_rect.is_null()
@@ -1257,11 +1259,17 @@ mod platform {
             {
                 return None;
             }
+            let pace_opt: Option<EncPaceUsFn> = if p_pace.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, EncPaceUsFn>(p_pace))
+            };
             (
                 std::mem::transmute::<*const c_void, EncCreateExFn>(p_create),
                 std::mem::transmute::<*const c_void, EncGetRectFn>(p_rect),
                 std::mem::transmute::<*const c_void, EncStepFn>(p_step),
                 std::mem::transmute::<*const c_void, EncSetBitrateFn>(p_br),
+                pace_opt,
                 std::mem::transmute::<*const c_void, EncDestroyFn>(p_destroy),
             )
         };
@@ -1375,13 +1383,28 @@ mod platform {
                         }
                         let target_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
                         if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
-                            std::thread::sleep(remaining);
+                            let rem_us = remaining.as_micros().min(50_000) as i64;
+                            if let Some(pace_fn) = pace_us_fn {
+                                // SAFETY: High-resolution waitable timer avoids Win11 15.6ms Sleep stall.
+                                unsafe {
+                                    pace_fn(rem_us);
+                                }
+                            } else {
+                                std::thread::sleep(remaining);
+                            }
                         }
                     } else if n < 0 {
                         std::thread::sleep(Duration::from_millis(10));
-                    } else if frame_start.elapsed() < Duration::from_millis(1) {
-                        // Brief yield when async HW MFT needs another input frame or screen is idle.
-                        std::thread::sleep(Duration::from_millis(1));
+                    } else if frame_start.elapsed() < Duration::from_micros(500) {
+                        // Sub-millisecond yield when screen is idle (never quantize to 15.6ms!).
+                        if let Some(pace_fn) = pace_us_fn {
+                            // SAFETY: High-resolution 500us waitable timer yield.
+                            unsafe {
+                                pace_fn(500);
+                            }
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                 }
 

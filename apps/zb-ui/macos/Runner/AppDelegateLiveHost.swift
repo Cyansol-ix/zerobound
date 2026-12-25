@@ -143,9 +143,12 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let ctxLock = NSLock()
 
     private let eventSource: CGEventSource?
+    private let streamLock = NSLock()
 
     private var stream: SCStream?
     private var activeDisplay: SCDisplay?
+    private var streamStarted = false
+    private var pendingConfigUpdate = false
     private var vtSession: VTCompressionSession?
     private var vtWidth: Int32 = 0
     private var vtHeight: Int32 = 0
@@ -156,7 +159,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayWidth: Int = 1920
     private var displayHeight: Int = 1080
     private var targetMaxWidth: Int = 1920
-    private var targetFps: Int = 60
+    private var targetFps: Int = 120
     private var qualityPct: Int = 78
     private var closed = false
     private let startTime = CFAbsoluteTimeGetCurrent()
@@ -164,6 +167,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // Mouse & modifier state
     private var lastX: CGFloat = 0
     private var lastY: CGFloat = 0
+    private var hasSentFirstMove = false
     private var leftDown = false
     private var rightDown = false
     private var middleDown = false
@@ -177,9 +181,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         self.fd = clientFd
         self.onClosed = onClosed
         let src = CGEventSource(stateID: .hidSystemState)
-        // Critical: disable macOS's default 0.25s post-warp event suppression so clicks immediately
-        // following cursor moves are NEVER swallowed!
+        // Critical: disable macOS's default 0.25s post-event suppression so clicks immediately
+        // following cursor moves are NEVER swallowed, and permit local/remote events cleanly!
         src?.localEventsSuppressionInterval = 0.0
+        src?.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateSuppressionInterval
+        )
+        src?.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateRemoteMouseDrag
+        )
         self.eventSource = src
         if let dev = MTLCreateSystemDefaultDevice() {
             self.ciContexts = [
@@ -324,20 +336,36 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func attachAndStartStream(display: SCDisplay) {
         guard !closed else { return }
+        streamLock.lock()
         activeDisplay = display
+        streamStarted = false
+        streamLock.unlock()
+
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let cfg = buildStreamConfig(display: display)
         let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
         do {
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            streamLock.lock()
+            self.stream = scStream
+            streamLock.unlock()
             scStream.startCapture { [weak self] err in
+                guard let self = self else { return }
                 if err != nil {
                     // Cached display may have changed (monitor plugged/unplugged); invalidate cache.
                     MacLiveHost.shared.setCachedDisplay(nil)
-                    self?.closeSession()
+                    self.closeSession()
+                    return
+                }
+                self.streamLock.lock()
+                self.streamStarted = true
+                let needApply = self.pendingConfigUpdate
+                self.pendingConfigUpdate = false
+                self.streamLock.unlock()
+                if needApply {
+                    self.applyStreamConfiguration()
                 }
             }
-            self.stream = scStream
         } catch {
             MacLiveHost.shared.setCachedDisplay(nil)
             closeSession()
@@ -360,9 +388,20 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func applyStreamConfiguration() {
-        guard let scStream = stream, let display = activeDisplay else { return }
-        let cfg = buildStreamConfig(display: display)
-        scStream.updateConfiguration(cfg) { _ in }
+        streamLock.lock()
+        let started = streamStarted
+        let scStream = stream
+        let display = activeDisplay
+        if !started {
+            pendingConfigUpdate = true
+            streamLock.unlock()
+            return
+        }
+        streamLock.unlock()
+
+        guard let sc = scStream, let disp = display else { return }
+        let cfg = buildStreamConfig(display: disp)
+        sc.updateConfiguration(cfg) { _ in }
         vtLock.lock()
         if let vt = vtSession {
             VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
@@ -580,7 +619,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Wakes macOS HID & cursor presentation state (equivalent to physically touching the Mac
-    /// mouse) so remote mouse clicks & movement work immediately upon connecting.
+    /// mouse) so remote mouse clicks & movement work immediately upon connecting without ever
+    /// calling CGWarpMouseCursorPosition (which triggers HID suppression & fails to unhide).
     private func wakeMacHidSystem(force: Bool) {
         let now = CFAbsoluteTimeGetCurrent()
         if !force && (now - lastHidWakeTime) < 10.0 {
@@ -601,28 +641,43 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
         CGDisplayShowCursor(CGMainDisplayID())
         if force {
-            let pt = CGPoint(x: lastX, y: lastY)
-            CGWarpMouseCursorPosition(pt)
-            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                ev.setIntegerValueField(.mouseEventDeltaX, value: 1)
-                ev.setIntegerValueField(.mouseEventDeltaY, value: 0)
-                ev.post(tap: .cghidEventTap)
-                ev.post(tap: .cgSessionEventTap)
+            if let curPt = CGEvent(source: nil)?.location {
+                lastX = curPt.x
+                lastY = curPt.y
+            }
+            let pt1 = CGPoint(x: min(displayBounds.maxX - 1, lastX + 1), y: lastY)
+            let pt0 = CGPoint(x: lastX, y: lastY)
+            if let ev1 = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt1, mouseButton: .left) {
+                ev1.setIntegerValueField(.mouseEventDeltaX, value: 1)
+                ev1.setIntegerValueField(.mouseEventDeltaY, value: 0)
+                ev1.post(tap: .cghidEventTap)
+            }
+            if let ev0 = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt0, mouseButton: .left) {
+                ev0.setIntegerValueField(.mouseEventDeltaX, value: -1)
+                ev0.setIntegerValueField(.mouseEventDeltaY, value: 0)
+                ev0.post(tap: .cghidEventTap)
             }
         }
     }
 
     private func injectInput(kind: UInt8, a: Int32, b: Int32) {
         wakeMacHidSystem(force: false)
-        let tap = CGEventTapLocation.cgSessionEventTap
+        // CRITICAL: Always post to `.cghidEventTap` (NOT `.cgSessionEventTap`) so macOS
+        // WindowServer's HID cursor/hover/focus layer wakes & unhides immediately on frame 0
+        // without requiring a physical mouse touch on the Mac!
+        let tap = CGEventTapLocation.cghidEventTap
         switch kind {
         case 1: // MOUSE_ABS
             let normX = CGFloat(min(max(Int(a), 0), 65535)) / 65535.0
             let normY = CGFloat(min(max(Int(b), 0), 65535)) / 65535.0
             let x = displayBounds.origin.x + normX * displayBounds.width
             let y = displayBounds.origin.y + normY * displayBounds.height
-            let dx = Int64((x - lastX).rounded())
+            var dx = Int64((x - lastX).rounded())
             let dy = Int64((y - lastY).rounded())
+            if !hasSentFirstMove && dx == 0 && dy == 0 {
+                dx = 1
+            }
+            hasSentFirstMove = true
             lastX = x
             lastY = y
             let pt = CGPoint(x: x, y: y)
@@ -640,8 +695,6 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             } else {
                 evType = .mouseMoved
                 btn = .left
-                CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-                CGWarpMouseCursorPosition(pt)
             }
             if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.setIntegerValueField(.mouseEventDeltaX, value: dx)
@@ -730,7 +783,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func releaseHeldInputs() {
-        let tap = CGEventTapLocation.cgSessionEventTap
+        let tap = CGEventTapLocation.cghidEventTap
         let pt = CGPoint(x: lastX, y: lastY)
         if leftDown {
             leftDown = false

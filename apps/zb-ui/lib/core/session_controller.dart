@@ -199,7 +199,12 @@ class SessionController extends ChangeNotifier {
   WinNativeViewer? _winNativeViewer;
   Timer? _winViewerPollTimer;
   VoidCallback? _onNativeVideoClicked;
+  VoidCallback? _onWinTopEdgeHover;
+  VoidCallback? _onWinCornerMenuRequested;
   String _decodeEngineBadge = '';
+  bool _isFullscreen = false;
+  bool _autoHideTopBar = false;
+  bool _showStatsHud = true;
   WinH264Decoder? _winH264Decoder;
   Socket? _liveSocket;
   StreamSubscription<Uint8List>? _liveSub;
@@ -257,10 +262,63 @@ class SessionController extends ChangeNotifier {
   bool get isNativeVideoActive => _nativeMacVideoActive || _winNativeViewer != null;
   bool get isWinNativeViewerActive => _winNativeViewer != null;
   String get decodeEngineBadge => _decodeEngineBadge;
+  bool get isFullscreen => _isFullscreen;
+  bool get autoHideTopBar => _autoHideTopBar;
+  bool get showStatsHud => _showStatsHud;
   set onNativeVideoClicked(VoidCallback? cb) => _onNativeVideoClicked = cb;
+  set onWinTopEdgeHover(VoidCallback? cb) => _onWinTopEdgeHover = cb;
+  set onWinCornerMenuRequested(VoidCallback? cb) => _onWinCornerMenuRequested = cb;
 
   void setWinPopoverHole({required bool open, int widthDip = 0, int heightDip = 0}) {
     _winNativeViewer?.setPopoverHole(open: open, widthDip: widthDip, heightDip: heightDip);
+  }
+
+  void setNativeTopInset(double topInsetDip) {
+    if (_nativeMacVideoActive) {
+      unawaited(
+        _macVideoChannel.invokeMethod<void>('setTopInset', <String, Object>{'topInset': topInsetDip}),
+      );
+    }
+    _winNativeViewer?.setTopInset(topInsetDip.round());
+  }
+
+  void startMacWindowDrag() {
+    if (Platform.isMacOS && _nativeMacVideoActive) {
+      unawaited(_macVideoChannel.invokeMethod<void>('startWindowDrag'));
+    }
+  }
+
+  Future<void> setFullscreen(bool enable) async {
+    if (_isFullscreen == enable) return;
+    _isFullscreen = enable;
+    if (Platform.isMacOS) {
+      try {
+        await _macVideoChannel.invokeMethod<bool>(
+          'setFullScreen',
+          <String, Object>{'fullScreen': enable},
+        );
+      } on Object {
+        // Ignore if native channel absent in tests.
+      }
+    } else if (_winNativeViewer != null) {
+      _winNativeViewer!.setFullscreen(enable);
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleFullscreen() => setFullscreen(!_isFullscreen);
+
+  void setAutoHideTopBar(bool enable) {
+    if (_autoHideTopBar == enable) return;
+    _autoHideTopBar = enable;
+    notifyListeners();
+  }
+
+  void setShowStatsHud(bool visible) {
+    if (_showStatsHud == visible) return;
+    _showStatsHud = visible;
+    _winNativeViewer?.setStatsHudVisible(visible);
+    notifyListeners();
   }
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
@@ -418,6 +476,9 @@ class SessionController extends ChangeNotifier {
       curQuality: _jpegQuality,
       fillViewport: _fillViewport,
       superScreenEnabled: _superScreenEnabled,
+      isFullscreen: _isFullscreen,
+      autoHideTopBar: _autoHideTopBar,
+      statsHudVisible: _showStatsHud,
     );
   }
 
@@ -852,6 +913,13 @@ class SessionController extends ChangeNotifier {
               packetLossPct: 0.0,
             );
             notifyListeners();
+          } else if (call.method == 'onFullScreenChanged' && call.arguments is Map) {
+            final map = call.arguments as Map<Object?, Object?>;
+            final fs = (map['fullScreen'] as bool?) ?? false;
+            if (_isFullscreen != fs) {
+              _isFullscreen = fs;
+              notifyListeners();
+            }
           } else if (call.method == 'onWindowBlur') {
             releaseAllKeys();
           } else if (call.method == 'onDisconnected') {
@@ -873,7 +941,7 @@ class SessionController extends ChangeNotifier {
             'fps': config.fps,
             'quality': _jpegQuality,
             'fill': _fillViewport,
-            'topInset': 38.0,
+            'topInset': 34.0,
           },
         );
         if (res != null && res['ok'] == true) {
@@ -927,7 +995,7 @@ class SessionController extends ChangeNotifier {
         fps: config.fps,
         quality: _jpegQuality,
         fillViewport: _fillViewport,
-        topInsetDip: 38,
+        topInsetDip: 34,
       );
       if (nativeViewer != null) {
         final deadline = DateTime.now().add(const Duration(seconds: 6));
@@ -1255,6 +1323,16 @@ class SessionController extends ChangeNotifier {
       final snap = v.poll();
       if (snap.videoClicked) {
         _onNativeVideoClicked?.call();
+      }
+      if (snap.topEdgeHovered) {
+        _onWinTopEdgeHover?.call();
+      }
+      if (snap.cornerBtnClicked) {
+        _onWinCornerMenuRequested?.call();
+      }
+      if (snap.isFullscreen != _isFullscreen) {
+        _isFullscreen = snap.isFullscreen;
+        notifyListeners();
       }
       if (snap.state != 1) {
         final errText = v.getLastError();
