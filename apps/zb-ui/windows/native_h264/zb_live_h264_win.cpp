@@ -270,6 +270,18 @@ struct ZbWinH264Enc {
         if (FAILED(candidate->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return false;
         if (FAILED(candidate->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return false;
 
+        // Cache Annex-B SPS+PPS sequence header if provided by MFT output media type.
+        ComPtr<IMFMediaType> actual_out;
+        if (SUCCEEDED(candidate->GetOutputCurrentType(0, &actual_out))) {
+            UINT32 hdr_len = 0;
+            if (SUCCEEDED(actual_out->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &hdr_len)) && hdr_len > 0 && hdr_len <= 1024) {
+                cached_sps_pps.resize(hdr_len);
+                if (FAILED(actual_out->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, cached_sps_pps.data(), hdr_len, nullptr))) {
+                    cached_sps_pps.clear();
+                }
+            }
+        }
+
         if (async_hw) {
             if (FAILED(candidate.As(&event_gen))) return false;
         }
@@ -418,9 +430,31 @@ struct ZbWinH264Enc {
         if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&flat))) {
             BYTE* ptr = nullptr;
             DWORD len = 0;
-            if (SUCCEEDED(flat->Lock(&ptr, nullptr, &len)) && len > 0 && len <= out_cap) {
-                std::memcpy(out_buf, ptr, len);
-                written = static_cast<int32_t>(len);
+            if (SUCCEEDED(flat->Lock(&ptr, nullptr, &len)) && len > 0) {
+                bool has_sps = false;
+                bool has_idr = false;
+                for (DWORD i = 0; i + 4 < len; ++i) {
+                    if (ptr[i] == 0 && ptr[i + 1] == 0) {
+                        DWORD sc = (ptr[i + 2] == 1) ? 3 : ((ptr[i + 2] == 0 && ptr[i + 3] == 1) ? 4 : 0);
+                        if (sc > 0 && i + sc < len) {
+                            uint8_t t = ptr[i + sc] & 0x1F;
+                            if (t == 7) has_sps = true;
+                            if (t == 5) has_idr = true;
+                            i += sc;
+                        }
+                    }
+                }
+                const bool need_prepend = has_idr && !has_sps && !cached_sps_pps.empty();
+                const size_t total = static_cast<size_t>(len) + (need_prepend ? cached_sps_pps.size() : 0);
+                if (total <= out_cap) {
+                    size_t off = 0;
+                    if (need_prepend) {
+                        std::memcpy(out_buf, cached_sps_pps.data(), cached_sps_pps.size());
+                        off = cached_sps_pps.size();
+                    }
+                    std::memcpy(out_buf + off, ptr, len);
+                    written = static_cast<int32_t>(total);
+                }
                 flat->Unlock();
             }
         }

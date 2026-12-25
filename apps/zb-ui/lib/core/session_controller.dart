@@ -726,7 +726,7 @@ class SessionController extends ChangeNotifier {
             'host': config.targetAddr,
             'port': config.port,
             'pin': pin6,
-            'width': config.width,
+            'width': 0, // 0 = follow host native resolution initially
             'fps': config.fps,
             'quality': _jpegQuality,
             'fill': _fillViewport,
@@ -737,6 +737,10 @@ class SessionController extends ChangeNotifier {
           _nativeMacVideoActive = true;
           _remoteScreenWidth = (res['width'] as num?)?.toInt() ?? 1920;
           _remoteScreenHeight = (res['height'] as num?)?.toInt() ?? 1080;
+          _streamConfig = _streamConfig.copyWith(
+            width: _remoteScreenWidth,
+            height: _remoteScreenHeight,
+          );
           _liveRttMs = (res['rttMs'] as num?)?.toDouble() ?? 1.0;
           _lifecycle = SessionLifecycleState.streaming;
           _metrics = ZbSessionMetrics(
@@ -846,6 +850,10 @@ class SessionController extends ChangeNotifier {
       final bd = ByteData.sublistView(reply);
       _remoteScreenWidth = bd.getUint16(4, Endian.little);
       _remoteScreenHeight = bd.getUint16(6, Endian.little);
+      _streamConfig = _streamConfig.copyWith(
+        width: _remoteScreenWidth,
+        height: _remoteScreenHeight,
+      );
       _liveSocket = liveSock;
       _liveSub = hsSub;
       _rxFramesInWindow = 0;
@@ -890,8 +898,10 @@ class SessionController extends ChangeNotifier {
       packetLossPct: 0.0,
     );
     _startMetricsPolling();
-    _sendLiveInput(5, config.width, config.fps);
+    // Follow host's real native resolution on connect instead of forcing 1080p!
+    _sendLiveInput(5, _remoteScreenWidth, _streamConfig.fps);
     _sendLiveInput(6, _jpegQuality, 0);
+    _sendLiveInput(7, 0, 0); // Request immediate IDR keyframe
     notifyListeners();
     return true;
   }

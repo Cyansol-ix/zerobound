@@ -16,6 +16,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
     override func awakeFromNib() {
         let controller = FlutterViewController()
+        controller.backgroundColor = .clear
         self.flutterVC = controller
         let windowFrame = self.frame
         self.contentViewController = controller
@@ -25,7 +26,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
         // Two-layer native video architecture:
         // Bottom: `ZBVideoHostView` (AVSampleBufferDisplayLayer + JPEG fallback layer)
-        // Top: Transparent `FlutterViewController` view for UU-style top bar & Control Center.
+        // Top: Transparent `FlutterViewController` view (`backgroundColor = .clear`) for UU top bar.
         let flutterView = controller.view
         flutterView.wantsLayer = true
         flutterView.layer?.isOpaque = false
@@ -44,6 +45,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         root.addSubview(videoHostView)
         root.addSubview(flutterView, positioned: .above, relativeTo: videoHostView)
         self.contentView = root
+        self.isOpaque = false
+        self.backgroundColor = NSColor.black
 
         let channel = FlutterMethodChannel(
             name: "com.zerobound/live_video",
@@ -275,8 +278,9 @@ private final class ZBMacLiveClient {
             self.remoteH = Int(UInt16(reply[6]) | (UInt16(reply[7]) << 8))
             self.windowStart = CFAbsoluteTimeGetCurrent()
 
-            // Immediately sync resolution, FPS, and quality to host
-            self.sendInput(kind: 5, a: width, b: fps)
+            // Follow host's native resolution by default unless caller explicitly requested smaller
+            let effectiveW = width > 0 ? width : Int32(self.remoteW)
+            self.sendInput(kind: 5, a: effectiveW, b: fps)
             self.sendInput(kind: 6, a: quality, b: 0)
             self.sendInput(kind: 7, a: 0, b: 0) // Request immediate IDR keyframe
 
@@ -441,13 +445,18 @@ private final class ZBMacLiveClient {
 
         var sampleBuf: CMSampleBuffer?
         var sampleSize = avcc.count
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
         guard CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: blk,
             formatDescription: desc,
             sampleCount: 1,
-            sampleTimingEntryCount: 0,
-            sampleTimingArray: nil,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuf
@@ -462,10 +471,12 @@ private final class ZBMacLiveClient {
             )
         }
 
-        if displayLayer.status == .failed {
-            displayLayer.flush()
+        DispatchQueue.main.async {
+            if self.displayLayer.status == .failed {
+                self.displayLayer.flush()
+            }
+            self.displayLayer.enqueue(sample)
         }
-        displayLayer.enqueue(sample)
     }
 
     private func splitAnnexBNalus(_ data: Data) -> [Data] {

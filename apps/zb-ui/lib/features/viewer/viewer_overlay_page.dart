@@ -674,28 +674,36 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         children: <Widget>[
           if (submenu == 'display') ...<Widget>[
             _buildUuCheckRow(
+              label: '跟随被控端 (${ctrl.remoteScreenWidth} × ${ctrl.remoteScreenHeight})',
+              checked: cfg.width == ctrl.remoteScreenWidth,
+              onTap: () => ctrl.updateStreamConfig(
+                cfg.copyWith(width: ctrl.remoteScreenWidth, height: ctrl.remoteScreenHeight),
+              ),
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            _buildUuCheckRow(
               label: '极速高帧 (1280 × 720)',
-              checked: cfg.width == 1280,
+              checked: cfg.width == 1280 && ctrl.remoteScreenWidth != 1280,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720)),
             ),
             _buildUuCheckRow(
               label: '流畅均衡 (1600 × 900)',
-              checked: cfg.width == 1600,
+              checked: cfg.width == 1600 && ctrl.remoteScreenWidth != 1600,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900)),
             ),
             _buildUuCheckRow(
-              label: '跟随被控端 (1920 × 1080)',
-              checked: cfg.width == 1920,
+              label: '1080p 清晰 (1920 × 1080)',
+              checked: cfg.width == 1920 && ctrl.remoteScreenWidth != 1920,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080)),
             ),
             _buildUuCheckRow(
               label: '2K 清晰 (2560 × 1440)',
-              checked: cfg.width == 2560,
+              checked: cfg.width == 2560 && ctrl.remoteScreenWidth != 2560,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440)),
             ),
             _buildUuCheckRow(
               label: '4K 原生 (3840 × 2160)',
-              checked: cfg.width == 3840,
+              checked: cfg.width == 3840 && ctrl.remoteScreenWidth != 3840,
               onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160)),
             ),
           ] else if (submenu == 'quality') ...<Widget>[

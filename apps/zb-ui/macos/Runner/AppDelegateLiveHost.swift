@@ -178,6 +178,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let mainDisp = CGMainDisplayID()
         displayWidth = max(1280, Int(CGDisplayPixelsWide(mainDisp)))
         displayHeight = max(720, Int(CGDisplayPixelsHigh(mainDisp)))
+        // Default targetMaxWidth to host's real display width (e.g. 2560 on 2K Mac!)
+        targetMaxWidth = displayWidth
 
         // Prompt Accessibility permission from inside ZeroBound.app if not trusted yet.
         DispatchQueue.main.async {
@@ -506,7 +508,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func injectInput(kind: UInt8, a: Int32, b: Int32) {
-        let tap = CGEventTapLocation.cgSessionEventTap
+        let tap = CGEventTapLocation.cghidEventTap
         switch kind {
         case 1: // MOUSE_ABS
             let x = (CGFloat(min(max(Int(a), 0), 65535)) / 65535.0) * CGFloat(displayWidth)
@@ -523,11 +525,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 evType = .rightMouseDragged
                 btn = .right
             } else {
-                CGWarpMouseCursorPosition(pt)
-                CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
                 evType = .mouseMoved
                 btn = .left
             }
+            CGWarpMouseCursorPosition(pt)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
             if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.post(tap: tap)
             }
