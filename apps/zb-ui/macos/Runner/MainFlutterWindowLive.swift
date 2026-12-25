@@ -68,6 +68,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown {
             lastLeftMouseDownEvent = event
+        } else if event.type == .leftMouseUp {
+            lastLeftMouseDownEvent = nil
         }
         super.sendEvent(event)
     }
@@ -246,7 +248,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             result(self.styleMask.contains(.fullScreen))
 
         case "startWindowDrag":
-            if !self.styleMask.contains(.fullScreen) {
+            if !self.styleMask.contains(.fullScreen), (NSEvent.pressedMouseButtons & 1) != 0 {
                 let candidate = (NSApp.currentEvent?.type == .leftMouseDown)
                     ? NSApp.currentEvent
                     : lastLeftMouseDownEvent

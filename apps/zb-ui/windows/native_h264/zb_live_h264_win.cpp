@@ -71,23 +71,23 @@ struct ThreadHiResTimer {
 
 void SleepMicrosecondsHiRes(int64_t wait_us) {
     if (wait_us <= 0) return;
+    LARGE_INTEGER freq{}, start{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    const int64_t target_ticks = start.QuadPart + (wait_us * freq.QuadPart) / 1000000LL;
+
     thread_local ThreadHiResTimer timer;
     if (wait_us >= 100 && timer.handle) {
-        // Always yield CPU to kernel high-res waitable timer (0.5ms resolution) so we NEVER
-        // busy-spin a core at 100% CPU while waiting for HW MFT or idle DXGI frames!
-        const int64_t sleep_us = (wait_us > 800) ? (wait_us - 300) : wait_us;
+        // Always yield CPU via kernel high-res waitable timer (0.5ms resolution) with ZERO
+        // busy-spin for waits <= 1000us (covers HW MFT waits & idle ticks!).
+        const int64_t sleep_us = (wait_us > 1000) ? (wait_us - 400) : wait_us;
         LARGE_INTEGER due{};
         due.QuadPart = -(sleep_us * 10LL);
         if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
             WaitForSingleObject(timer.handle, 50);
         }
-        if (wait_us <= 800) return;
+        if (wait_us <= 1000) return;
     }
-    LARGE_INTEGER freq{}, start{}, now{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
-    const int64_t spin_us = (wait_us > 800) ? 300 : wait_us;
-    const int64_t target_ticks = start.QuadPart + (spin_us * freq.QuadPart) / 1000000LL;
     for (;;) {
         QueryPerformanceCounter(&now);
         if (now.QuadPart >= target_ticks) break;
@@ -577,6 +577,7 @@ struct ZbWinH264Enc {
     bool is_async_hw = false;
     bool use_dxgi_input = false;
     bool has_captured_frame = false;
+    bool deferred_force_idr = false;
     int pending_need_input = 0;
     int frames_in_flight = 0;
 
@@ -1206,6 +1207,9 @@ struct ZbWinH264Enc {
     }
 
     int32_t Step(uint32_t timeout_ms, bool force_idr, uint8_t* out_buf, uint32_t out_cap) {
+        if (force_idr) {
+            deferred_force_idr = true;
+        }
         if (is_async_hw && event_gen) {
             PumpAsyncEventsNonBlocking();
             if (!pending_outputs.empty()) {
@@ -1224,7 +1228,7 @@ struct ZbWinH264Enc {
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (!has_captured_frame) {
                 if (!CaptureInitialGdiFrame()) return 0;
-            } else if (!force_idr && frames_in_flight == 0) {
+            } else if (!deferred_force_idr && frames_in_flight == 0) {
                 return 0;
             }
         } else if (SUCCEEDED(hr) && res) {
@@ -1241,11 +1245,14 @@ struct ZbWinH264Enc {
         if (!has_captured_frame) return 0;
         if (!ConvertBgraToNv12OnGpu()) return -1;
 
-        if (force_idr && codec_api) {
-            VARIANT v{};
-            v.vt = VT_UI4;
-            v.ulVal = 1;
-            codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+        if (deferred_force_idr) {
+            deferred_force_idr = false;
+            if (codec_api) {
+                VARIANT v{};
+                v.vt = VT_UI4;
+                v.ulVal = 1;
+                codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+            }
         }
 
         ComPtr<IMFSample> in_sample = BuildInputSample();
