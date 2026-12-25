@@ -147,6 +147,18 @@ jobs:
           if (Test-Path $winMain) {
             (Get-Content -Raw $winMain) -replace 'L"zb_ui"', 'L"ZeroBound"' | Set-Content $winMain
           }
+          # Embed requireAdministrator UAC manifest so zb_ui.exe + zb-agent.exe can control elevated windows (e.g. v2rayN, Task Manager) without Windows UIPI blocking SendInput
+          $manifestPath = "$workDir/windows/runner/runner.exe.manifest"
+          if (Test-Path $manifestPath) {
+            $m = Get-Content -Raw $manifestPath
+            if ($m -match 'requestedExecutionLevel') {
+              $m = $m -replace 'level="asInvoker"', 'level="requireAdministrator"'
+            } else {
+              $uacBlock = '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></requestedPrivileges></security></trustInfo>' + "`r`n</assembly>"
+              $m = $m -replace '</assembly>', $uacBlock
+            }
+            Set-Content -Path $manifestPath -Value $m -Encoding UTF8
+          }
           flutter config --enable-windows-desktop
           flutter pub get
           flutter build windows --release

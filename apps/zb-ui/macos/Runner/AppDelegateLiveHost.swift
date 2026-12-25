@@ -17,6 +17,8 @@ final class MacLiveHost: NSObject {
     static let shared = MacLiveHost()
 
     private let listenQueue = DispatchQueue(label: "com.zerobound.livehost.listen", qos: .userInteractive)
+    private let sessionsLock = NSLock()
+    private var activeSessions: [ObjectIdentifier: MacLiveSession] = [:]
     private var listenFd: Int32 = -1
     private var started = false
 
@@ -70,15 +72,31 @@ final class MacLiveHost: NSObject {
             var sndBuf: Int32 = 2 * 1024 * 1024
             setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
 
-            let session = MacLiveSession(clientFd: clientFd)
+            let session = MacLiveSession(clientFd: clientFd) { [weak self] finished in
+                self?.removeSession(finished)
+            }
+            addSession(session)
             session.start()
         }
+    }
+
+    private func addSession(_ session: MacLiveSession) {
+        sessionsLock.lock()
+        activeSessions[ObjectIdentifier(session)] = session
+        sessionsLock.unlock()
+    }
+
+    private func removeSession(_ session: MacLiveSession) {
+        sessionsLock.lock()
+        activeSessions.removeValue(forKey: ObjectIdentifier(session))
+        sessionsLock.unlock()
     }
 }
 
 @available(macOS 12.3, *)
 private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let fd: Int32
+    private let onClosed: (MacLiveSession) -> Void
     private let sendLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
@@ -111,8 +129,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastClickTime: CFAbsoluteTime = 0
     private var clickCount: Int64 = 1
 
-    init(clientFd: Int32) {
+    init(clientFd: Int32, onClosed: @escaping (MacLiveSession) -> Void) {
         self.fd = clientFd
+        self.onClosed = onClosed
         if let dev = MTLCreateSystemDefaultDevice() {
             self.ciContexts = [
                 CIContext(mtlDevice: dev, options: [.cacheIntermediates: false]),
@@ -125,8 +144,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() {
-        inputQueue.async { [weak self] in
-            self?.runSession()
+        inputQueue.async {
+            self.runSession()
         }
     }
 
@@ -487,6 +506,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = nil
         Darwin.shutdown(fd, SHUT_RDWR)
         Darwin.close(fd)
+        onClosed(self)
     }
 }
 

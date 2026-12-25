@@ -302,9 +302,31 @@ class SessionController extends ChangeNotifier {
     if (Platform.isMacOS) {
       // Ensure the bundled zb-agent matches this ZeroBound.app build and inherits TCC permissions.
       await _restartBundledMacAgent();
+    } else if (Platform.isWindows) {
+      // Ensure any stale/non-elevated zb-agent.exe is replaced by this elevated build's zb-agent.exe.
+      await _restartBundledWinAgent();
     }
     await refreshLocalDaemonStatus();
     await startLanDiscovery();
+  }
+
+  Future<void> _restartBundledWinAgent() async {
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final candidate = p.join(exeDir, 'zb-agent.exe');
+      if (!File(candidate).existsSync()) return;
+      await Process.run('taskkill', const <String>['/F', '/IM', 'zb-agent.exe']);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await Process.start(
+        candidate,
+        const <String>[],
+        mode: ProcessStartMode.detached,
+      );
+      _agentAutoLaunchAttempted = true;
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+    } on Object {
+      // Non-fatal; refreshLocalDaemonStatus handles fallback.
+    }
   }
 
   Future<void> _restartBundledMacAgent() async {
