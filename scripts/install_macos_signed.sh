@@ -51,11 +51,19 @@ EOF
     -days 3650 \
     -config "${TMP_DIR}/cert.cnf" >/dev/null 2>&1
 
-  openssl pkcs12 -export -legacy \
-    -inkey "${TMP_DIR}/key.pem" \
-    -in "${TMP_DIR}/cert.pem" \
-    -out "${TMP_DIR}/signer.p12" \
-    -passout pass:zerobound-local >/dev/null 2>&1
+  if openssl version 2>/dev/null | grep -q '^OpenSSL 3'; then
+    openssl pkcs12 -export -legacy \
+      -inkey "${TMP_DIR}/key.pem" \
+      -in "${TMP_DIR}/cert.pem" \
+      -out "${TMP_DIR}/signer.p12" \
+      -passout pass:zerobound-local >/dev/null 2>&1
+  else
+    openssl pkcs12 -export \
+      -inkey "${TMP_DIR}/key.pem" \
+      -in "${TMP_DIR}/cert.pem" \
+      -out "${TMP_DIR}/signer.p12" \
+      -passout pass:zerobound-local >/dev/null 2>&1
+  fi
 
   LOGIN_KEYCHAIN="$(security login-keychain | tr -d ' "')"
   security import "${TMP_DIR}/signer.p12" \
