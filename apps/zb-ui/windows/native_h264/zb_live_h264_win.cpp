@@ -438,7 +438,7 @@ struct ZbWinH264Enc {
         // Explicitly tag BT.709 Studio Range (16..235) so macOS VideoToolbox never double-stretches colors!
         out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
         out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-        out_type->SetUINT32(MF_MT_VIDEO_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
@@ -452,7 +452,7 @@ struct ZbWinH264Enc {
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
         in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-        in_type->SetUINT32(MF_MT_VIDEO_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
