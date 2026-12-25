@@ -389,18 +389,17 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                   child: LayoutBuilder(
                     builder: (BuildContext context, BoxConstraints constraints) {
                       final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-                      final frameBytes = ctrl.latestFrameBytes;
+                      final decodedImage = ctrl.decodedFrame;
                       return Stack(
                         fit: StackFit.expand,
                         children: <Widget>[
-                          // Live remote desktop frame layer (rendered when live_host stream is active).
-                          if (frameBytes != null)
+                          // Live remote desktop GPU texture layer (direct RawImage, zero ImageCache churn).
+                          if (decodedImage != null)
                             Positioned.fill(
                               child: ColoredBox(
                                 color: Colors.black,
-                                child: Image.memory(
-                                  frameBytes,
-                                  gaplessPlayback: true,
+                                child: RawImage(
+                                  image: decodedImage,
                                   fit: ctrl.fillViewport ? BoxFit.fill : BoxFit.contain,
                                   filterQuality: FilterQuality.medium,
                                 ),

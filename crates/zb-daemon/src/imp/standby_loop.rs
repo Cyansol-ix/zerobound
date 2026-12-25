@@ -796,7 +796,13 @@ impl StandbyDaemonController {
         // Pre-allocated stack buffer for zero-heap-allocation idle UDP wake checks.
         let mut wake_buf = [0u8; 1536];
 
-        if !once {
+        // On macOS, ZeroBound.app runs ScreenCaptureKit + Metal + CGEventPost in-process
+        // (`MacLiveHost.swift`) so TCC Screen Recording & Accessibility match the app bundle 100%.
+        // On Windows/Linux (or standalone macOS with ZB_STANDALONE_HOST=1), zb-agent hosts port 47990.
+        let run_daemon_live_host = !once
+            && (!cfg!(target_os = "macos")
+                || std::env::var("ZB_STANDALONE_HOST").as_deref() == Ok("1"));
+        if run_daemon_live_host {
             let live_ipc = Arc::clone(&self.ipc_server);
             let live_shutdown = shutdown_rx.clone();
             let live_port = self.ipc_server.host_config().listen_port;

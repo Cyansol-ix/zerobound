@@ -15,6 +15,7 @@ import 'dart:io'
         SocketOption,
         exit;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -183,10 +184,14 @@ class SessionController extends ChangeNotifier {
   RawDatagramSocket? _lanSocket;
   Timer? _lanScanTimer;
 
-  // Live desktop stream over TCP (matched to zb-agent live_host.rs).
+  // Live desktop stream over TCP (matched to MacLiveHost.swift & live_host.rs).
   Socket? _liveSocket;
   StreamSubscription<Uint8List>? _liveSub;
   Uint8List? _latestFrameBytes;
+  ui.Image? _decodedFrame;
+  int _inFlightDecodes = 0;
+  int _decodeSeq = 0;
+  int _appliedSeq = 0;
   int _remoteScreenWidth = 1920;
   int _remoteScreenHeight = 1080;
   Uint8List _rxPending = Uint8List(0);
@@ -232,6 +237,7 @@ class SessionController extends ChangeNotifier {
   String get localLanIp => _localLanIp;
   String? get lastError => _lastError;
   Uint8List? get latestFrameBytes => _latestFrameBytes;
+  ui.Image? get decodedFrame => _decodedFrame;
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
   int get jpegQuality => _jpegQuality;
@@ -809,7 +815,6 @@ class SessionController extends ChangeNotifier {
         _rxPending.sublist(offset + 13, offset + totalNeed),
       );
       offset += totalNeed;
-      _rxFramesInWindow++;
       _rxBytesInWindow += totalNeed;
     }
 
@@ -821,25 +826,42 @@ class SessionController extends ChangeNotifier {
 
     if (newestFrame != null) {
       _latestFrameBytes = newestFrame;
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final elapsedMs = nowMs - _rxWindowStartMs;
-      if (elapsedMs >= 1000) {
-        final fps = (_rxFramesInWindow * 1000.0) / elapsedMs;
-        final kbps = (_rxBytesInWindow * 8.0) / elapsedMs;
-        _metrics = ZbSessionMetrics(
-          sessionId: _activeSessionId,
-          linkBadge: _metrics.linkBadge,
-          rttMs: _liveRttMs,
-          pipelineLatencyMs: _liveRttMs + 4.2,
-          fps: fps,
-          bitrateKbps: kbps.round(),
-          packetLossPct: 0.0,
-        );
-        _rxFramesInWindow = 0;
-        _rxBytesInWindow = 0;
-        _rxWindowStartMs = nowMs;
+      if (_inFlightDecodes < 2) {
+        _inFlightDecodes++;
+        final seq = ++_decodeSeq;
+        ui.decodeImageFromList(newestFrame, (ui.Image img) {
+          _inFlightDecodes = (_inFlightDecodes - 1).clamp(0, 8);
+          if (_disposed || !isStreaming || seq < _appliedSeq) {
+            img.dispose();
+            return;
+          }
+          _appliedSeq = seq;
+          final prev = _decodedFrame;
+          _decodedFrame = img;
+          prev?.dispose();
+          _rxFramesInWindow++;
+
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          final elapsedMs = nowMs - _rxWindowStartMs;
+          if (elapsedMs >= 1000) {
+            final fps = (_rxFramesInWindow * 1000.0) / elapsedMs;
+            final kbps = (_rxBytesInWindow * 8.0) / elapsedMs;
+            _metrics = ZbSessionMetrics(
+              sessionId: _activeSessionId,
+              linkBadge: _metrics.linkBadge,
+              rttMs: _liveRttMs,
+              pipelineLatencyMs: _liveRttMs + 4.2,
+              fps: fps,
+              bitrateKbps: kbps.round(),
+              packetLossPct: 0.0,
+            );
+            _rxFramesInWindow = 0;
+            _rxBytesInWindow = 0;
+            _rxWindowStartMs = nowMs;
+          }
+          notifyListeners();
+        });
       }
-      notifyListeners();
     }
   }
 
@@ -868,6 +890,9 @@ class SessionController extends ChangeNotifier {
     sock?.destroy();
     _rxPending = Uint8List(0);
     _latestFrameBytes = null;
+    _decodedFrame?.dispose();
+    _decodedFrame = null;
+    _inFlightDecodes = 0;
   }
 
   ZbLinkBadge _inferInitialLinkBadge(String targetAddr) {

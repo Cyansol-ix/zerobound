@@ -73,6 +73,13 @@ jobs:
           rm -rf "${WORK_DIR}/lib"
           cp -R apps/zb-ui/lib "${WORK_DIR}/lib"
 
+          # Embed ScreenCaptureKit + Metal 120 FPS & native Accessibility MacLiveHost inside ZeroBound.app
+          cp apps/zb-ui/macos/Runner/AppDelegateLiveHost.swift "${WORK_DIR}/macos/Runner/AppDelegate.swift"
+
+          # Disable App Sandbox so ScreenCaptureKit and CGEventPost (Accessibility) operate unrestricted
+          /usr/libexec/PlistBuddy -c "Set :com.apple.security.app-sandbox false" "${WORK_DIR}/macos/Runner/Release.entitlements" || true
+          /usr/libexec/PlistBuddy -c "Set :com.apple.security.app-sandbox false" "${WORK_DIR}/macos/Runner/DebugProfile.entitlements" || true
+
           pushd "${WORK_DIR}"
           flutter config --enable-macos-desktop
           flutter pub get

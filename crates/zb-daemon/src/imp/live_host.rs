@@ -154,42 +154,73 @@ async fn handle_live_client(
         }
     });
 
-    // 3. Pipelined capture thread + async TCP writer (overlaps capture/encode with network I/O)
+    // 3. Multi-worker parallel capture + encode pipeline to achieve full 60/90/120 FPS.
+    // Spawns 3 parallel capture/encode workers coordinated by an atomic frame pacing clock
+    // and ordered by sequence number so out-of-order stale frames are dropped cleanly.
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cap_stop = Arc::clone(&stop_flag);
-    let cap_w = Arc::clone(&target_max_width);
-    let cap_fps = Arc::clone(&target_fps);
-    let cap_q = Arc::clone(&target_quality);
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let next_tick_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(4);
+    let session_start = Instant::now();
 
-    let capture_handle = std::thread::Builder::new()
-        .name("zb-live-cap".to_string())
-        .spawn(move || {
-            while !cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let frame_start = Instant::now();
-                let max_w = cap_w.load(std::sync::atomic::Ordering::Relaxed);
-                let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
-                let quality = cap_q.load(std::sync::atomic::Ordering::Relaxed).clamp(35, 95);
-                if let Some(bytes) = platform::capture_screen_frame(max_w, quality) {
-                    if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
-                        match frame_tx.try_send(bytes) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                // Drop stale frame if TCP writer is busy so latency stays ultra-low.
+    let worker_count: usize = if cfg!(target_os = "windows") { 4 } else { 2 };
+    let mut capture_handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let cap_stop = Arc::clone(&stop_flag);
+        let cap_w = Arc::clone(&target_max_width);
+        let cap_fps = Arc::clone(&target_fps);
+        let cap_q = Arc::clone(&target_quality);
+        let seq_gen = Arc::clone(&next_seq);
+        let tick_clock = Arc::clone(&next_tick_us);
+        let tx = frame_tx.clone();
+        if let Ok(h) = std::thread::Builder::new()
+            .name(format!("zb-live-cap-{idx}"))
+            .spawn(move || {
+                while !cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+                    let interval_us = 1_000_000u64 / u64::from(fps);
+                    let now_us = session_start.elapsed().as_micros() as u64;
+                    let slot_us = tick_clock.try_update(
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                        |cur| {
+                            if cur <= now_us {
+                                Some(now_us + interval_us)
+                            } else {
+                                Some(cur + interval_us)
                             }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        },
+                    );
+                    if let Ok(scheduled_us) = slot_us {
+                        if scheduled_us > now_us {
+                            let wait_us = (scheduled_us - now_us).min(100_000);
+                            std::thread::sleep(Duration::from_micros(wait_us));
+                        }
+                    }
+                    if cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let seq = seq_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let max_w = cap_w.load(std::sync::atomic::Ordering::Relaxed);
+                    let quality = cap_q.load(std::sync::atomic::Ordering::Relaxed).clamp(35, 95);
+                    if let Some(bytes) = platform::capture_screen_frame(max_w, quality) {
+                        if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
+                            match tx.try_send((seq, bytes)) {
+                                Ok(()) => {}
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                            }
                         }
                     }
                 }
-                let target_interval = Duration::from_micros(1_000_000 / u64::from(fps));
-                if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
-                    std::thread::sleep(remaining);
-                }
-            }
-        })
-        .ok();
+            })
+        {
+            capture_handles.push(h);
+        }
+    }
+    drop(frame_tx);
 
-    let start = Instant::now();
     loop {
         if input_task.is_finished() {
             break;
@@ -198,10 +229,17 @@ async fn handle_live_client(
             f = frame_rx.recv() => f,
             _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
         };
-        let Some(bytes) = next_frame else {
+        let Some((seq, bytes)) = next_frame else {
             break;
         };
-        let ts_us = start.elapsed().as_micros() as u64;
+        // Drop any out-of-order frame older than the last sent frame.
+        let prev = last_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
+        if seq <= prev {
+            continue;
+        }
+        last_sent_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+
+        let ts_us = session_start.elapsed().as_micros() as u64;
         let mut frame_hdr = [0u8; 13];
         frame_hdr[0] = FRAME_TYPE_VIDEO;
         frame_hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -215,7 +253,7 @@ async fn handle_live_client(
 
     stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(frame_rx);
-    if let Some(handle) = capture_handle {
+    for handle in capture_handles {
         let _ = handle.join();
     }
 
@@ -1013,23 +1051,68 @@ mod platform {
                     }),
                 },
             },
-            INPUT_KEY => WinInput {
-                r#type: INPUT_KEYBOARD,
-                u: InputUnion {
-                    ki: std::mem::ManuallyDrop::new(KeybdInput {
-                        w_vk: a as u16,
-                        w_scan: 0,
-                        dw_flags: if b == 0 { KEYEVENTF_KEYUP } else { 0 },
-                        time: 0,
-                        dw_extra_info: 0,
-                    }),
-                },
-            },
+            INPUT_KEY => {
+                let vk = hid_to_win_vk((a & 0xFF) as u16);
+                if vk == 0 {
+                    return;
+                }
+                WinInput {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: std::mem::ManuallyDrop::new(KeybdInput {
+                            w_vk: vk,
+                            w_scan: 0,
+                            dw_flags: if b == 0 { KEYEVENTF_KEYUP } else { 0 },
+                            time: 0,
+                            dw_extra_info: 0,
+                        }),
+                    },
+                }
+            }
             _ => return,
         };
         // SAFETY: `inp` is a properly initialized Win32 `INPUT` struct.
         unsafe {
             let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
+        }
+    }
+
+    fn hid_to_win_vk(hid: u16) -> u16 {
+        match hid {
+            0x04..=0x1D => 0x41 + (hid - 0x04), // A-Z
+            0x1E..=0x26 => 0x31 + (hid - 0x1E), // 1-9
+            0x27 => 0x30,                       // 0
+            0x28 => 0x0D,                       // Return
+            0x29 => 0x1B,                       // Escape
+            0x2A => 0x08,                       // Backspace
+            0x2B => 0x09,                       // Tab
+            0x2C => 0x20,                       // Space
+            0x2D => 0xBD,                       // -
+            0x2E => 0xBB,                       // =
+            0x2F => 0xDB,                       // [
+            0x30 => 0xDD,                       // ]
+            0x31 => 0xDC,                       // \
+            0x33 => 0xBA,                       // ;
+            0x34 => 0xDE,                       // '
+            0x35 => 0xC0,                       // `
+            0x36 => 0xBC,                       // ,
+            0x37 => 0xBE,                       // .
+            0x38 => 0xBF,                       // /
+            0x39 => 0x14,                       // CapsLock
+            0x4C => 0x2E,                       // Delete
+            0x4F => 0x27,                       // Right
+            0x50 => 0x25,                       // Left
+            0x51 => 0x28,                       // Down
+            0x52 => 0x26,                       // Up
+            0xE0 => 0xA2,                       // LCtrl
+            0xE1 => 0xA0,                       // LShift
+            0xE2 => 0xA4,                       // LAlt
+            0xE3 => 0x5B,                       // LWin
+            0xE4 => 0xA3,                       // RCtrl
+            0xE5 => 0xA1,                       // RShift
+            0xE6 => 0xA5,                       // RAlt
+            0xE7 => 0x5C,                       // RWin
+            _ => 0,
         }
     }
 }
