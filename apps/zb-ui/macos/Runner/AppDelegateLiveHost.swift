@@ -6,6 +6,7 @@ import CoreMedia
 import CoreVideo
 import FlutterMacOS
 import Foundation
+import IOKit.pwr_mgt
 import Metal
 import ScreenCaptureKit
 import VideoToolbox
@@ -169,6 +170,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastClickTime: CFAbsoluteTime = 0
     private var clickCount: Int64 = 1
     private var activeModifiers: CGEventFlags = []
+    private var lastHidWakeTime: CFAbsoluteTime = 0
+    private var hidWakeAssertion: IOPMAssertionID = 0
 
     init(clientFd: Int32, onClosed: @escaping (MacLiveSession) -> Void) {
         self.fd = clientFd
@@ -237,7 +240,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        // 2. Start GPU ScreenCaptureKit stream using cached SCDisplay whenever available.
+        // 2. Wake macOS HID/cursor session immediately so remote mouse works from frame 0
+        //    without needing to physically touch the Mac's mouse first!
+        wakeMacHidSystem(force: true)
+
+        // 3. Start GPU ScreenCaptureKit stream using cached SCDisplay whenever available.
         startScreenCaptureStream()
 
         // 3. Read 10B real-time input & dynamic config packets
@@ -404,6 +411,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         let bps = targetBitrateBps()
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
         let limitBytesPerSec = max(500_000, (bps / 8) * 3 / 2)
@@ -559,7 +569,41 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         closeSession()
     }
 
+    /// Wakes macOS HID & cursor presentation state (equivalent to physically touching the Mac
+    /// mouse) so remote mouse clicks & movement work immediately upon connecting.
+    private func wakeMacHidSystem(force: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && (now - lastHidWakeTime) < 10.0 {
+            return
+        }
+        lastHidWakeTime = now
+        var aid: IOPMAssertionID = 0
+        if IOPMAssertionDeclareUserActivity(
+            "ZeroBound remote control activity" as CFString,
+            kIOPMUserActiveLocal,
+            &aid
+        ) == kIOReturnSuccess {
+            if hidWakeAssertion != 0 {
+                IOPMAssertionRelease(hidWakeAssertion)
+            }
+            hidWakeAssertion = aid
+        }
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        CGDisplayShowCursor(CGMainDisplayID())
+        if force {
+            let pt = CGPoint(x: lastX, y: lastY)
+            CGWarpMouseCursorPosition(pt)
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: 1)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: 0)
+                ev.post(tap: .cghidEventTap)
+                ev.post(tap: .cgSessionEventTap)
+            }
+        }
+    }
+
     private func injectInput(kind: UInt8, a: Int32, b: Int32) {
+        wakeMacHidSystem(force: false)
         let tap = CGEventTapLocation.cgSessionEventTap
         switch kind {
         case 1: // MOUSE_ABS
@@ -567,6 +611,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let normY = CGFloat(min(max(Int(b), 0), 65535)) / 65535.0
             let x = displayBounds.origin.x + normX * displayBounds.width
             let y = displayBounds.origin.y + normY * displayBounds.height
+            let dx = Int64((x - lastX).rounded())
+            let dy = Int64((y - lastY).rounded())
             lastX = x
             lastY = y
             let pt = CGPoint(x: x, y: y)
@@ -588,6 +634,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 CGWarpMouseCursorPosition(pt)
             }
             if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: dy)
                 ev.flags = activeModifiers
                 ev.post(tap: tap)
             }
@@ -808,6 +856,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             vtSession = nil
         }
         vtLock.unlock()
+        if hidWakeAssertion != 0 {
+            IOPMAssertionRelease(hidWakeAssertion)
+            hidWakeAssertion = 0
+        }
         Darwin.shutdown(fd, SHUT_RDWR)
         Darwin.close(fd)
         onClosed(self)

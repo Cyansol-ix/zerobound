@@ -177,8 +177,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         final hasSub = submenu != null;
         widget.controller.setWinPopoverHole(
           open: true,
-          widthDip: hasSub ? 490 : 238,
-          heightDip: hasSub ? 370 : 250,
+          widthDip: hasSub ? 520 : 245,
+          heightDip: hasSub ? 420 : 260,
         );
       }
     }

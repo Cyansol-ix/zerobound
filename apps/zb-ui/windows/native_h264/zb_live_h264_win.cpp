@@ -17,7 +17,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_5.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -435,6 +435,11 @@ struct ZbWinH264Enc {
         out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        // Explicitly tag BT.709 Studio Range (16..235) so macOS VideoToolbox never double-stretches colors!
+        out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        out_type->SetUINT32(MF_MT_VIDEO_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -445,6 +450,10 @@ struct ZbWinH264Enc {
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        in_type->SetUINT32(MF_MT_VIDEO_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w, enc_h);
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -524,6 +533,28 @@ struct ZbWinH264Enc {
         video_ctx->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &src_rc);
         video_ctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &dst_rc);
         video_ctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &dst_rc);
+
+        // Accurate sRGB Full-Range (0..255) -> BT.709 Studio-Range (16..235) conversion
+        // prevents blown-out / overexposed highlights on macOS VideoToolbox.
+        ComPtr<ID3D11VideoContext1> vctx1;
+        if (SUCCEEDED(video_ctx.As(&vctx1))) {
+            vctx1->VideoProcessorSetStreamColorSpace1(vp.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            vctx1->VideoProcessorSetOutputColorSpace1(vp.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        } else {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+            in_cs.Usage = 0;
+            in_cs.RGB_Range = 0;  // Full 0..255
+            in_cs.YCbCr_Matrix = 1;  // BT.709
+            in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            video_ctx->VideoProcessorSetStreamColorSpace(vp.Get(), 0, &in_cs);
+
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+            out_cs.Usage = 0;
+            out_cs.RGB_Range = 1;
+            out_cs.YCbCr_Matrix = 1;  // BT.709
+            out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            video_ctx->VideoProcessorSetOutputColorSpace(vp.Get(), &out_cs);
+        }
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
@@ -1067,6 +1098,9 @@ struct ZbWinNativeViewer {
     }
 
     void SendInput(uint8_t kind, int32_t a, int32_t b) {
+        if (kind == 5 && b >= 15) {
+            init_fps = std::clamp(b, 15, 144);
+        }
         uint8_t pkt[10];
         pkt[0] = 0x03;
         pkt[1] = kind;
@@ -1122,6 +1156,9 @@ struct ZbWinNativeViewer {
         switch (msg) {
             case WM_ERASEBKGND:
                 return 1;
+            case WM_MOUSEACTIVATE:
+                SetFocus(hwnd);
+                return MA_ACTIVATE;
             case WM_SETCURSOR:
                 if (LOWORD(lp) == HTCLIENT) {
                     SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
@@ -1326,12 +1363,13 @@ struct ZbWinNativeViewer {
         scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = 2;
+        // Triple-buffered FLIP_DISCARD unlocks >60 FPS (100/120/144 FPS) even on 60Hz DWM without
+        // blocking Present(0, ...) while always presenting the freshest frame!
+        scd.BufferCount = 3;
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.Scaling = DXGI_SCALING_STRETCH;
         scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-                    (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        scd.Flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
         if (FAILED(factory2->CreateSwapChainForHwnd(
                 device.Get(), video_hwnd, &scd, nullptr, nullptr, &swap_chain))) {
@@ -1346,7 +1384,7 @@ struct ZbWinNativeViewer {
 
         ComPtr<IDXGISwapChain2> sc2;
         if (SUCCEEDED(swap_chain.As(&sc2))) {
-            sc2->SetMaximumFrameLatency(1);
+            sc2->SetMaximumFrameLatency(2);
         }
 
         if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr))) {
@@ -1409,10 +1447,10 @@ struct ZbWinNativeViewer {
         vp_src_h = 0;
         ctx->Flush();
 
-        UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-                     (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
-        if (FAILED(swap_chain->ResizeBuffers(2, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, flags))) {
-            swap_chain->ResizeBuffers(2, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        UINT flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        if (FAILED(swap_chain->ResizeBuffers(3, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, flags))) {
+            allow_tearing = false;
+            swap_chain->ResizeBuffers(3, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
         }
         sc_w = nw;
         sc_h = nh;
@@ -1531,12 +1569,23 @@ struct ZbWinNativeViewer {
         video_ctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &dst_rc);
         video_ctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &out_rc);
 
+        // Accurate BT.709 Studio-Range (16..235) NV12 -> Full-Range (0..255) sRGB BGRA
+        ComPtr<ID3D11VideoContext1> vctx1;
+        if (SUCCEEDED(video_ctx.As(&vctx1))) {
+            vctx1->VideoProcessorSetStreamColorSpace1(vp.Get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            vctx1->VideoProcessorSetOutputColorSpace1(vp.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        }
+
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
         if (SUCCEEDED(video_ctx->VideoProcessorBlt(vp.Get(), sc_out_view.Get(), 0, 1, &stream))) {
-            swap_chain->Present(0, allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-            return true;
+            HRESULT phr = swap_chain->Present(0, allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            if (FAILED(phr) && allow_tearing) {
+                allow_tearing = false;
+                phr = swap_chain->Present(0, 0);
+            }
+            return SUCCEEDED(phr);
         }
         return false;
     }
