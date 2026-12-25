@@ -63,6 +63,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     private var liveClient: ZBMacLiveClient?
     private var videoChannel: FlutterMethodChannel?
     private var permChannel: FlutterMethodChannel?
+    private var lastLeftMouseDownEvent: NSEvent?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            lastLeftMouseDownEvent = event
+        }
+        super.sendEvent(event)
+    }
 
     override func awakeFromNib() {
         let controller = FlutterViewController()
@@ -238,8 +246,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             result(self.styleMask.contains(.fullScreen))
 
         case "startWindowDrag":
-            if let ev = NSApp.currentEvent {
-                self.performDrag(with: ev)
+            if !self.styleMask.contains(.fullScreen) {
+                let candidate = (NSApp.currentEvent?.type == .leftMouseDown)
+                    ? NSApp.currentEvent
+                    : lastLeftMouseDownEvent
+                if let ev = candidate, ev.type == .leftMouseDown, ev.clickCount == 1 {
+                    self.performDrag(with: ev)
+                }
             }
             result(nil)
 

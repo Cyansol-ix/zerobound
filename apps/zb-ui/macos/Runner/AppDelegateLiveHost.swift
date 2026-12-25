@@ -144,6 +144,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let eventSource: CGEventSource?
     private let streamLock = NSLock()
+    private let inputStateLock = NSLock()
 
     private var stream: SCStream?
     private var activeDisplay: SCDisplay?
@@ -234,10 +235,14 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         displayBounds = bounds
         displayWidth = max(1280, Int(bounds.width.rounded()))
         displayHeight = max(720, Int(bounds.height.rounded()))
+        inputStateLock.lock()
         lastX = bounds.midX
         lastY = bounds.midY
+        inputStateLock.unlock()
         // Default targetMaxWidth to host's real display width (e.g. 2560 on 2K Mac!)
+        streamLock.lock()
         targetMaxWidth = displayWidth
+        streamLock.unlock()
 
         // Send 8B "ZBOK<w:u16 LE><h:u16 LE>"
         let w16 = UInt16(min(displayWidth, 65535)).littleEndian
@@ -261,7 +266,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // 3. Read 10B real-time input & dynamic config packets
         var pkt = [UInt8](repeating: 0, count: 10)
-        while !closed && readExact(&pkt, count: 10) {
+        while !isSessionClosed() && readExact(&pkt, count: 10) {
             if pkt[0] == 0x05 { continue } // Ping
             guard pkt[0] == 0x03 else { break }
             let kind = pkt[1]
@@ -271,6 +276,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             if kind == 5 {
                 // SET_CONFIG: a = max_width, b = fps
                 var changed = false
+                streamLock.lock()
                 if a >= 640 {
                     let nw = min(max(Int(a), 640), 3840)
                     if nw != targetMaxWidth { targetMaxWidth = nw; changed = true }
@@ -279,6 +285,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     let nf = min(max(Int(b), 15), 144)
                     if nf != targetFps { targetFps = nf; changed = true }
                 }
+                streamLock.unlock()
                 if changed {
                     applyStreamConfiguration()
                 }
@@ -299,8 +306,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     let nw = min(max(Int(a), 640), 3840)
                     let nf = Int(b & 0xFFFF)
                     var changed = false
+                    streamLock.lock()
                     if nw != targetMaxWidth { targetMaxWidth = nw; changed = true }
                     if nf >= 15 && nf <= 144 && nf != targetFps { targetFps = nf; changed = true }
+                    streamLock.unlock()
                     if changed { applyStreamConfiguration() }
                 }
             } else {
@@ -311,6 +320,13 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         closeSession()
     }
 
+    private func isSessionClosed() -> Bool {
+        streamLock.lock()
+        let v = closed
+        streamLock.unlock()
+        return v
+    }
+
     private func targetBitrateBps() -> Int {
         // Balanced low-latency LAN bitrates (6..32 Mbps) prevent Wi-Fi micro-burst bufferbloat.
         if qualityPct >= 90 { return 32_000_000 }
@@ -319,45 +335,51 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return 6_000_000
     }
 
-    private func buildStreamConfig(display: SCDisplay) -> SCStreamConfiguration {
+    private func buildStreamConfig(display: SCDisplay, maxW: Int, fps: Int) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
         let srcW = max(1, display.width)
         let srcH = max(1, display.height)
-        let capW = min(srcW, targetMaxWidth)
+        let capW = min(srcW, maxW)
         let capH = max(2, (srcH * capW) / srcW)
         cfg.width = capW & ~1
         cfg.height = capH & ~1
         cfg.pixelFormat = useH264 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(targetFps, 144))))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(fps, 144))))
         cfg.queueDepth = 2
         cfg.showsCursor = true
         return cfg
     }
 
     private func attachAndStartStream(display: SCDisplay) {
-        guard !closed else { return }
         streamLock.lock()
+        if closed {
+            streamLock.unlock()
+            return
+        }
         activeDisplay = display
         streamStarted = false
-        streamLock.unlock()
-
+        let curMaxW = targetMaxWidth
+        let curFps = targetFps
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let cfg = buildStreamConfig(display: display)
+        let cfg = buildStreamConfig(display: display, maxW: curMaxW, fps: curFps)
         let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
         do {
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-            streamLock.lock()
             self.stream = scStream
             streamLock.unlock()
             scStream.startCapture { [weak self] err in
                 guard let self = self else { return }
                 if err != nil {
-                    // Cached display may have changed (monitor plugged/unplugged); invalidate cache.
                     MacLiveHost.shared.setCachedDisplay(nil)
                     self.closeSession()
                     return
                 }
                 self.streamLock.lock()
+                if self.closed {
+                    self.streamLock.unlock()
+                    scStream.stopCapture { _ in }
+                    return
+                }
                 self.streamStarted = true
                 let needApply = self.pendingConfigUpdate
                 self.pendingConfigUpdate = false
@@ -367,6 +389,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         } catch {
+            streamLock.unlock()
             MacLiveHost.shared.setCachedDisplay(nil)
             closeSession()
         }
@@ -379,7 +402,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in
-            guard let self = self, !self.closed, err == nil, let display = content?.displays.first else {
+            guard let self = self, !self.isSessionClosed(), err == nil, let display = content?.displays.first else {
                 return
             }
             MacLiveHost.shared.setCachedDisplay(display)
@@ -389,9 +412,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func applyStreamConfiguration() {
         streamLock.lock()
+        if closed {
+            streamLock.unlock()
+            return
+        }
         let started = streamStarted
         let scStream = stream
         let display = activeDisplay
+        let curMaxW = targetMaxWidth
+        let curFps = targetFps
         if !started {
             pendingConfigUpdate = true
             streamLock.unlock()
@@ -400,12 +429,12 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.unlock()
 
         guard let sc = scStream, let disp = display else { return }
-        let cfg = buildStreamConfig(display: disp)
+        let cfg = buildStreamConfig(display: disp, maxW: curMaxW, fps: curFps)
         sc.updateConfiguration(cfg) { _ in }
         vtLock.lock()
         if let vt = vtSession {
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 10) as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 10) as CFNumber)
         }
         forceNextKeyFrame = true
         vtLock.unlock()
@@ -458,8 +487,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         // CRITICAL: Baseline Profile emits `profile_idc=66, poc_type=2`, guaranteeing ZERO reorder
         // frame buffering (0 ms decoder queue delay) in Windows MediaFoundation H.264 Decoder MFT!
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 10) as CFNumber)
+        streamLock.lock()
+        let curFps = targetFps
+        streamLock.unlock()
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 10) as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -477,7 +509,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !closed,
+        guard type == .screen, !isSessionClosed(),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
@@ -506,7 +538,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 frameProperties: frameProps,
                 infoFlagsOut: nil
             ) { [weak self] status, _, encodedSample in
-                guard status == noErr, let self = self, !self.closed,
+                guard status == noErr, let self = self, !self.isSessionClosed(),
                       let sample = encodedSample else {
                     return
                 }
@@ -520,7 +552,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let q = Double(qualityPct) / 100.0
         encodeQueue.async { [weak self] in
             defer { self?.encodeSem.signal() }
-            guard let self = self, !self.closed else { return }
+            guard let self = self, !self.isSessionClosed() else { return }
             let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
             self.ctxLock.lock()
             let ctx = self.ciContexts[self.ctxIndex % self.ciContexts.count]
@@ -623,7 +655,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     /// calling CGWarpMouseCursorPosition (which triggers HID suppression & fails to unhide).
     private func wakeMacHidSystem(force: Bool) {
         let now = CFAbsoluteTimeGetCurrent()
+        inputStateLock.lock()
         if !force && (now - lastHidWakeTime) < 10.0 {
+            inputStateLock.unlock()
             return
         }
         lastHidWakeTime = now
@@ -645,8 +679,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 lastX = curPt.x
                 lastY = curPt.y
             }
-            let pt1 = CGPoint(x: min(displayBounds.maxX - 1, lastX + 1), y: lastY)
-            let pt0 = CGPoint(x: lastX, y: lastY)
+            let lx = lastX
+            let ly = lastY
+            inputStateLock.unlock()
+            let pt1 = CGPoint(x: min(displayBounds.maxX - 1, lx + 1), y: ly)
+            let pt0 = CGPoint(x: lx, y: ly)
             if let ev1 = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt1, mouseButton: .left) {
                 ev1.setIntegerValueField(.mouseEventDeltaX, value: 1)
                 ev1.setIntegerValueField(.mouseEventDeltaY, value: 0)
@@ -657,7 +694,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 ev0.setIntegerValueField(.mouseEventDeltaY, value: 0)
                 ev0.post(tap: .cghidEventTap)
             }
+            return
         }
+        inputStateLock.unlock()
     }
 
     private func injectInput(kind: UInt8, a: Int32, b: Int32) {
@@ -666,6 +705,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         // WindowServer's HID cursor/hover/focus layer wakes & unhides immediately on frame 0
         // without requiring a physical mouse touch on the Mac!
         let tap = CGEventTapLocation.cghidEventTap
+        inputStateLock.lock()
+        defer { inputStateLock.unlock() }
         switch kind {
         case 1: // MOUSE_ABS
             let normX = CGFloat(min(max(Int(a), 0), 65535)) / 65535.0
@@ -783,27 +824,27 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func releaseHeldInputs() {
+        inputStateLock.lock()
         let tap = CGEventTapLocation.cghidEventTap
         let pt = CGPoint(x: lastX, y: lastY)
-        if leftDown {
-            leftDown = false
-            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-                ev.post(tap: tap)
-            }
-        }
-        if rightDown {
-            rightDown = false
-            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
-                ev.post(tap: tap)
-            }
-        }
-        if middleDown {
-            middleDown = false
-            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
-                ev.post(tap: tap)
-            }
-        }
+        let relLeft = leftDown
+        let relRight = rightDown
+        let relMiddle = middleDown
+        leftDown = false
+        rightDown = false
+        middleDown = false
         activeModifiers = []
+        inputStateLock.unlock()
+
+        if relLeft, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+            ev.post(tap: tap)
+        }
+        if relRight, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
+            ev.post(tap: tap)
+        }
+        if relMiddle, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
+            ev.post(tap: tap)
+        }
     }
 
     private static func hidToMacKeyCode(_ hid: UInt16) -> CGKeyCode? {
@@ -908,20 +949,33 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func closeSession() {
-        guard !closed else { return }
+        streamLock.lock()
+        if closed {
+            streamLock.unlock()
+            return
+        }
         closed = true
-        releaseHeldInputs()
-        stream?.stopCapture { _ in }
+        let scToStop = stream
         stream = nil
+        activeDisplay = nil
+        streamStarted = false
+        pendingConfigUpdate = false
+        streamLock.unlock()
+
+        releaseHeldInputs()
+        scToStop?.stopCapture { _ in }
         vtLock.lock()
         if let vt = vtSession {
             VTCompressionSessionInvalidate(vt)
             vtSession = nil
         }
         vtLock.unlock()
-        if hidWakeAssertion != 0 {
-            IOPMAssertionRelease(hidWakeAssertion)
-            hidWakeAssertion = 0
+        inputStateLock.lock()
+        let aid = hidWakeAssertion
+        hidWakeAssertion = 0
+        inputStateLock.unlock()
+        if aid != 0 {
+            IOPMAssertionRelease(aid)
         }
         Darwin.shutdown(fd, SHUT_RDWR)
         Darwin.close(fd)

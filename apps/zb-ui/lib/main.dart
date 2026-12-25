@@ -71,7 +71,7 @@ class _ViewerLaunchArgs {
       } else if (arg.startsWith('--height=')) {
         height = int.tryParse(arg.substring('--height='.length)) ?? 1080;
       } else if (arg.startsWith('--fps=')) {
-        fps = int.tryParse(arg.substring('--fps='.length)) ?? 60;
+        fps = int.tryParse(arg.substring('--fps='.length)) ?? 120;
       } else if (arg.startsWith('--quality=')) {
         quality = int.tryParse(arg.substring('--quality='.length)) ?? 78;
       } else if (arg == '--fill=1') {

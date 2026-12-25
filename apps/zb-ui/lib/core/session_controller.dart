@@ -1329,6 +1329,8 @@ class SessionController extends ChangeNotifier {
       }
       if (snap.cornerBtnClicked) {
         _onWinCornerMenuRequested?.call();
+        // TrackPopupMenuEx blocks synchronously; discard pre-menu stale snapshot fields!
+        return;
       }
       if (snap.isFullscreen != _isFullscreen) {
         _isFullscreen = snap.isFullscreen;
@@ -1476,6 +1478,7 @@ class SessionController extends ChangeNotifier {
     _activeSessionId = 0;
     _privacyScreenEnabled = false;
     _superScreenEnabled = false;
+    _isFullscreen = false;
     _lifecycle = SessionLifecycleState.idle;
     notifyListeners();
   }

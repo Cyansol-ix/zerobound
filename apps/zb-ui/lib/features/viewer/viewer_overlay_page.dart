@@ -212,6 +212,37 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     });
   }
 
+  @override
+  void didUpdateWidget(covariant ViewerOverlayPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerUpdated);
+      oldWidget.controller.onNativeVideoClicked = null;
+      oldWidget.controller.onWinTopEdgeHover = null;
+      oldWidget.controller.onWinCornerMenuRequested = null;
+
+      _lastIsFullscreen = widget.controller.isFullscreen;
+      _lastAutoHide = widget.controller.autoHideTopBar;
+      widget.controller.addListener(_onControllerUpdated);
+      widget.controller.onNativeVideoClicked = () {
+        if (mounted && _toolbarExpanded) {
+          _setControlCenterState(expanded: false, submenu: null);
+        }
+      };
+      widget.controller.onWinTopEdgeHover = () {
+        if (mounted && _isAutoHideActive && !_topBarRevealed) {
+          _revealTopBar();
+        }
+      };
+      widget.controller.onWinCornerMenuRequested = () {
+        if (mounted && widget.controller.isWinNativeViewerActive) {
+          _openWindowsNativeControlMenu();
+        }
+      };
+      _syncNativeTopInset(force: true);
+    }
+  }
+
   void _onControllerUpdated() {
     if (!mounted) return;
     final ctrl = widget.controller;
@@ -674,6 +705,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                     height: 6,
                     child: MouseRegion(
                       opaque: false,
+                      hitTestBehavior: HitTestBehavior.translucent,
                       onEnter: (_) => _revealTopBar(),
                       child: const SizedBox.expand(),
                     ),
@@ -841,11 +873,18 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             ),
           ),
           Expanded(
-            child: GestureDetector(
+            child: Listener(
               behavior: HitTestBehavior.translucent,
-              onPanStart: (_) => ctrl.startMacWindowDrag(),
-              onDoubleTap: () => unawaited(ctrl.toggleFullscreen()),
-              child: const SizedBox.expand(),
+              onPointerDown: (PointerDownEvent ev) {
+                if ((ev.buttons & kPrimaryMouseButton) != 0) {
+                  ctrl.startMacWindowDrag();
+                }
+              },
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onDoubleTap: () => unawaited(ctrl.toggleFullscreen()),
+                child: const SizedBox.expand(),
+              ),
             ),
           ),
           Tooltip(

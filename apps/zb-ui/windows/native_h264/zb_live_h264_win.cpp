@@ -71,21 +71,23 @@ struct ThreadHiResTimer {
 
 void SleepMicrosecondsHiRes(int64_t wait_us) {
     if (wait_us <= 0) return;
+    thread_local ThreadHiResTimer timer;
+    if (wait_us >= 100 && timer.handle) {
+        // Always yield CPU to kernel high-res waitable timer (0.5ms resolution) so we NEVER
+        // busy-spin a core at 100% CPU while waiting for HW MFT or idle DXGI frames!
+        const int64_t sleep_us = (wait_us > 800) ? (wait_us - 300) : wait_us;
+        LARGE_INTEGER due{};
+        due.QuadPart = -(sleep_us * 10LL);
+        if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer.handle, 50);
+        }
+        if (wait_us <= 800) return;
+    }
     LARGE_INTEGER freq{}, start{}, now{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
-    const int64_t target_ticks = start.QuadPart + (wait_us * freq.QuadPart) / 1000000LL;
-
-    if (wait_us > 700) {
-        thread_local ThreadHiResTimer timer;
-        if (timer.handle) {
-            LARGE_INTEGER due{};
-            due.QuadPart = -((wait_us - 450) * 10LL);
-            if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
-                WaitForSingleObject(timer.handle, 50);
-            }
-        }
-    }
+    const int64_t spin_us = (wait_us > 800) ? 300 : wait_us;
+    const int64_t target_ticks = start.QuadPart + (spin_us * freq.QuadPart) / 1000000LL;
     for (;;) {
         QueryPerformanceCounter(&now);
         if (now.QuadPart >= target_ticks) break;
@@ -589,6 +591,8 @@ struct ZbWinH264Enc {
     int64_t frame_index = 0;
 
     std::vector<uint8_t> cached_sps_pps;
+    std::deque<std::vector<uint8_t>> pending_outputs;
+    std::vector<uint8_t> scratch_out_buf;
 
     bool InitD3DAndDup(uint32_t target_max_w, uint32_t target_max_h, bool want_super_screen) {
         // Auto-activate Super Screen when explicitly requested OR when client wants a resolution
@@ -1167,8 +1171,10 @@ struct ZbWinH264Enc {
         return written;
     }
 
-    int32_t PumpAsyncEventsNonBlocking(uint8_t* out_buf, uint32_t out_cap) {
-        int32_t latest_written = 0;
+    void PumpAsyncEventsNonBlocking() {
+        if (scratch_out_buf.size() < 4 * 1024 * 1024) {
+            scratch_out_buf.resize(4 * 1024 * 1024);
+        }
         for (int i = 0; i < 16; ++i) {
             ComPtr<IMFMediaEvent> evt;
             HRESULT hr = event_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
@@ -1179,14 +1185,33 @@ struct ZbWinH264Enc {
                 pending_need_input++;
             } else if (met == METransformHaveOutput) {
                 if (frames_in_flight > 0) frames_in_flight--;
-                int32_t n = DrainOutputSample(out_buf, out_cap);
-                if (n > 0) latest_written = n;
+                int32_t n = DrainOutputSample(scratch_out_buf.data(), static_cast<uint32_t>(scratch_out_buf.size()));
+                if (n > 0) {
+                    // Preserve EVERY encoded H.264 AU in strict FIFO order (never overwrite an unread P-frame!)
+                    if (pending_outputs.size() < 8) {
+                        pending_outputs.emplace_back(scratch_out_buf.begin(), scratch_out_buf.begin() + n);
+                    }
+                }
             }
         }
-        return latest_written;
+    }
+
+    int32_t PopPendingOutput(uint8_t* out_buf, uint32_t out_cap) {
+        if (pending_outputs.empty()) return 0;
+        std::vector<uint8_t> front = std::move(pending_outputs.front());
+        pending_outputs.pop_front();
+        if (front.size() > out_cap) return 0;
+        std::memcpy(out_buf, front.data(), front.size());
+        return static_cast<int32_t>(front.size());
     }
 
     int32_t Step(uint32_t timeout_ms, bool force_idr, uint8_t* out_buf, uint32_t out_cap) {
+        if (is_async_hw && event_gen) {
+            PumpAsyncEventsNonBlocking();
+            if (!pending_outputs.empty()) {
+                return PopPendingOutput(out_buf, out_cap);
+            }
+        }
         if (!dup && !RecreateDuplication()) return -1;
 
         ComPtr<IDXGIResource> res;
@@ -1227,14 +1252,13 @@ struct ZbWinH264Enc {
         if (!in_sample) return 0;
 
         if (is_async_hw && event_gen) {
-            int32_t ready_out = PumpAsyncEventsNonBlocking(out_buf, out_cap);
-            // Sub-millisecond wait (NEVER Sleep(1)!) so HW MFT accepts every captured frame cleanly.
+            PumpAsyncEventsNonBlocking();
+            // Kernel high-res timer wait (zero busy-spin!) so HW MFT accepts every captured frame cleanly.
             if (pending_need_input == 0) {
                 const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
                 while (pending_need_input == 0 && std::chrono::steady_clock::now() < wait_deadline) {
-                    SleepMicrosecondsHiRes(250);
-                    int32_t o = PumpAsyncEventsNonBlocking(out_buf, out_cap);
-                    if (o > 0) ready_out = o;
+                    SleepMicrosecondsHiRes(500);
+                    PumpAsyncEventsNonBlocking();
                 }
             }
             if (pending_need_input > 0) {
@@ -1244,16 +1268,21 @@ struct ZbWinH264Enc {
                     frames_in_flight++;
                 }
             }
-            if (ready_out > 0) return ready_out;
-            // Wait up to 6ms with sub-ms hi-res timer for HW encode completion (NVENC/QSV/AMF
+            if (!pending_outputs.empty()) {
+                return PopPendingOutput(out_buf, out_cap);
+            }
+            // Wait up to 6ms via kernel hi-res timer for HW encode completion (NVENC/QSV/AMF
             // finishes in 1-2.5ms) so every captured frame emits immediately with zero FPS halving!
             const auto out_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
             while (std::chrono::steady_clock::now() < out_deadline) {
-                int32_t out = PumpAsyncEventsNonBlocking(out_buf, out_cap);
-                if (out > 0) return out;
-                SleepMicrosecondsHiRes(250);
+                PumpAsyncEventsNonBlocking();
+                if (!pending_outputs.empty()) {
+                    return PopPendingOutput(out_buf, out_cap);
+                }
+                SleepMicrosecondsHiRes(500);
             }
-            return PumpAsyncEventsNonBlocking(out_buf, out_cap);
+            PumpAsyncEventsNonBlocking();
+            return PopPendingOutput(out_buf, out_cap);
         }
 
         hr = mft->ProcessInput(0, in_sample.Get(), 0);
@@ -1437,6 +1466,10 @@ struct ZbWinNativeViewer {
     LONG saved_style = 0;
     LONG saved_ex_style = 0;
     WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
+    int last_corner_w = 0;
+    int last_corner_h = 0;
+    int last_stats_w = 0;
+    int last_stats_h = 0;
 
     // Network config
     std::string host;
@@ -1526,7 +1559,8 @@ struct ZbWinNativeViewer {
         const int ch = std::max(1, static_cast<int>(prc.bottom - prc.top));
         const bool minimized = IsIconic(parent_hwnd) != FALSE;
 
-        // 1. Floating top-right corner "控制中心" icon pill (shown ONLY when top bar is hidden!)
+        // 1. Floating top-right corner "控制中心" icon pill (owned WS_POPUP so DWM composites
+        //    it cleanly ABOVE DXGI FLIP_DISCARD video_hwnd, never occluded behind video!).
         if (corner_btn_hwnd) {
             const bool show_corner = !minimized && top_inset_dip == 0 && state.load(std::memory_order_relaxed) == 1;
             if (show_corner) {
@@ -1534,17 +1568,27 @@ struct ZbWinNativeViewer {
                 const int bh = DipToPx(26);
                 const int margin_r = DipToPx(12);
                 const int margin_t = DipToPx(8);
-                const int bx = std::max(4, cw - bw - margin_r);
-                SetWindowPos(corner_btn_hwnd, HWND_TOP, bx, margin_t, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                HRGN rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, DipToPx(8), DipToPx(8));
-                SetWindowRgn(corner_btn_hwnd, rgn, TRUE);
+                POINT tr{std::max(4, cw - bw - margin_r), margin_t};
+                ClientToScreen(parent_hwnd, &tr);
+                SetWindowPos(
+                    corner_btn_hwnd, nullptr, tr.x, tr.y, bw, bh,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if (bw != last_corner_w || bh != last_corner_h) {
+                    HRGN rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, DipToPx(8), DipToPx(8));
+                    if (rgn && !SetWindowRgn(corner_btn_hwnd, rgn, TRUE)) {
+                        DeleteObject(rgn);
+                    }
+                    last_corner_w = bw;
+                    last_corner_h = bh;
+                }
                 InvalidateRect(corner_btn_hwnd, nullptr, FALSE);
             } else {
                 ShowWindow(corner_btn_hwnd, SW_HIDE);
             }
         }
 
-        // 2. Bottom-right dark translucent monospace stats HUD (matches UU Remote Figs 3 & 4!)
+        // 2. Bottom-right dark translucent monospace stats HUD (owned WS_POPUP with SWP_NOZORDER
+        //    so it stays cleanly above parent_hwnd without stealing global foreground Z-order!).
         if (stats_hwnd) {
             const bool show_hud = !minimized &&
                                   stats_hud_visible.load(std::memory_order_relaxed) &&
@@ -1555,9 +1599,17 @@ struct ZbWinNativeViewer {
                 const int margin = DipToPx(10);
                 POINT br{std::max(0, cw - hw - margin), std::max(0, ch - hh - margin)};
                 ClientToScreen(parent_hwnd, &br);
-                SetWindowPos(stats_hwnd, HWND_TOP, br.x, br.y, hw, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                HRGN rgn = CreateRoundRectRgn(0, 0, hw + 1, hh + 1, DipToPx(6), DipToPx(6));
-                SetWindowRgn(stats_hwnd, rgn, TRUE);
+                SetWindowPos(
+                    stats_hwnd, nullptr, br.x, br.y, hw, hh,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if (hw != last_stats_w || hh != last_stats_h) {
+                    HRGN rgn = CreateRoundRectRgn(0, 0, hw + 1, hh + 1, DipToPx(6), DipToPx(6));
+                    if (rgn && !SetWindowRgn(stats_hwnd, rgn, TRUE)) {
+                        DeleteObject(rgn);
+                    }
+                    last_stats_w = hw;
+                    last_stats_h = hh;
+                }
                 InvalidateRect(stats_hwnd, nullptr, FALSE);
             } else {
                 ShowWindow(stats_hwnd, SW_HIDE);
@@ -1602,7 +1654,10 @@ struct ZbWinNativeViewer {
             MONITORINFO mi{sizeof(MONITORINFO)};
             HMONITOR mon = MonitorFromWindow(parent_hwnd, MONITOR_DEFAULTTONEAREST);
             if (GetMonitorInfoW(mon, &mi)) {
-                SetWindowLongW(parent_hwnd, GWL_STYLE, (saved_style & ~(WS_OVERLAPPEDWINDOW)) | WS_POPUP);
+                SetWindowLongW(
+                    parent_hwnd,
+                    GWL_STYLE,
+                    (saved_style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP);
                 SetWindowPos(
                     parent_hwnd, HWND_TOP,
                     mi.rcMonitor.left, mi.rcMonitor.top,
@@ -2153,8 +2208,9 @@ struct ZbWinNativeViewer {
         if (!video_hwnd) return false;
 
         corner_btn_hwnd = CreateWindowExW(
-            0, kCornerBtnClass, L"",
-            WS_CHILD | WS_CLIPSIBLINGS,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kCornerBtnClass, L"",
+            WS_POPUP,
             0, 0, 30, 26,
             parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (corner_btn_hwnd) {

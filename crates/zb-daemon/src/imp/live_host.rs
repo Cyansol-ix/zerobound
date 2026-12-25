@@ -1395,15 +1395,15 @@ mod platform {
                         }
                     } else if n < 0 {
                         std::thread::sleep(Duration::from_millis(10));
-                    } else if frame_start.elapsed() < Duration::from_micros(500) {
-                        // Sub-millisecond yield when screen is idle (never quantize to 15.6ms!).
+                    } else if frame_start.elapsed() < Duration::from_millis(1) {
+                        // Kernel hi-res timer sleep (1ms, ~0% CPU, never 15.6ms) when screen is idle.
                         if let Some(pace_fn) = pace_us_fn {
-                            // SAFETY: High-resolution 500us waitable timer yield.
+                            // SAFETY: High-resolution 1ms waitable timer sleep (no busy-spin).
                             unsafe {
-                                pace_fn(500);
+                                pace_fn(1000);
                             }
                         } else {
-                            std::thread::yield_now();
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                 }
