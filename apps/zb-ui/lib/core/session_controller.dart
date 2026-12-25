@@ -25,6 +25,7 @@ import 'ffi_bridge.dart';
 import 'hud_models.dart';
 import 'ipc_client.dart';
 import 'win_h264_decoder.dart';
+import 'win_native_viewer.dart';
 
 /// Session lifecycle states for the ZeroBound client UI.
 enum SessionLifecycleState {
@@ -193,6 +194,9 @@ class SessionController extends ChangeNotifier {
   bool _macAccessibilityGranted = true;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
+  WinNativeViewer? _winNativeViewer;
+  Timer? _winViewerPollTimer;
+  VoidCallback? _onNativeVideoClicked;
   WinH264Decoder? _winH264Decoder;
   Socket? _liveSocket;
   StreamSubscription<Uint8List>? _liveSub;
@@ -247,7 +251,13 @@ class SessionController extends ChangeNotifier {
   String? get lastError => _lastError;
   Uint8List? get latestFrameBytes => _latestFrameBytes;
   ui.Image? get decodedFrame => _decodedFrame;
-  bool get isNativeVideoActive => _nativeMacVideoActive;
+  bool get isNativeVideoActive => _nativeMacVideoActive || _winNativeViewer != null;
+  bool get isWinNativeViewerActive => _winNativeViewer != null;
+  set onNativeVideoClicked(VoidCallback? cb) => _onNativeVideoClicked = cb;
+
+  void setWinPopoverHole({required bool open, int widthDip = 0, int heightDip = 0}) {
+    _winNativeViewer?.setPopoverHole(open: open, widthDip: widthDip, heightDip: heightDip);
+  }
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
   int get jpegQuality => _jpegQuality;
@@ -641,7 +651,7 @@ class SessionController extends ChangeNotifier {
 
   void updateStreamConfig(ZbStreamConfig next) {
     _streamConfig = next;
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive)) {
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
       _sendLiveInput(5, next.width, next.fps);
     }
     notifyListeners();
@@ -649,7 +659,7 @@ class SessionController extends ChangeNotifier {
 
   void setJpegQuality(int qualityPct) {
     _jpegQuality = qualityPct.clamp(35, 95);
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive)) {
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
       _sendLiveInput(6, _jpegQuality, 0);
     }
     notifyListeners();
@@ -661,6 +671,7 @@ class SessionController extends ChangeNotifier {
     if (_nativeMacVideoActive) {
       unawaited(_macVideoChannel.invokeMethod<void>('setFillViewport', <String, Object>{'fill': fill}));
     }
+    _winNativeViewer?.setFillViewport(fill);
     notifyListeners();
   }
 
@@ -815,7 +826,64 @@ class SessionController extends ChangeNotifier {
       }
     }
 
-    // 1B. Windows / cross-platform TCP ZBH2 (Hardware H.264 via zb_live_h264.dll) or ZBHI (JPEG)
+    // 1A-Win. Windows Zero-Copy Native GPU Viewer (D3D11VA hardware H.264 + DXGI FLIP_DISCARD
+    // SwapChain + native Win32 input on a dedicated C++ thread, zero Dart UI thread blocking!).
+    if (Platform.isWindows) {
+      final pin6 = (pinCode != null && pinCode.trim().length == 6) ? pinCode.trim() : '000000';
+      final nativeViewer = WinNativeViewer.tryStart(
+        host: config.targetAddr,
+        port: config.port,
+        pin: pin6,
+        targetWidth: 0, // 0 = follow host native resolution initially (e.g. 2560x1440 on 2K Mac)
+        fps: config.fps,
+        quality: _jpegQuality,
+        fillViewport: _fillViewport,
+        topInsetDip: 38,
+      );
+      if (nativeViewer != null) {
+        final deadline = DateTime.now().add(const Duration(seconds: 6));
+        WinViewerPollSnapshot snap = nativeViewer.poll();
+        while (snap.state == 0 && DateTime.now().isBefore(deadline) && !_disposed) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          snap = nativeViewer.poll();
+        }
+        if (snap.state == 1 && !_disposed) {
+          _winNativeViewer = nativeViewer;
+          _remoteScreenWidth = snap.remoteWidth;
+          _remoteScreenHeight = snap.remoteHeight;
+          _streamConfig = _streamConfig.copyWith(
+            width: _remoteScreenWidth,
+            height: _remoteScreenHeight,
+          );
+          _liveRttMs = snap.rttMs > 0 ? snap.rttMs : 1.0;
+          _lifecycle = SessionLifecycleState.streaming;
+          _metrics = ZbSessionMetrics(
+            sessionId: sessionId,
+            linkBadge: _inferInitialLinkBadge(config.targetAddr),
+            rttMs: _liveRttMs,
+            pipelineLatencyMs: _liveRttMs + 2.0,
+            fps: snap.fps,
+            bitrateKbps: snap.bitrateKbps,
+            packetLossPct: 0.0,
+          );
+          nativeViewer.show();
+          _startWinViewerPolling();
+          notifyListeners();
+          return true;
+        }
+        final errText = nativeViewer.getLastError();
+        nativeViewer.dispose();
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = errText.isNotEmpty
+            ? errText
+            : '连接远端主机 ${config.targetAddr}:${config.port} 超时或失败';
+        notifyListeners();
+        return false;
+      }
+    }
+
+    // 1B. Fallback TCP ZBH2 / ZBHI path (e.g. Linux / tests / missing DLL)
     _winH264Decoder?.dispose();
     _winH264Decoder = WinH264Decoder.tryOpen();
     final helloMagic = _winH264Decoder != null ? 'ZBH2' : 'ZBHI';
@@ -1088,8 +1156,50 @@ class SessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _startWinViewerPolling() {
+    _winViewerPollTimer?.cancel();
+    _winViewerPollTimer = Timer.periodic(const Duration(milliseconds: 80), (_) {
+      final v = _winNativeViewer;
+      if (_disposed || v == null || !isStreaming) return;
+      final snap = v.poll();
+      if (snap.videoClicked) {
+        _onNativeVideoClicked?.call();
+      }
+      if (snap.state != 1) {
+        final errText = v.getLastError();
+        if (errText.isNotEmpty) _lastError = errText;
+        unawaited(disconnect());
+        return;
+      }
+      final changed = snap.remoteWidth != _remoteScreenWidth ||
+          snap.remoteHeight != _remoteScreenHeight ||
+          (snap.fps - _metrics.fps).abs() >= 0.5 ||
+          (snap.bitrateKbps - _metrics.bitrateKbps).abs() >= 50;
+      if (changed) {
+        _remoteScreenWidth = snap.remoteWidth;
+        _remoteScreenHeight = snap.remoteHeight;
+        _liveRttMs = snap.rttMs > 0 ? snap.rttMs : _liveRttMs;
+        _metrics = ZbSessionMetrics(
+          sessionId: _activeSessionId,
+          linkBadge: _metrics.linkBadge,
+          rttMs: _liveRttMs,
+          pipelineLatencyMs: _liveRttMs + 2.0,
+          fps: snap.fps,
+          bitrateKbps: snap.bitrateKbps,
+          packetLossPct: 0.0,
+        );
+        notifyListeners();
+      }
+    });
+  }
+
   void _sendLiveInput(int kind, int a, int b) {
     if (!isStreaming) return;
+    final winV = _winNativeViewer;
+    if (winV != null) {
+      winV.sendInput(kind, a, b);
+      return;
+    }
     if (_nativeMacVideoActive) {
       unawaited(
         _macVideoChannel.invokeMethod<void>(
@@ -1115,6 +1225,11 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<void> _closeLiveSocket() async {
+    _winViewerPollTimer?.cancel();
+    _winViewerPollTimer = null;
+    final winV = _winNativeViewer;
+    _winNativeViewer = null;
+    winV?.dispose();
     if (_nativeMacVideoActive) {
       _nativeMacVideoActive = false;
       try {
@@ -1173,7 +1288,7 @@ class SessionController extends ChangeNotifier {
     _metricsTimer?.cancel();
     _metricsTimer = null;
 
-    final wasLiveTcp = _liveSocket != null || _nativeMacVideoActive;
+    final wasLiveTcp = _liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null;
     releaseAllKeys();
     await _closeLiveSocket();
     await setRelativePointerLock(false);
@@ -1209,7 +1324,7 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseAbs(int normX, int normY, {bool immediate = false}) {
     if (!isStreaming) return;
-    if (_liveSocket == null && !_nativeMacVideoActive) {
+    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
       _ffi.pushMouseAbs(_activeSessionId, normX, normY);
       return;
     }
@@ -1223,7 +1338,7 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseRel(int dx, int dy) {
     if (!isStreaming) return;
-    if (_liveSocket == null && !_nativeMacVideoActive) {
+    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
       _ffi.pushMouseRel(_activeSessionId, dx, dy);
     }
   }
@@ -1235,7 +1350,7 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedMouseButtons.remove(button);
     }
-    if (_liveSocket == null && !_nativeMacVideoActive) {
+    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
       _ffi.pushMouseButton(_activeSessionId, button, pressed);
     } else {
       _sendLiveInput(2, button, pressed ? 1 : 0);
@@ -1254,7 +1369,7 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedHidKeys.remove(hidScancode);
     }
-    if (_liveSocket == null && !_nativeMacVideoActive) {
+    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
       _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
     } else {
       _sendLiveInput(4, hidScancode, pressed ? 1 : 0);
@@ -1316,7 +1431,9 @@ class SessionController extends ChangeNotifier {
     _pressedHidKeys.clear();
     _pressedMouseButtons.clear();
 
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive)) {
+    _winNativeViewer?.releaseAllHeld();
+
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
       for (final hid in keys) {
         _sendLiveInput(4, hid, 0);
       }

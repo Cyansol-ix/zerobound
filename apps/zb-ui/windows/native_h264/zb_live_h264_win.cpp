@@ -1,6 +1,10 @@
-// ZeroBound Windows Live Hardware H.264 Capture/Encode (DXGI + MediaFoundation)
-// & Low-Latency H.264 Decoder DLL (zb_live_h264.dll).
-// Compiled with MSVC C++20 (/O2 /EHsc) and linked strictly with standard Windows SDK libs.
+// ZeroBound Windows Live Hardware H.264 Engine (zb_live_h264.dll):
+// 1. Host Capture & Encode: DXGI Desktop Duplication + GPU VideoProcessor NV12 + MF H.264 MFT.
+// 2. Client Zero-Copy GPU Viewer: Dedicated C++ Winsock TCP thread + D3D11VA/DXVA2 Hardware
+//    H.264 Decode (IMFDXGIDeviceManager) -> GPU ID3D11VideoProcessor (NV12 -> BGRA8) ->
+//    IDXGISwapChain1 (FLIP_DISCARD | ALLOW_TEARING, MaximumFrameLatency = 1) on native child
+//    HWND with sub-millisecond native Win32 mouse/wheel/keyboard forwarding.
+// 3. Fallback RGBA decoder API preserved for compatibility.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,9 +13,12 @@
 #define NOMINMAX
 #endif
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <windowsx.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -21,9 +28,15 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -38,11 +51,30 @@ void EnsureMfStarted() {
     });
 }
 
+std::once_flag g_wsa_once;
+void EnsureWsaStarted() {
+    std::call_once(g_wsa_once, []() {
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+}
+
+UINT QueryWindowDpi(HWND hwnd) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = reinterpret_cast<GetDpiForWindowFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    if (fn && hwnd) {
+        UINT dpi = fn(hwnd);
+        if (dpi >= 72 && dpi <= 480) return dpi;
+    }
+    return 96;
+}
+
 inline uint8_t ClampU8(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-// Fast 2-pixel-at-a-time BT.709 NV12 -> RGBA8888 conversion (~0.9 ms for 1080p, ~1.8 ms for 2K).
+// Fast 2-pixel-at-a-time BT.709 NV12 -> RGBA8888 conversion (for fallback decoder API).
 void ConvertNv12ToRgba(
     const uint8_t* nv12,
     uint32_t stride,
@@ -90,6 +122,96 @@ void ConvertNv12ToRgba(
             dst[3] = 255;
         }
     }
+}
+
+uint16_t WinVkToHid(WPARAM vk, LPARAM lparam) {
+    const bool extended = ((lparam >> 24) & 1) != 0;
+    const UINT scan = static_cast<UINT>((lparam >> 16) & 0xFF);
+    if (vk == VK_SHIFT) {
+        vk = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX);
+    } else if (vk == VK_CONTROL) {
+        vk = extended ? VK_RCONTROL : VK_LCONTROL;
+    } else if (vk == VK_MENU) {
+        vk = extended ? VK_RMENU : VK_LMENU;
+    }
+
+    if (vk >= 'A' && vk <= 'Z') return static_cast<uint16_t>(0x04 + (vk - 'A'));
+    if (vk >= '1' && vk <= '9') return static_cast<uint16_t>(0x1E + (vk - '1'));
+    switch (vk) {
+        case '0': return 0x27;
+        case VK_RETURN: return 0x28;
+        case VK_ESCAPE: return 0x29;
+        case VK_BACK: return 0x2A;
+        case VK_TAB: return 0x2B;
+        case VK_SPACE: return 0x2C;
+        case VK_OEM_MINUS: return 0x2D;
+        case VK_OEM_PLUS: return 0x2E;
+        case VK_OEM_4: return 0x2F;
+        case VK_OEM_6: return 0x30;
+        case VK_OEM_5: return 0x31;
+        case VK_OEM_1: return 0x33;
+        case VK_OEM_7: return 0x34;
+        case VK_OEM_3: return 0x35;
+        case VK_OEM_COMMA: return 0x36;
+        case VK_OEM_PERIOD: return 0x37;
+        case VK_OEM_2: return 0x38;
+        case VK_CAPITAL: return 0x39;
+        case VK_DELETE: return 0x4C;
+        case VK_RIGHT: return 0x4F;
+        case VK_LEFT: return 0x50;
+        case VK_DOWN: return 0x51;
+        case VK_UP: return 0x52;
+        case VK_LCONTROL: return 0xE0;
+        case VK_LSHIFT: return 0xE1;
+        case VK_LMENU: return 0xE2;
+        case VK_LWIN: return 0xE3;
+        case VK_RCONTROL: return 0xE4;
+        case VK_RSHIFT: return 0xE5;
+        case VK_RMENU: return 0xE6;
+        case VK_RWIN: return 0xE7;
+        default: return 0;
+    }
+}
+
+struct FindMainHwndCtx {
+    DWORD pid = 0;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK EnumProcessMainWindowProc(HWND hwnd, LPARAM lparam) {
+    auto* ctx = reinterpret_cast<FindMainHwndCtx*>(lparam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    wchar_t cls[64]{};
+    GetClassNameW(hwnd, cls, 64);
+    if (wcscmp(cls, L"FLUTTER_RUNNER_WIN32_WINDOW") == 0) {
+        ctx->found = hwnd;
+        return FALSE;
+    }
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc) || (rc.right - rc.left) < 100 || (rc.bottom - rc.top) < 100) {
+        return TRUE;
+    }
+    ctx->found = hwnd;
+    return FALSE;
+}
+
+BOOL CALLBACK EnsureChildClipSiblingsProc(HWND child, LPARAM /*lp*/) {
+    LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+    if ((style & WS_CLIPSIBLINGS) == 0) {
+        SetWindowLongPtrW(child, GWL_STYLE, style | WS_CLIPSIBLINGS);
+    }
+    return TRUE;
+}
+
+HWND FindCurrentProcessMainHwnd() {
+    FindMainHwndCtx ctx{};
+    ctx.pid = GetCurrentProcessId();
+    EnumWindows(EnumProcessMainWindowProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
 }
 
 }  // namespace
@@ -148,7 +270,6 @@ struct ZbWinH264Enc {
 
         if (!RecreateDuplication()) return false;
 
-        // Compute even target capture dimensions
         uint32_t cap_w = std::clamp(target_max_w, 640u, 3840u);
         if (src_w > cap_w) {
             enc_w = cap_w & ~1u;
@@ -230,7 +351,6 @@ struct ZbWinH264Enc {
         return SUCCEEDED(output1->DuplicateOutput(device.Get(), &dup));
     }
 
-    // One-shot GDI snapshot so an idle Windows desktop displays immediately (<30ms) upon connect.
     bool CaptureInitialGdiFrame() {
         HDC hdc_scr = GetDC(nullptr);
         if (!hdc_scr) return false;
@@ -250,7 +370,7 @@ struct ZbWinH264Enc {
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = static_cast<LONG>(src_w);
-        bmi.bmiHeader.biHeight = -static_cast<LONG>(src_h);  // top-down BGRA
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(src_h);
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
@@ -292,7 +412,7 @@ struct ZbWinH264Enc {
             api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
 
             v.vt = VT_UI4;
-            v.ulVal = 0;  // 0 = fastest real-time low-latency preset
+            v.ulVal = 0;
             api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
             v.vt = VT_UI4;
@@ -358,7 +478,6 @@ struct ZbWinH264Enc {
 
     bool InitEncoder() {
         MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, MFVideoFormat_H264};
-        // 1. Try Hardware Async MFT first (NVENC / AMD AMF / Intel QuickSync)
         {
             IMFActivate** activates = nullptr;
             UINT32 count = 0;
@@ -380,7 +499,6 @@ struct ZbWinH264Enc {
                 CoTaskMemFree(activates);
             }
         }
-        // 2. Fallback to built-in Windows synchronous low-latency H.264 MFT
         {
             ComPtr<IMFTransform> sw_mft;
             if (SUCCEEDED(CoCreateInstance(
@@ -436,7 +554,6 @@ struct ZbWinH264Enc {
             }
         }
 
-        // Copy compact GPU NV12 texture -> staging -> MF memory buffer
         ctx->CopyResource(nv12_staging.Get(), nv12_tex.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(nv12_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return nullptr;
@@ -567,7 +684,6 @@ struct ZbWinH264Enc {
         return written;
     }
 
-    // Drain any non-blocking events from async HW MFT without ever losing METransformNeedInput tokens.
     int32_t PumpAsyncEventsNonBlocking(uint8_t* out_buf, uint32_t out_cap) {
         int32_t latest_written = 0;
         for (int i = 0; i < 16; ++i) {
@@ -599,7 +715,6 @@ struct ZbWinH264Enc {
         }
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (!has_captured_frame) {
-                // Static Windows desktop on connect: grab immediate initial frame via GDI once.
                 if (!CaptureInitialGdiFrame()) return 0;
             } else if (!force_idr && frames_in_flight == 0) {
                 return 0;
@@ -629,10 +744,7 @@ struct ZbWinH264Enc {
         if (!in_sample) return 0;
 
         if (is_async_hw && event_gen) {
-            // 1. Collect any queued NeedInput / HaveOutput tokens non-blockingly.
             int32_t ready_out = PumpAsyncEventsNonBlocking(out_buf, out_cap);
-
-            // 2. On very first startup before any token arrived, wait briefly for NeedInput.
             if (pending_need_input == 0 && frames_in_flight == 0) {
                 for (int w = 0; w < 10 && pending_need_input == 0; ++w) {
                     Sleep(1);
@@ -640,8 +752,6 @@ struct ZbWinH264Enc {
                     if (o > 0) ready_out = o;
                 }
             }
-
-            // 3. Feed this frame if encoder has an input slot available.
             if (pending_need_input > 0) {
                 HRESULT pin_hr = mft->ProcessInput(0, in_sample.Get(), 0);
                 if (SUCCEEDED(pin_hr)) {
@@ -649,16 +759,11 @@ struct ZbWinH264Enc {
                     frames_in_flight++;
                 }
             }
-
             if (ready_out > 0) return ready_out;
-
-            // 4. Wait up to ~8ms in 1ms slices for hardware encoder to emit the frame immediately.
             for (int wait_ms = 0; wait_ms < 8; ++wait_ms) {
                 int32_t out = PumpAsyncEventsNonBlocking(out_buf, out_cap);
                 if (out > 0) return out;
                 if (pending_need_input > 0 && frames_in_flight <= 1) {
-                    // Encoder wants 1 more warm-up frame before first output; return immediately
-                    // so the caller feeds the next frame without stalling!
                     return 0;
                 }
                 Sleep(1);
@@ -666,7 +771,6 @@ struct ZbWinH264Enc {
             return PumpAsyncEventsNonBlocking(out_buf, out_cap);
         }
 
-        // Synchronous MFT path
         hr = mft->ProcessInput(0, in_sample.Get(), 0);
         if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return 0;
         return DrainOutputSample(out_buf, out_cap);
@@ -674,7 +778,7 @@ struct ZbWinH264Enc {
 };
 
 // ============================================================================
-// 2. Windows Client: MediaFoundation Low-Latency H.264 Decoder -> RGBA8888
+// 2. Windows Client: Fallback MediaFoundation H.264 Decoder -> RGBA8888
 // ============================================================================
 
 struct ZbWinH264Dec {
@@ -809,6 +913,958 @@ struct ZbWinH264Dec {
 };
 
 // ============================================================================
+// 3. Windows Zero-Copy Native GPU Client Viewer (D3D11VA + IDXGISwapChain1)
+// ============================================================================
+
+struct ZbWinNativeViewer {
+    // Lifecycle state: 0=connecting, 1=streaming, 2=error/closed, 3=perm_missing
+    std::atomic<int32_t> state{0};
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> fill_viewport{false};
+    std::atomic<bool> need_resize{false};
+    std::atomic<bool> user_clicked_video{false};
+
+    // Live metrics polled lock-free by Dart UI every 250ms
+    std::atomic<uint32_t> remote_w{1920};
+    std::atomic<uint32_t> remote_h{1080};
+    std::atomic<uint32_t> fps_x10{0};
+    std::atomic<uint32_t> bitrate_kbps{0};
+    std::atomic<uint32_t> rtt_x10{10};
+
+    // Window handles (created on Flutter's UI thread)
+    HWND parent_hwnd = nullptr;
+    HWND video_hwnd = nullptr;
+    WNDPROC orig_parent_proc = nullptr;
+    int32_t top_inset_dip = 38;
+    bool popover_open = false;
+    int32_t popover_w_dip = 0;
+    int32_t popover_h_dip = 0;
+
+    // Network config
+    std::string host;
+    uint16_t port = 47990;
+    std::string pin = "000000";
+    int32_t init_w = 0;
+    int32_t init_fps = 60;
+    int32_t init_quality = 78;
+
+    std::mutex err_mu;
+    std::string last_error;
+
+    // Socket & input send mutex
+    std::mutex send_mu;
+    SOCKET sock = INVALID_SOCKET;
+    std::chrono::steady_clock::time_point last_move_sent{};
+    std::set<uint16_t> pressed_keys;
+    std::set<int32_t> pressed_btns;
+
+    // D3D11 + DXGI SwapChain + D3D11VA MFT (owned strictly by worker thread)
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11VideoDevice> video_dev;
+    ComPtr<ID3D11VideoContext> video_ctx;
+    ComPtr<ID3D11VideoProcessorEnumerator> vp_enum;
+    ComPtr<ID3D11VideoProcessor> vp;
+    ComPtr<IDXGISwapChain1> swap_chain;
+    ComPtr<ID3D11VideoProcessorOutputView> sc_out_view;
+    ComPtr<ID3D11Texture2D> upload_nv12;
+    ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
+    UINT reset_token = 0;
+    bool allow_tearing = false;
+
+    ComPtr<IMFTransform> dec_mft;
+    bool dxva_active = false;
+    uint32_t dec_w = 0;
+    uint32_t dec_h = 0;
+    uint32_t dec_stride = 0;
+    uint32_t vp_src_w = 0;
+    uint32_t vp_src_h = 0;
+    uint32_t sc_w = 0;
+    uint32_t sc_h = 0;
+    int64_t dec_pts = 0;
+
+    std::thread worker;
+
+    static constexpr const wchar_t* kVideoWndClass = L"ZeroBoundNativeVideoChildWnd";
+    static constexpr const wchar_t* kParentProp = L"ZB_NATIVE_VIEWER_PTR";
+
+    void SetError(const std::string& msg, int32_t st = 2) {
+        {
+            std::lock_guard<std::mutex> lk(err_mu);
+            last_error = msg;
+        }
+        state.store(st, std::memory_order_release);
+    }
+
+    int TopBarPx() const {
+        UINT dpi = QueryWindowDpi(parent_hwnd);
+        return std::max(0, static_cast<int>(std::lround(top_inset_dip * (dpi / 96.0))));
+    }
+
+    void UpdateVideoRectAndRegion() {
+        if (!parent_hwnd || !video_hwnd) return;
+        RECT prc{};
+        GetClientRect(parent_hwnd, &prc);
+        const int top_px = TopBarPx();
+        const int w = std::max(1, static_cast<int>(prc.right - prc.left));
+        const int h = std::max(1, static_cast<int>(prc.bottom - prc.top) - top_px);
+        SetWindowPos(
+            video_hwnd, HWND_TOP, 0, top_px, w, h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (popover_open && popover_w_dip > 0 && popover_h_dip > 0) {
+            UINT dpi = QueryWindowDpi(parent_hwnd);
+            const int hw = std::min(w, static_cast<int>(std::lround(popover_w_dip * (dpi / 96.0))));
+            const int hh = std::min(h, static_cast<int>(std::lround(popover_h_dip * (dpi / 96.0))));
+            HRGN full = CreateRectRgn(0, 0, w, h);
+            HRGN hole = CreateRectRgn(std::max(0, w - hw), 0, w, hh);
+            CombineRgn(full, full, hole, RGN_DIFF);
+            DeleteObject(hole);
+            // SetWindowRgn takes ownership of `full`
+            SetWindowRgn(video_hwnd, full, TRUE);
+        } else {
+            SetWindowRgn(video_hwnd, nullptr, TRUE);
+        }
+        need_resize.store(true, std::memory_order_release);
+    }
+
+    void ComputeNormCursor(int client_x, int client_y, int32_t& out_u16_x, int32_t& out_u16_y) const {
+        RECT rc{};
+        GetClientRect(video_hwnd, &rc);
+        const double vw = std::max(1.0, static_cast<double>(rc.right - rc.left));
+        const double vh = std::max(1.0, static_cast<double>(rc.bottom - rc.top));
+        double nx = 0.0;
+        double ny = 0.0;
+        if (fill_viewport.load(std::memory_order_relaxed)) {
+            nx = std::clamp(client_x / vw, 0.0, 1.0);
+            ny = std::clamp(client_y / vh, 0.0, 1.0);
+        } else {
+            const double sw = std::max(1.0, static_cast<double>(remote_w.load(std::memory_order_relaxed)));
+            const double sh = std::max(1.0, static_cast<double>(remote_h.load(std::memory_order_relaxed)));
+            const double scale = std::min(vw / sw, vh / sh);
+            const double dw = std::max(1.0, sw * scale);
+            const double dh = std::max(1.0, sh * scale);
+            const double ox = (vw - dw) * 0.5;
+            const double oy = (vh - dh) * 0.5;
+            nx = std::clamp((client_x - ox) / dw, 0.0, 1.0);
+            ny = std::clamp((client_y - oy) / dh, 0.0, 1.0);
+        }
+        out_u16_x = std::clamp(static_cast<int32_t>(std::lround(nx * 65535.0)), 0, 65535);
+        out_u16_y = std::clamp(static_cast<int32_t>(std::lround(ny * 65535.0)), 0, 65535);
+    }
+
+    bool SendPacketRawLocked(const uint8_t* buf, int len) {
+        if (sock == INVALID_SOCKET) return false;
+        int off = 0;
+        while (off < len) {
+            int n = ::send(sock, reinterpret_cast<const char*>(buf + off), len - off, 0);
+            if (n <= 0) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    void SendInput(uint8_t kind, int32_t a, int32_t b) {
+        uint8_t pkt[10];
+        pkt[0] = 0x03;
+        pkt[1] = kind;
+        std::memcpy(pkt + 2, &a, 4);
+        std::memcpy(pkt + 6, &b, 4);
+        std::lock_guard<std::mutex> lk(send_mu);
+        SendPacketRawLocked(pkt, 10);
+    }
+
+    void SendMouseMoveFromPoint(int x, int y, bool immediate) {
+        if (state.load(std::memory_order_relaxed) != 1) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!immediate) {
+            auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_move_sent).count();
+            if (dt < 4) return;
+        }
+        last_move_sent = now;
+        int32_t ux = 0, uy = 0;
+        ComputeNormCursor(x, y, ux, uy);
+        SendInput(1, ux, uy);
+    }
+
+    void ReleaseAllHeld() {
+        std::vector<uint16_t> keys;
+        std::vector<int32_t> btns;
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            keys.assign(pressed_keys.begin(), pressed_keys.end());
+            btns.assign(pressed_btns.begin(), pressed_btns.end());
+            pressed_keys.clear();
+            pressed_btns.clear();
+            for (uint16_t k : keys) {
+                uint8_t pkt[10] = {0x03, 4};
+                int32_t a = k, b = 0;
+                std::memcpy(pkt + 2, &a, 4);
+                std::memcpy(pkt + 6, &b, 4);
+                SendPacketRawLocked(pkt, 10);
+            }
+            for (int32_t btn : btns) {
+                uint8_t pkt[10] = {0x03, 2};
+                int32_t b = 0;
+                std::memcpy(pkt + 2, &btn, 4);
+                std::memcpy(pkt + 6, &b, 4);
+                SendPacketRawLocked(pkt, 10);
+            }
+        }
+    }
+
+    static LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_SETCURSOR:
+                if (LOWORD(lp) == HTCLIENT) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    return TRUE;
+                }
+                break;
+            case WM_MOUSEMOVE:
+                self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), false);
+                return 0;
+            case WM_LBUTTONDOWN:
+            case WM_RBUTTONDOWN:
+            case WM_MBUTTONDOWN: {
+                self->user_clicked_video.store(true, std::memory_order_relaxed);
+                SetFocus(hwnd);
+                SetCapture(hwnd);
+                const int32_t btn = (msg == WM_LBUTTONDOWN) ? 0 : (msg == WM_RBUTTONDOWN ? 1 : 2);
+                self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), true);
+                {
+                    std::lock_guard<std::mutex> lk(self->send_mu);
+                    self->pressed_btns.insert(btn);
+                }
+                self->SendInput(2, btn, 1);
+                return 0;
+            }
+            case WM_LBUTTONUP:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONUP: {
+                const int32_t btn = (msg == WM_LBUTTONUP) ? 0 : (msg == WM_RBUTTONUP ? 1 : 2);
+                self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), true);
+                {
+                    std::lock_guard<std::mutex> lk(self->send_mu);
+                    self->pressed_btns.erase(btn);
+                    if (self->pressed_btns.empty() && GetCapture() == hwnd) {
+                        ReleaseCapture();
+                    }
+                }
+                self->SendInput(2, btn, 0);
+                return 0;
+            }
+            case WM_MOUSEWHEEL: {
+                const int32_t delta = GET_WHEEL_DELTA_WPARAM(wp);
+                const int32_t steps = (delta > 0) ? std::max(1, delta / 120) : std::min(-1, delta / 120);
+                self->SendInput(3, 0, steps);
+                return 0;
+            }
+            case WM_MOUSEHWHEEL: {
+                const int32_t delta = GET_WHEEL_DELTA_WPARAM(wp);
+                const int32_t steps = (delta > 0) ? std::max(1, delta / 120) : std::min(-1, delta / 120);
+                self->SendInput(3, steps, 0);
+                return 0;
+            }
+            case WM_KEYDOWN:
+            case WM_SYSKEYDOWN: {
+                const uint16_t hid = WinVkToHid(wp, lp);
+                if (hid != 0) {
+                    {
+                        std::lock_guard<std::mutex> lk(self->send_mu);
+                        self->pressed_keys.insert(hid);
+                    }
+                    self->SendInput(4, hid, 1);
+                    return 0;
+                }
+                break;
+            }
+            case WM_KEYUP:
+            case WM_SYSKEYUP: {
+                const uint16_t hid = WinVkToHid(wp, lp);
+                if (hid != 0) {
+                    {
+                        std::lock_guard<std::mutex> lk(self->send_mu);
+                        self->pressed_keys.erase(hid);
+                    }
+                    self->SendInput(4, hid, 0);
+                    return 0;
+                }
+                break;
+            }
+            case WM_KILLFOCUS:
+                self->ReleaseAllHeld();
+                return 0;
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    static LRESULT CALLBACK ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetPropW(hwnd, kParentProp));
+        WNDPROC orig = self ? self->orig_parent_proc : nullptr;
+        LRESULT res = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+        if (self) {
+            if (msg == WM_SIZE || msg == WM_DPICHANGED) {
+                self->UpdateVideoRectAndRegion();
+            } else if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) {
+                self->ReleaseAllHeld();
+            }
+        }
+        return res;
+    }
+
+    bool AttachToParentWindow() {
+        parent_hwnd = FindCurrentProcessMainHwnd();
+        if (!parent_hwnd) return false;
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = VideoWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        wc.lpszClassName = kVideoWndClass;
+        RegisterClassExW(&wc);
+
+        RECT prc{};
+        GetClientRect(parent_hwnd, &prc);
+        const int top_px = TopBarPx();
+        const int w = std::max(1, static_cast<int>(prc.right - prc.left));
+        const int h = std::max(1, static_cast<int>(prc.bottom - prc.top) - top_px);
+
+        video_hwnd = CreateWindowExW(
+            0, kVideoWndClass, L"",
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0, top_px, w, h,
+            parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!video_hwnd) return false;
+
+        EnumChildWindows(parent_hwnd, EnsureChildClipSiblingsProc, 0);
+        SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        SetPropW(parent_hwnd, kParentProp, this);
+        orig_parent_proc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ParentSubclassProc)));
+        return true;
+    }
+
+    void ShowVideoChild() {
+        if (!video_hwnd) return;
+        UpdateVideoRectAndRegion();
+        ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
+        SetFocus(video_hwnd);
+    }
+
+    void DetachFromParentWindow() {
+        if (parent_hwnd && orig_parent_proc) {
+            SetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_parent_proc));
+            RemovePropW(parent_hwnd, kParentProp);
+            orig_parent_proc = nullptr;
+        }
+        if (video_hwnd) {
+            SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(video_hwnd);
+            video_hwnd = nullptr;
+        }
+    }
+
+    // --- D3D11 + DXGI SwapChain + D3D11VA Hardware H.264 Decoder (Worker Thread) ---
+
+    bool InitD3DAndSwapChain() {
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                levels, 2, D3D11_SDK_VERSION, &device, &fl, &ctx))) {
+            return false;
+        }
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(device.As(&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+        }
+        if (FAILED(device.As(&video_dev)) || FAILED(ctx.As(&video_ctx))) return false;
+
+        ComPtr<IDXGIDevice> dxgi_dev;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory2;
+        if (FAILED(device.As(&dxgi_dev)) ||
+            FAILED(dxgi_dev->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory2)))) {
+            return false;
+        }
+
+        ComPtr<IDXGIFactory5> factory5;
+        if (SUCCEEDED(factory2.As(&factory5))) {
+            BOOL tearing = FALSE;
+            if (SUCCEEDED(factory5->CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing)))) {
+                allow_tearing = (tearing == TRUE);
+            }
+        }
+
+        RECT rc{};
+        GetClientRect(video_hwnd, &rc);
+        sc_w = std::max<uint32_t>(2, static_cast<uint32_t>(rc.right - rc.left));
+        sc_h = std::max<uint32_t>(2, static_cast<uint32_t>(rc.bottom - rc.top));
+
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = sc_w;
+        scd.Height = sc_h;
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 2;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.Scaling = DXGI_SCALING_STRETCH;
+        scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                    (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+
+        if (FAILED(factory2->CreateSwapChainForHwnd(
+                device.Get(), video_hwnd, &scd, nullptr, nullptr, &swap_chain))) {
+            scd.Flags = 0;
+            allow_tearing = false;
+            if (FAILED(factory2->CreateSwapChainForHwnd(
+                    device.Get(), video_hwnd, &scd, nullptr, nullptr, &swap_chain))) {
+                return false;
+            }
+        }
+        factory2->MakeWindowAssociation(video_hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+        ComPtr<IDXGISwapChain2> sc2;
+        if (SUCCEEDED(swap_chain.As(&sc2))) {
+            sc2->SetMaximumFrameLatency(1);
+        }
+
+        if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr))) {
+            dxgi_mgr->ResetDevice(device.Get(), reset_token);
+        }
+        return true;
+    }
+
+    bool EnsureVideoProcessor(uint32_t src_w, uint32_t src_h) {
+        if (vp && vp_enum && sc_out_view && vp_src_w == src_w && vp_src_h == src_h) {
+            return true;
+        }
+        sc_out_view.Reset();
+        vp.Reset();
+        vp_enum.Reset();
+        upload_nv12.Reset();
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+        desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        desc.InputWidth = src_w;
+        desc.InputHeight = src_h;
+        desc.OutputWidth = sc_w;
+        desc.OutputHeight = sc_h;
+        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) return false;
+        if (FAILED(video_dev->CreateVideoProcessor(vp_enum.Get(), 0, &vp))) return false;
+
+        D3D11_VIDEO_COLOR bg{};
+        bg.RGBA = {0.0f, 0.0f, 0.0f, 1.0f};
+        video_ctx->VideoProcessorSetOutputBackgroundColor(vp.Get(), FALSE, &bg);
+
+        ComPtr<ID3D11Texture2D> backbuf;
+        if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuf)))) return false;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ovd.Texture2D.MipSlice = 0;
+        if (FAILED(video_dev->CreateVideoProcessorOutputView(
+                backbuf.Get(), vp_enum.Get(), &ovd, &sc_out_view))) {
+            return false;
+        }
+
+        vp_src_w = src_w;
+        vp_src_h = src_h;
+        return true;
+    }
+
+    void ResizeSwapChainIfNeeded() {
+        if (!need_resize.exchange(false, std::memory_order_acq_rel)) return;
+        if (!video_hwnd || !swap_chain) return;
+        RECT rc{};
+        GetClientRect(video_hwnd, &rc);
+        uint32_t nw = std::max<uint32_t>(2, static_cast<uint32_t>(rc.right - rc.left));
+        uint32_t nh = std::max<uint32_t>(2, static_cast<uint32_t>(rc.bottom - rc.top));
+        if (nw == sc_w && nh == sc_h) return;
+
+        sc_out_view.Reset();
+        vp.Reset();
+        vp_enum.Reset();
+        vp_src_w = 0;
+        vp_src_h = 0;
+        ctx->Flush();
+
+        UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                     (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        if (FAILED(swap_chain->ResizeBuffers(2, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, flags))) {
+            swap_chain->ResizeBuffers(2, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        }
+        sc_w = nw;
+        sc_h = nh;
+    }
+
+    bool InitHardwareDecoder() {
+        if (FAILED(CoCreateInstance(
+                CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&dec_mft)))) {
+            return false;
+        }
+        ComPtr<IMFAttributes> attrs;
+        if (SUCCEEDED(dec_mft->GetAttributes(&attrs))) {
+            attrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+            UINT32 d3d11_aware = 0;
+            if (dxgi_mgr &&
+                SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) &&
+                d3d11_aware != 0) {
+                HRESULT hr_mgr = dec_mft->ProcessMessage(
+                    MFT_MESSAGE_SET_D3D_MANAGER,
+                    reinterpret_cast<ULONG_PTR>(dxgi_mgr.Get()));
+                dxva_active = SUCCEEDED(hr_mgr);
+            }
+        }
+
+        ComPtr<IMFMediaType> in_type;
+        if (FAILED(MFCreateMediaType(&in_type))) return false;
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        if (FAILED(dec_mft->SetInputType(0, in_type.Get(), 0))) return false;
+
+        SelectDecoderNv12Output();
+        dec_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        dec_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        return true;
+    }
+
+    bool SelectDecoderNv12Output() {
+        for (DWORD i = 0;; ++i) {
+            ComPtr<IMFMediaType> mt;
+            if (FAILED(dec_mft->GetOutputAvailableType(0, i, &mt))) break;
+            GUID sub{};
+            if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
+                if (SUCCEEDED(dec_mft->SetOutputType(0, mt.Get(), 0))) {
+                    UINT32 w = 0, h = 0;
+                    if (SUCCEEDED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                        dec_w = w;
+                        dec_h = h;
+                        remote_w.store(w, std::memory_order_relaxed);
+                        remote_h.store(h, std::memory_order_relaxed);
+                    }
+                    UINT32 st = 0;
+                    if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st)) && st != 0) {
+                        int32_t signed_st = static_cast<int32_t>(st);
+                        dec_stride = static_cast<uint32_t>(signed_st < 0 ? -signed_st : signed_st);
+                    } else {
+                        dec_stride = dec_w;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool PresentNv12Texture(ID3D11Texture2D* tex, UINT subresource_idx, uint32_t w, uint32_t h) {
+        ResizeSwapChainIfNeeded();
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        const uint32_t tex_w = std::max(w, td.Width);
+        const uint32_t tex_h = std::max(h, td.Height);
+        if (!EnsureVideoProcessor(tex_w, tex_h)) return false;
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        ivd.Texture2D.ArraySlice = subresource_idx;
+        ComPtr<ID3D11VideoProcessorInputView> in_view;
+        if (FAILED(video_dev->CreateVideoProcessorInputView(
+                tex, vp_enum.Get(), &ivd, &in_view))) {
+            return false;
+        }
+
+        const uint32_t crop_w = std::min(w, td.Width);
+        const uint32_t crop_h = std::min(h, td.Height);
+        RECT src_rc = {0, 0, static_cast<LONG>(crop_w), static_cast<LONG>(crop_h)};
+        RECT out_rc = {0, 0, static_cast<LONG>(sc_w), static_cast<LONG>(sc_h)};
+        RECT dst_rc = out_rc;
+        if (!fill_viewport.load(std::memory_order_relaxed)) {
+            const double scale = std::min(double(sc_w) / double(crop_w), double(sc_h) / double(crop_h));
+            const LONG dw = std::max<LONG>(2, static_cast<LONG>(std::lround(crop_w * scale)));
+            const LONG dh = std::max<LONG>(2, static_cast<LONG>(std::lround(crop_h * scale)));
+            const LONG ox = (static_cast<LONG>(sc_w) - dw) / 2;
+            const LONG oy = (static_cast<LONG>(sc_h) - dh) / 2;
+            dst_rc = {ox, oy, ox + dw, oy + dh};
+        }
+
+        video_ctx->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &src_rc);
+        video_ctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &dst_rc);
+        video_ctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &out_rc);
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = in_view.Get();
+        if (SUCCEEDED(video_ctx->VideoProcessorBlt(vp.Get(), sc_out_view.Get(), 0, 1, &stream))) {
+            swap_chain->Present(0, allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            return true;
+        }
+        return false;
+    }
+
+    void EnsureUploadNv12Texture(uint32_t w, uint32_t h) {
+        if (upload_nv12) {
+            D3D11_TEXTURE2D_DESC existing{};
+            upload_nv12->GetDesc(&existing);
+            if (existing.Width == w && existing.Height == h) return;
+            upload_nv12.Reset();
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        device->CreateTexture2D(&td, nullptr, &upload_nv12);
+    }
+
+    void PresentDecodedSample(IMFSample* sample) {
+        if (!sample || dec_w == 0 || dec_h == 0) return;
+
+        // Fast zero-copy path: D3D11VA hardware decoder directly returns an ID3D11Texture2D!
+        ComPtr<IMFMediaBuffer> buf0;
+        if (SUCCEEDED(sample->GetBufferByIndex(0, &buf0))) {
+            ComPtr<IMFDXGIBuffer> dxgi_buf;
+            if (SUCCEEDED(buf0.As(&dxgi_buf))) {
+                ComPtr<ID3D11Texture2D> gpu_tex;
+                UINT sub_idx = 0;
+                if (SUCCEEDED(dxgi_buf->GetResource(IID_PPV_ARGS(&gpu_tex))) &&
+                    SUCCEEDED(dxgi_buf->GetSubresourceIndex(&sub_idx))) {
+                    if (PresentNv12Texture(gpu_tex.Get(), sub_idx, dec_w, dec_h)) {
+                        return;
+                    }
+                    // GPU-to-GPU VRAM copy fallback if decoder texture array lacks VP input support
+                    D3D11_TEXTURE2D_DESC td{};
+                    gpu_tex->GetDesc(&td);
+                    EnsureUploadNv12Texture(td.Width, td.Height);
+                    if (upload_nv12) {
+                        ctx->CopySubresourceRegion(upload_nv12.Get(), 0, 0, 0, 0, gpu_tex.Get(), sub_idx, nullptr);
+                        if (PresentNv12Texture(upload_nv12.Get(), 0, dec_w, dec_h)) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback GPU-upload path (zero CPU RGB math!): copy compact NV12 -> GPU NV12 texture -> VideoProcessor
+        ComPtr<IMFMediaBuffer> flat;
+        if (FAILED(sample->ConvertToContiguousBuffer(&flat))) return;
+        BYTE* nv12_ptr = nullptr;
+        DWORD nv12_len = 0;
+        if (FAILED(flat->Lock(&nv12_ptr, nullptr, &nv12_len)) || !nv12_ptr) return;
+
+        const uint32_t row_stride = std::max(dec_stride, dec_w);
+        if (nv12_len >= row_stride * dec_h + row_stride * (dec_h / 2)) {
+            EnsureUploadNv12Texture(dec_w, dec_h);
+            if (upload_nv12) {
+                ctx->UpdateSubresource(upload_nv12.Get(), 0, nullptr, nv12_ptr, row_stride, 0);
+                PresentNv12Texture(upload_nv12.Get(), 0, dec_w, dec_h);
+            }
+        }
+        flat->Unlock();
+    }
+
+    bool DecodeAndPresentAnnexB(const uint8_t* data, uint32_t len) {
+        if (!dec_mft || !data || len == 0) return false;
+
+        ComPtr<IMFSample> in_sample;
+        ComPtr<IMFMediaBuffer> in_buf;
+        if (FAILED(MFCreateSample(&in_sample)) || FAILED(MFCreateMemoryBuffer(len, &in_buf))) {
+            return false;
+        }
+        BYTE* dst = nullptr;
+        if (SUCCEEDED(in_buf->Lock(&dst, nullptr, nullptr))) {
+            std::memcpy(dst, data, len);
+            in_buf->Unlock();
+            in_buf->SetCurrentLength(len);
+        }
+        in_sample->AddBuffer(in_buf.Get());
+        in_sample->SetSampleTime(dec_pts);
+        dec_pts += 166667;
+
+        HRESULT hr = dec_mft->ProcessInput(0, in_sample.Get(), 0);
+        if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return false;
+
+        bool presented = false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            MFT_OUTPUT_STREAM_INFO osi{};
+            dec_mft->GetOutputStreamInfo(0, &osi);
+            MFT_OUTPUT_DATA_BUFFER odb{};
+            ComPtr<IMFSample> alloc_sample;
+            if (!(osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+                MFCreateSample(&alloc_sample);
+                ComPtr<IMFMediaBuffer> ob;
+                MFCreateMemoryBuffer(std::max<DWORD>(osi.cbSize, 4096 * 2160 * 3 / 2), &ob);
+                alloc_sample->AddBuffer(ob.Get());
+                odb.pSample = alloc_sample.Get();
+            }
+            DWORD status = 0;
+            hr = dec_mft->ProcessOutput(0, 1, &odb, &status);
+            if (odb.pEvents) odb.pEvents->Release();
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                SelectDecoderNv12Output();
+                continue;
+            }
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) break;
+            if (FAILED(hr) || !odb.pSample) break;
+
+            PresentDecodedSample(odb.pSample);
+            presented = true;
+
+            if (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) {
+                odb.pSample->Release();
+            }
+        }
+        return presented;
+    }
+
+    SOCKET ConnectTcp(int timeout_sec) {
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        addrinfo* res = nullptr;
+        std::string port_str = std::to_string(port);
+        if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+            return INVALID_SOCKET;
+        }
+        SOCKET s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            freeaddrinfo(res);
+            return INVALID_SOCKET;
+        }
+
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = ::connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen));
+        freeaddrinfo(res);
+
+        if (rc == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+            fd_set wfds{};
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{};
+            tv.tv_sec = timeout_sec;
+            if (select(0, nullptr, &wfds, nullptr, &tv) <= 0) {
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+            int so_err = 0;
+            int so_len = sizeof(so_err);
+            getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len);
+            if (so_err != 0) {
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+        }
+
+        nb = 0;
+        ioctlsocket(s, FIONBIO, &nb);
+        BOOL nodelay = TRUE;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        int rcv_buf = 4 * 1024 * 1024;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcv_buf), sizeof(rcv_buf));
+        DWORD hs_timeout_ms = 4000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&hs_timeout_ms), sizeof(hs_timeout_ms));
+        return s;
+    }
+
+    static bool RecvExact(SOCKET s, uint8_t* dst, int count) {
+        int off = 0;
+        while (off < count) {
+            int n = ::recv(s, reinterpret_cast<char*>(dst + off), count - off, 0);
+            if (n <= 0) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    void WorkerLoop() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        EnsureMfStarted();
+        EnsureWsaStarted();
+
+        if (!InitD3DAndSwapChain() || !InitHardwareDecoder()) {
+            SetError("初始化 Windows D3D11VA 硬件解码渲染器失败");
+            CoUninitialize();
+            return;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        SOCKET s = ConnectTcp(4);
+        if (s == INVALID_SOCKET) {
+            SetError("连接远端主机 " + host + ":" + std::to_string(port) + " 失败（请检查 IP 与防火墙）");
+            CoUninitialize();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            sock = s;
+        }
+
+        std::string pin6 = (pin.size() == 6) ? pin : "000000";
+        uint8_t hello[10] = {'Z', 'B', 'H', '2'};
+        std::memcpy(hello + 4, pin6.data(), 6);
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            if (!SendPacketRawLocked(hello, 10)) {
+                SetError("握手发送失败");
+                closesocket(s);
+                sock = INVALID_SOCKET;
+                CoUninitialize();
+                return;
+            }
+        }
+
+        uint8_t reply[8]{};
+        if (!RecvExact(s, reply, 8)) {
+            SetError("远端主机未响应握手");
+            std::lock_guard<std::mutex> lk(send_mu);
+            closesocket(s);
+            sock = INVALID_SOCKET;
+            CoUninitialize();
+            return;
+        }
+        if (reply[0] == 'Z' && reply[1] == 'B' && reply[2] == 'P' && reply[3] == 'M') {
+            SetError("Mac 被控端尚未完成「录屏与系统录音」授权（请在 Mac 端 ZeroBound 主界面点击授权后重启）", 3);
+            std::lock_guard<std::mutex> lk(send_mu);
+            closesocket(s);
+            sock = INVALID_SOCKET;
+            CoUninitialize();
+            return;
+        }
+        if (reply[0] != 'Z' || reply[1] != 'B' || reply[2] != 'O' || reply[3] != 'K') {
+            SetError("配对密码错误或被控端拒绝连接");
+            std::lock_guard<std::mutex> lk(send_mu);
+            closesocket(s);
+            sock = INVALID_SOCKET;
+            CoUninitialize();
+            return;
+        }
+
+        const double rtt = std::max(0.4, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        rtt_x10.store(static_cast<uint32_t>(std::lround(rtt * 10.0)), std::memory_order_relaxed);
+        uint16_t rw = 1920, rh = 1080;
+        std::memcpy(&rw, reply + 4, 2);
+        std::memcpy(&rh, reply + 6, 2);
+        remote_w.store(rw > 0 ? rw : 1920, std::memory_order_relaxed);
+        remote_h.store(rh > 0 ? rh : 1080, std::memory_order_relaxed);
+
+        // Clear recv timeout after handshake so static 0fps screens never time out.
+        DWORD zero_to = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zero_to), sizeof(zero_to));
+
+        const int32_t eff_w = (init_w > 0) ? init_w : static_cast<int32_t>(rw);
+        SendInput(5, eff_w, init_fps);
+        SendInput(6, init_quality, 0);
+        SendInput(7, 0, 0);  // Request immediate IDR keyframe
+
+        state.store(1, std::memory_order_release);
+
+        std::vector<uint8_t> payload;
+        uint8_t hdr[13]{};
+        auto win_start = std::chrono::steady_clock::now();
+        uint32_t frames_in_win = 0;
+        uint64_t bytes_in_win = 0;
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            if (!RecvExact(s, hdr, 13)) break;
+            const uint8_t ftype = hdr[0];
+            uint32_t flen = 0;
+            std::memcpy(&flen, hdr + 1, 4);
+            if (flen == 0 || flen > 16 * 1024 * 1024) break;
+            if (payload.size() < flen) payload.resize(flen);
+            if (!RecvExact(s, payload.data(), static_cast<int>(flen))) break;
+
+            if (ftype == 0x02) {
+                if (DecodeAndPresentAnnexB(payload.data(), flen)) {
+                    frames_in_win++;
+                }
+            }
+            bytes_in_win += (13 + flen);
+
+            const auto now = std::chrono::steady_clock::now();
+            const double dt = std::chrono::duration<double>(now - win_start).count();
+            if (dt >= 0.5) {
+                const uint32_t fx10 = static_cast<uint32_t>(std::lround((frames_in_win / dt) * 10.0));
+                const uint32_t kbps = static_cast<uint32_t>(std::lround((bytes_in_win * 8.0) / (dt * 1000.0)));
+                fps_x10.store(fx10, std::memory_order_relaxed);
+                bitrate_kbps.store(kbps, std::memory_order_relaxed);
+                frames_in_win = 0;
+                bytes_in_win = 0;
+                win_start = now;
+            }
+        }
+
+        if (!stop_flag.load(std::memory_order_acquire)) {
+            SetError("远端连接已断开");
+        }
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            if (sock != INVALID_SOCKET) {
+                shutdown(sock, SD_BOTH);
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+            }
+        }
+        dec_mft.Reset();
+        sc_out_view.Reset();
+        vp.Reset();
+        vp_enum.Reset();
+        upload_nv12.Reset();
+        swap_chain.Reset();
+        video_ctx.Reset();
+        video_dev.Reset();
+        ctx.Reset();
+        device.Reset();
+        dxgi_mgr.Reset();
+        CoUninitialize();
+    }
+
+    void Shutdown() {
+        stop_flag.store(true, std::memory_order_release);
+        ReleaseAllHeld();
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            if (sock != INVALID_SOCKET) {
+                shutdown(sock, SD_BOTH);
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+            }
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+        DetachFromParentWindow();
+    }
+};
+
+// ============================================================================
 // Exported C ABI
 // ============================================================================
 
@@ -878,6 +1934,102 @@ __declspec(dllexport) int32_t zb_win_h264_dec_decode(
 
 __declspec(dllexport) void zb_win_h264_dec_destroy(ZbWinH264Dec* dec) {
     delete dec;
+}
+
+// --- Zero-Copy Native GPU Viewer C ABI ---
+
+__declspec(dllexport) ZbWinNativeViewer* zb_win_viewer_create(
+    const char* host,
+    uint16_t port,
+    const char* pin,
+    int32_t target_w,
+    int32_t fps,
+    int32_t quality,
+    int32_t fill_viewport,
+    int32_t top_inset_dip) {
+    if (!host || !host[0]) return nullptr;
+    auto* v = new ZbWinNativeViewer();
+    v->host = host;
+    v->port = port;
+    v->pin = (pin && pin[0]) ? std::string(pin) : "000000";
+    v->init_w = target_w;
+    v->init_fps = std::clamp(fps, 15, 144);
+    v->init_quality = std::clamp(quality, 35, 95);
+    v->fill_viewport.store(fill_viewport != 0, std::memory_order_relaxed);
+    v->top_inset_dip = std::max(0, top_inset_dip);
+
+    if (!v->AttachToParentWindow()) {
+        delete v;
+        return nullptr;
+    }
+    v->worker = std::thread([v]() { v->WorkerLoop(); });
+    return v;
+}
+
+__declspec(dllexport) void zb_win_viewer_show(ZbWinNativeViewer* v) {
+    if (!v) return;
+    v->ShowVideoChild();
+}
+
+__declspec(dllexport) void zb_win_viewer_send_input(
+    ZbWinNativeViewer* v, uint8_t kind, int32_t a, int32_t b) {
+    if (!v) return;
+    v->SendInput(kind, a, b);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_fill(ZbWinNativeViewer* v, int32_t fill) {
+    if (!v) return;
+    v->fill_viewport.store(fill != 0, std::memory_order_relaxed);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_popover_hole(
+    ZbWinNativeViewer* v, int32_t open, int32_t w_dip, int32_t h_dip) {
+    if (!v) return;
+    v->popover_open = (open != 0);
+    v->popover_w_dip = std::max(0, w_dip);
+    v->popover_h_dip = std::max(0, h_dip);
+    v->UpdateVideoRectAndRegion();
+}
+
+__declspec(dllexport) void zb_win_viewer_release_all(ZbWinNativeViewer* v) {
+    if (!v) return;
+    v->ReleaseAllHeld();
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_poll(
+    ZbWinNativeViewer* v,
+    uint32_t* out_fps_x10,
+    uint32_t* out_kbps,
+    uint32_t* out_rtt_x10,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    int32_t* out_video_clicked) {
+    if (!v) return 2;
+    if (out_fps_x10) *out_fps_x10 = v->fps_x10.load(std::memory_order_relaxed);
+    if (out_kbps) *out_kbps = v->bitrate_kbps.load(std::memory_order_relaxed);
+    if (out_rtt_x10) *out_rtt_x10 = v->rtt_x10.load(std::memory_order_relaxed);
+    if (out_w) *out_w = v->remote_w.load(std::memory_order_relaxed);
+    if (out_h) *out_h = v->remote_h.load(std::memory_order_relaxed);
+    if (out_video_clicked) {
+        *out_video_clicked = v->user_clicked_video.exchange(false, std::memory_order_relaxed) ? 1 : 0;
+    }
+    return v->state.load(std::memory_order_acquire);
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_get_error(
+    ZbWinNativeViewer* v, char* out_buf, uint32_t cap) {
+    if (!v || !out_buf || cap == 0) return 0;
+    std::lock_guard<std::mutex> lk(v->err_mu);
+    const size_t n = std::min<size_t>(v->last_error.size(), cap - 1);
+    std::memcpy(out_buf, v->last_error.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) void zb_win_viewer_destroy(ZbWinNativeViewer* v) {
+    if (!v) return;
+    v->Shutdown();
+    delete v;
 }
 
 }  // extern "C"

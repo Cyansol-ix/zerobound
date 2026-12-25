@@ -156,10 +156,38 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     if (widget.controller.streamConfig.useVirtualMonitor) {
       _selectedDisplayIndex = 3;
     }
+    widget.controller.onNativeVideoClicked = () {
+      if (mounted && _toolbarExpanded) {
+        _setControlCenterState(expanded: false, submenu: null);
+      }
+    };
+  }
+
+  void _setControlCenterState({required bool expanded, String? submenu}) {
+    setState(() {
+      _toolbarExpanded = expanded;
+      _activeControlSubmenu = expanded ? submenu : null;
+    });
+    if (widget.controller.isWinNativeViewerActive) {
+      if (!expanded) {
+        widget.controller.setWinPopoverHole(open: false);
+      } else {
+        // Punch exact top-right cutout out of the native Win32 SwapChain HWND so Flutter's
+        // crisp UU Control Center menu renders and receives clicks cleanly over live video.
+        final hasSub = submenu != null;
+        widget.controller.setWinPopoverHole(
+          open: true,
+          widthDip: hasSub ? 490 : 238,
+          heightDip: hasSub ? 370 : 250,
+        );
+      }
+    }
   }
 
   @override
   void dispose() {
+    widget.controller.onNativeVideoClicked = null;
+    widget.controller.setWinPopoverHole(open: false);
     _noticeTimer?.cancel();
     _activePointers.clear();
     _stickOffsets.clear();
@@ -276,10 +304,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   void _handleBackgroundPointerDown(PointerDownEvent ev, Size viewport) {
     if (_toolbarExpanded) {
-      setState(() {
-        _toolbarExpanded = false;
-        _activeControlSubmenu = null;
-      });
+      _setControlCenterState(expanded: false, submenu: null);
     }
     _activePointers[ev.pointer] = ev.localPosition;
     final btn = _mouseButtonFromMask(ev.buttons);
@@ -547,12 +572,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             borderRadius: BorderRadius.circular(16),
             child: InkWell(
               borderRadius: BorderRadius.circular(16),
-              onTap: () => setState(() {
-                _toolbarExpanded = !_toolbarExpanded;
-                if (!_toolbarExpanded) {
-                  _activeControlSubmenu = null;
-                }
-              }),
+              onTap: () => _setControlCenterState(
+                expanded: !_toolbarExpanded,
+                submenu: null,
+              ),
               child: const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                 child: Row(
@@ -612,28 +635,28 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 label: '分辨率 (${cfg.width}×${cfg.height})',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'display',
-                onTap: () => setState(() => _activeControlSubmenu = 'display'),
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'display'),
               ),
               _buildUuMenuRow(
                 icon: Icons.photo_size_select_actual_outlined,
                 label: '画质与帧率',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'quality',
-                onTap: () => setState(() => _activeControlSubmenu = 'quality'),
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'quality'),
               ),
               _buildUuMenuRow(
                 icon: Icons.aspect_ratio_rounded,
                 label: '画面显示',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'scale',
-                onTap: () => setState(() => _activeControlSubmenu = 'scale'),
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'scale'),
               ),
               _buildUuMenuRow(
                 icon: Icons.keyboard_command_key_rounded,
                 label: '快捷操作',
                 hasArrow: true,
                 active: _activeControlSubmenu == 'safety',
-                onTap: () => setState(() => _activeControlSubmenu = 'safety'),
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'safety'),
               ),
               const Divider(height: 10, color: Color(0xFFC7DCFA)),
               _buildUuMenuRow(

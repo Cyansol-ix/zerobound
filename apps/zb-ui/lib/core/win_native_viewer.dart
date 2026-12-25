@@ -1,0 +1,340 @@
+import 'dart:convert';
+import 'dart:ffi' as ffi;
+import 'dart:io' show File, Platform;
+
+import 'package:path/path.dart' as p;
+
+typedef _CreateNative = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Uint16,
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+);
+typedef _CreateDart = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<ffi.Uint8>,
+  int,
+  ffi.Pointer<ffi.Uint8>,
+  int,
+  int,
+  int,
+  int,
+  int,
+);
+
+typedef _ShowNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
+typedef _ShowDart = void Function(ffi.Pointer<ffi.Void>);
+
+typedef _SendInputNative = ffi.Void Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Uint8,
+  ffi.Int32,
+  ffi.Int32,
+);
+typedef _SendInputDart = void Function(ffi.Pointer<ffi.Void>, int, int, int);
+
+typedef _SetFillNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
+typedef _SetFillDart = void Function(ffi.Pointer<ffi.Void>, int);
+
+typedef _SetPopoverNative = ffi.Void Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+);
+typedef _SetPopoverDart = void Function(ffi.Pointer<ffi.Void>, int, int, int);
+
+typedef _ReleaseAllNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
+typedef _ReleaseAllDart = void Function(ffi.Pointer<ffi.Void>);
+
+typedef _PollNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Int32>,
+);
+typedef _PollDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Uint32>,
+  ffi.Pointer<ffi.Int32>,
+);
+
+typedef _GetErrorNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Uint32,
+);
+typedef _GetErrorDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  int,
+);
+
+typedef _DestroyNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
+typedef _DestroyDart = void Function(ffi.Pointer<ffi.Void>);
+
+typedef _MallocNative = ffi.Pointer<ffi.Void> Function(ffi.Size);
+typedef _MallocDart = ffi.Pointer<ffi.Void> Function(int);
+typedef _FreeNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
+typedef _FreeDart = void Function(ffi.Pointer<ffi.Void>);
+
+class WinViewerPollSnapshot {
+  const WinViewerPollSnapshot({
+    required this.state,
+    required this.fps,
+    required this.bitrateKbps,
+    required this.rttMs,
+    required this.remoteWidth,
+    required this.remoteHeight,
+    required this.videoClicked,
+  });
+
+  /// 0 = connecting, 1 = streaming, 2 = closed/error, 3 = remote permission missing
+  final int state;
+  final double fps;
+  final int bitrateKbps;
+  final double rttMs;
+  final int remoteWidth;
+  final int remoteHeight;
+  final bool videoClicked;
+}
+
+/// Zero-copy Windows D3D11VA hardware H.264 decoder + DXGI `FLIP_DISCARD` SwapChain viewer
+/// running completely off the Dart UI thread inside `zb_live_h264.dll`.
+class WinNativeViewer {
+  WinNativeViewer._({
+    required _ShowDart showFn,
+    required _SendInputDart sendInputFn,
+    required _SetFillDart setFillFn,
+    required _SetPopoverDart setPopoverFn,
+    required _ReleaseAllDart releaseAllFn,
+    required _PollDart pollFn,
+    required _GetErrorDart getErrorFn,
+    required _DestroyDart destroyFn,
+    required _FreeDart freeFn,
+    required ffi.Pointer<ffi.Void> handle,
+    required ffi.Pointer<ffi.Uint32> scratchU32,
+    required ffi.Pointer<ffi.Int32> scratchI32,
+    required ffi.Pointer<ffi.Uint8> errBuf,
+  })  : _showFn = showFn,
+        _sendInputFn = sendInputFn,
+        _setFillFn = setFillFn,
+        _setPopoverFn = setPopoverFn,
+        _releaseAllFn = releaseAllFn,
+        _pollFn = pollFn,
+        _getErrorFn = getErrorFn,
+        _destroyFn = destroyFn,
+        _freeFn = freeFn,
+        _handle = handle,
+        _scratchU32 = scratchU32,
+        _scratchI32 = scratchI32,
+        _errBuf = errBuf;
+
+  final _ShowDart _showFn;
+  final _SendInputDart _sendInputFn;
+  final _SetFillDart _setFillFn;
+  final _SetPopoverDart _setPopoverFn;
+  final _ReleaseAllDart _releaseAllFn;
+  final _PollDart _pollFn;
+  final _GetErrorDart _getErrorFn;
+  final _DestroyDart _destroyFn;
+  final _FreeDart _freeFn;
+
+  ffi.Pointer<ffi.Void> _handle;
+  ffi.Pointer<ffi.Uint32> _scratchU32;
+  ffi.Pointer<ffi.Int32> _scratchI32;
+  ffi.Pointer<ffi.Uint8> _errBuf;
+  bool _disposed = false;
+
+  static ffi.Pointer<ffi.Uint8> _allocCString(_MallocDart mallocFn, String s) {
+    final bytes = utf8.encode(s);
+    final ptr = mallocFn(bytes.length + 1).cast<ffi.Uint8>();
+    if (ptr == ffi.nullptr) return ptr;
+    final view = ptr.asTypedList(bytes.length + 1);
+    view.setRange(0, bytes.length, bytes);
+    view[bytes.length] = 0;
+    return ptr;
+  }
+
+  static WinNativeViewer? tryStart({
+    required String host,
+    required int port,
+    required String pin,
+    required int targetWidth,
+    required int fps,
+    required int quality,
+    required bool fillViewport,
+    int topInsetDip = 38,
+  }) {
+    if (!Platform.isWindows) return null;
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final dllPath = p.join(exeDir, 'zb_live_h264.dll');
+      if (!File(dllPath).existsSync()) return null;
+
+      final lib = ffi.DynamicLibrary.open(dllPath);
+      final crt = ffi.DynamicLibrary.open('ucrtbase.dll');
+      final mallocFn = crt.lookupFunction<_MallocNative, _MallocDart>('malloc');
+      final freeFn = crt.lookupFunction<_FreeNative, _FreeDart>('free');
+
+      final createFn = lib.lookupFunction<_CreateNative, _CreateDart>('zb_win_viewer_create');
+      final showFn = lib.lookupFunction<_ShowNative, _ShowDart>('zb_win_viewer_show');
+      final sendInputFn = lib.lookupFunction<_SendInputNative, _SendInputDart>('zb_win_viewer_send_input');
+      final setFillFn = lib.lookupFunction<_SetFillNative, _SetFillDart>('zb_win_viewer_set_fill');
+      final setPopoverFn =
+          lib.lookupFunction<_SetPopoverNative, _SetPopoverDart>('zb_win_viewer_set_popover_hole');
+      final releaseAllFn =
+          lib.lookupFunction<_ReleaseAllNative, _ReleaseAllDart>('zb_win_viewer_release_all');
+      final pollFn = lib.lookupFunction<_PollNative, _PollDart>('zb_win_viewer_poll');
+      final getErrorFn =
+          lib.lookupFunction<_GetErrorNative, _GetErrorDart>('zb_win_viewer_get_error');
+      final destroyFn = lib.lookupFunction<_DestroyNative, _DestroyDart>('zb_win_viewer_destroy');
+
+      final hostPtr = _allocCString(mallocFn, host);
+      final pinPtr = _allocCString(mallocFn, pin);
+      if (hostPtr == ffi.nullptr || pinPtr == ffi.nullptr) {
+        if (hostPtr != ffi.nullptr) freeFn(hostPtr.cast());
+        if (pinPtr != ffi.nullptr) freeFn(pinPtr.cast());
+        return null;
+      }
+
+      final handle = createFn(
+        hostPtr,
+        port,
+        pinPtr,
+        targetWidth,
+        fps,
+        quality,
+        fillViewport ? 1 : 0,
+        topInsetDip,
+      );
+      freeFn(hostPtr.cast());
+      freeFn(pinPtr.cast());
+      if (handle == ffi.nullptr) return null;
+
+      final scratchU32 = mallocFn(5 * 4).cast<ffi.Uint32>();
+      final scratchI32 = mallocFn(4).cast<ffi.Int32>();
+      final errBuf = mallocFn(512).cast<ffi.Uint8>();
+      if (scratchU32 == ffi.nullptr || scratchI32 == ffi.nullptr || errBuf == ffi.nullptr) {
+        if (scratchU32 != ffi.nullptr) freeFn(scratchU32.cast());
+        if (scratchI32 != ffi.nullptr) freeFn(scratchI32.cast());
+        if (errBuf != ffi.nullptr) freeFn(errBuf.cast());
+        destroyFn(handle);
+        return null;
+      }
+
+      return WinNativeViewer._(
+        showFn: showFn,
+        sendInputFn: sendInputFn,
+        setFillFn: setFillFn,
+        setPopoverFn: setPopoverFn,
+        releaseAllFn: releaseAllFn,
+        pollFn: pollFn,
+        getErrorFn: getErrorFn,
+        destroyFn: destroyFn,
+        freeFn: freeFn,
+        handle: handle,
+        scratchU32: scratchU32,
+        scratchI32: scratchI32,
+        errBuf: errBuf,
+      );
+    } on Object {
+      return null;
+    }
+  }
+
+  void show() {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _showFn(_handle);
+  }
+
+  void sendInput(int kind, int a, int b) {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _sendInputFn(_handle, kind, a, b);
+  }
+
+  void setFillViewport(bool fill) {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _setFillFn(_handle, fill ? 1 : 0);
+  }
+
+  void setPopoverHole({required bool open, int widthDip = 0, int heightDip = 0}) {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _setPopoverFn(_handle, open ? 1 : 0, widthDip, heightDip);
+  }
+
+  void releaseAllHeld() {
+    if (_disposed || _handle == ffi.nullptr) return;
+    _releaseAllFn(_handle);
+  }
+
+  WinViewerPollSnapshot poll() {
+    if (_disposed || _handle == ffi.nullptr) {
+      return const WinViewerPollSnapshot(
+        state: 2,
+        fps: 0,
+        bitrateKbps: 0,
+        rttMs: 0,
+        remoteWidth: 1920,
+        remoteHeight: 1080,
+        videoClicked: false,
+      );
+    }
+    final state = _pollFn(
+      _handle,
+      _scratchU32,
+      _scratchU32 + 1,
+      _scratchU32 + 2,
+      _scratchU32 + 3,
+      _scratchU32 + 4,
+      _scratchI32,
+    );
+    return WinViewerPollSnapshot(
+      state: state,
+      fps: _scratchU32[0] / 10.0,
+      bitrateKbps: _scratchU32[1],
+      rttMs: _scratchU32[2] / 10.0,
+      remoteWidth: _scratchU32[3] > 0 ? _scratchU32[3] : 1920,
+      remoteHeight: _scratchU32[4] > 0 ? _scratchU32[4] : 1080,
+      videoClicked: _scratchI32.value != 0,
+    );
+  }
+
+  String getLastError() {
+    if (_disposed || _handle == ffi.nullptr) return '';
+    final n = _getErrorFn(_handle, _errBuf, 512);
+    if (n <= 0) return '';
+    return utf8.decode(_errBuf.asTypedList(n), allowMalformed: true);
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    if (_handle != ffi.nullptr) {
+      _destroyFn(_handle);
+      _handle = ffi.nullptr;
+    }
+    if (_scratchU32 != ffi.nullptr) {
+      _freeFn(_scratchU32.cast());
+      _scratchU32 = ffi.nullptr;
+    }
+    if (_scratchI32 != ffi.nullptr) {
+      _freeFn(_scratchI32.cast());
+      _scratchI32 = ffi.nullptr;
+    }
+    if (_errBuf != ffi.nullptr) {
+      _freeFn(_errBuf.cast());
+      _errBuf = ffi.nullptr;
+    }
+  }
+}
