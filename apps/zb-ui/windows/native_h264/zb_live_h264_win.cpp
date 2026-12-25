@@ -1121,7 +1121,7 @@ struct ZbWinNativeViewer {
                 return 1;
             case WM_SETCURSOR:
                 if (LOWORD(lp) == HTCLIENT) {
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
                     return TRUE;
                 }
                 break;
@@ -1228,7 +1228,7 @@ struct ZbWinNativeViewer {
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = VideoWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = kVideoWndClass;
         RegisterClassExW(&wc);
