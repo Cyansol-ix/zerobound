@@ -60,6 +60,7 @@ class ViewerOverlayPage extends StatefulWidget {
     required this.onOpenTransferPanel,
     required this.onOpenSettings,
     required this.onDisconnected,
+    this.remoteHostName,
   });
 
   final SessionController controller;
@@ -67,6 +68,7 @@ class ViewerOverlayPage extends StatefulWidget {
   final VoidCallback onOpenTransferPanel;
   final VoidCallback onOpenSettings;
   final VoidCallback onDisconnected;
+  final String? remoteHostName;
 
   @override
   State<ViewerOverlayPage> createState() => _ViewerOverlayPageState();
@@ -320,10 +322,23 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   (int, int) _toNormCoords(Offset pos, Size viewport) {
-    final w = math.max(1.0, viewport.width);
-    final h = math.max(1.0, viewport.height);
-    final nx = ((pos.dx / w).clamp(0.0, 1.0) * 1000000.0).round();
-    final ny = ((pos.dy / h).clamp(0.0, 1.0) * 1000000.0).round();
+    final vw = math.max(1.0, viewport.width);
+    final vh = math.max(1.0, viewport.height);
+    if (widget.controller.fillViewport) {
+      final nx = ((pos.dx / vw).clamp(0.0, 1.0) * 1000000.0).round();
+      final ny = ((pos.dy / vh).clamp(0.0, 1.0) * 1000000.0).round();
+      return (nx, ny);
+    }
+    // Map cursor accurately onto the actual BoxFit.contain rendered image rect (zero letterbox drift).
+    final srcW = math.max(1.0, widget.controller.remoteScreenWidth.toDouble());
+    final srcH = math.max(1.0, widget.controller.remoteScreenHeight.toDouble());
+    final fitted = applyBoxFit(BoxFit.contain, Size(srcW, srcH), Size(vw, vh));
+    final dstW = math.max(1.0, fitted.destination.width);
+    final dstH = math.max(1.0, fitted.destination.height);
+    final offsetX = (vw - dstW) / 2.0;
+    final offsetY = (vh - dstH) / 2.0;
+    final nx = (((pos.dx - offsetX) / dstW).clamp(0.0, 1.0) * 1000000.0).round();
+    final ny = (((pos.dy - offsetY) / dstH).clamp(0.0, 1.0) * 1000000.0).round();
     return (nx, ny);
   }
 
@@ -490,6 +505,17 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       ),
       child: Row(
         children: <Widget>[
+          if (widget.remoteHostName != null && widget.remoteHostName!.isNotEmpty) ...<Widget>[
+            Text(
+              widget.remoteHostName!,
+              style: const TextStyle(
+                color: Color(0xFF0F172A),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(width: 10),
+          ],
           Container(
             width: 8,
             height: 8,

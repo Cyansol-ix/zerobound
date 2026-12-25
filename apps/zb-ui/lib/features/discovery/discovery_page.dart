@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -61,6 +62,15 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
     }
 
     setState(() => _formError = null);
+    if (Platform.isMacOS || Platform.isWindows) {
+      await widget.controller.launchViewerWindow(
+        hostAddr: addr,
+        port: port,
+        displayName: addr,
+        pinCode: pin.isEmpty ? null : pin,
+      );
+      return;
+    }
     final cfg = widget.controller.streamConfig.copyWith(
       hostId: 'direct-$addr',
       targetAddr: addr,
@@ -77,12 +87,21 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
 
   Future<void> _connectDiscoveredHost(DiscoveredHost host) async {
     setState(() => _formError = null);
+    final pin = _pinCtrl.text.trim();
+    if (Platform.isMacOS || Platform.isWindows) {
+      await widget.controller.launchViewerWindow(
+        hostAddr: host.address,
+        port: host.port,
+        displayName: host.displayName,
+        pinCode: pin.isEmpty ? null : pin,
+      );
+      return;
+    }
     final cfg = widget.controller.streamConfig.copyWith(
       hostId: host.hostId,
       targetAddr: host.address,
       port: host.port,
     );
-    final pin = _pinCtrl.text.trim();
     final ok = await widget.controller.connectToHost(
       config: cfg,
       pinCode: pin.isEmpty ? null : pin,

@@ -289,11 +289,75 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Initializes desktop background services: local LAN IP detection, auto-launching bundled
-  /// `zb-agent` if not yet running, and starting UDP `47988` LAN broadcast discovery.
+  /// `zb-agent` (replacing any stale older `zb-agent` on macOS so TCC permissions are inherited),
+  /// and starting UDP `47988` LAN broadcast discovery.
   Future<void> initializeDesktopServices() async {
     await _detectLocalLanIp();
+    if (Platform.isMacOS) {
+      // Ensure the bundled zb-agent matches this ZeroBound.app build and inherits TCC permissions.
+      await _restartBundledMacAgent();
+    }
     await refreshLocalDaemonStatus();
     await startLanDiscovery();
+  }
+
+  Future<void> _restartBundledMacAgent() async {
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final candidate = p.join(exeDir, 'zb-agent');
+      if (!File(candidate).existsSync()) return;
+      await Process.run('killall', const <String>['zb-agent']);
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      // Launch as normal child process so macOS TCC attributes Screen Recording & Accessibility
+      // permissions directly to ZeroBound.app!
+      await Process.start(
+        candidate,
+        const <String>[],
+        mode: ProcessStartMode.normal,
+      );
+      _agentAutoLaunchAttempted = true;
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+    } on Object {
+      // Non-fatal; refreshLocalDaemonStatus handles fallback.
+    }
+  }
+
+  /// Launches a dedicated separate desktop OS window (`--viewer`) for a remote session,
+  /// matching UU Remote's multi-window UX where the device manager stays open independently.
+  Future<bool> launchViewerWindow({
+    required String hostAddr,
+    required int port,
+    required String displayName,
+    String? pinCode,
+  }) async {
+    if (!Platform.isMacOS && !Platform.isWindows) {
+      return false;
+    }
+    try {
+      final env = <String, String>{
+        'ZB_VIEWER_MODE': '1',
+        'ZB_VIEWER_HOST': hostAddr,
+        'ZB_VIEWER_PORT': '$port',
+        'ZB_VIEWER_NAME': displayName,
+        if (pinCode != null && pinCode.trim().isNotEmpty) 'ZB_VIEWER_PIN': pinCode.trim(),
+        'ZB_VIEWER_WIDTH': '${_streamConfig.width}',
+        'ZB_VIEWER_HEIGHT': '${_streamConfig.height}',
+        'ZB_VIEWER_FPS': '${_streamConfig.fps}',
+        'ZB_VIEWER_QUALITY': '$_jpegQuality',
+        if (_fillViewport) 'ZB_VIEWER_FILL': '1',
+      };
+      await Process.start(
+        Platform.resolvedExecutable,
+        const <String>[],
+        environment: env,
+        mode: ProcessStartMode.detached,
+      );
+      return true;
+    } on Object catch (err) {
+      _lastError = '启动独立远控窗口失败: $err';
+      notifyListeners();
+      return false;
+    }
   }
 
   Future<void> _detectLocalLanIp() async {
@@ -342,7 +406,7 @@ class SessionController extends ChangeNotifier {
           await Process.start(
             candidate,
             const <String>[],
-            mode: ProcessStartMode.detached,
+            mode: Platform.isMacOS ? ProcessStartMode.normal : ProcessStartMode.detached,
           );
           return true;
         }

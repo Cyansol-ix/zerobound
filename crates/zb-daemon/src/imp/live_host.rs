@@ -275,8 +275,15 @@ mod platform {
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
 
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
         fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> CFMutableDataRef;
         fn CFDataGetLength(the_data: CFMutableDataRef) -> isize;
         fn CFDataGetBytePtr(the_data: CFMutableDataRef) -> *const u8;
@@ -301,6 +308,43 @@ mod platform {
             value_callbacks: *const c_void,
         ) -> CFDictionaryRef;
         fn CFRelease(cf: *const c_void);
+    }
+
+    fn ensure_accessibility_prompted() {
+        static CHECKED: std::sync::Once = std::sync::Once::new();
+        CHECKED.call_once(|| {
+            // SAFETY: CoreFoundation / ApplicationServices accessibility trust check.
+            unsafe {
+                if !AXIsProcessTrusted() {
+                    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+                    let key_bytes = b"AXTrustedCheckOptionPrompt";
+                    let key = CFStringCreateWithBytes(
+                        std::ptr::null(),
+                        key_bytes.as_ptr(),
+                        key_bytes.len() as isize,
+                        K_CF_STRING_ENCODING_UTF8,
+                        0,
+                    );
+                    if !key.is_null() {
+                        let keys: [*const c_void; 1] = [key.cast()];
+                        let vals: [*const c_void; 1] = [kCFBooleanTrue];
+                        let dict = CFDictionaryCreate(
+                            std::ptr::null(),
+                            keys.as_ptr(),
+                            vals.as_ptr(),
+                            1,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        );
+                        if !dict.is_null() {
+                            let _ = AXIsProcessTrustedWithOptions(dict);
+                            CFRelease(dict);
+                        }
+                        CFRelease(key);
+                    }
+                }
+            }
+        });
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -448,38 +492,49 @@ mod platform {
     }
 
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
-        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+        ensure_accessibility_prompted();
+
         static LAST_X: AtomicI32 = AtomicI32::new(0);
         static LAST_Y: AtomicI32 = AtomicI32::new(0);
+        static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+        static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+        static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+        static CLICK_COUNT: AtomicI32 = AtomicI32::new(1);
 
-        const K_CG_HID_EVENT_TAP: u32 = 0;
+        // Use kCGSessionEventTap (1) which works reliably for user-session remote agents.
+        const K_CG_SESSION_EVENT_TAP: u32 = 1;
         const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
         const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
         const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
         const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
         const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+        const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+        const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
         const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
         const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 
-        // SAFETY: CoreGraphics events are created, posted to HID tap, and released immediately.
+        // SAFETY: CoreGraphics events are created, posted to session tap, and released immediately.
         unsafe {
             match kind {
                 INPUT_MOUSE_ABS => {
                     let x = ((a.clamp(0, 65535) as f64) / 65535.0) * (scr_w as f64);
                     let y = ((b.clamp(0, 65535) as f64) / 65535.0) * (scr_h as f64);
-                    LAST_X.store(x as i32, Ordering::Relaxed);
-                    LAST_Y.store(y as i32, Ordering::Relaxed);
+                    LAST_X.store(x.round() as i32, Ordering::Relaxed);
+                    LAST_Y.store(y.round() as i32, Ordering::Relaxed);
                     let pt = CGPoint { x, y };
-                    let _ = CGWarpMouseCursorPosition(pt);
-                    let _ = CGAssociateMouseAndMouseCursorPosition(true);
-                    let ev = CGEventCreateMouseEvent(
-                        std::ptr::null(),
-                        K_CG_EVENT_MOUSE_MOVED,
-                        pt,
-                        0,
-                    );
+                    let (ev_type, btn) = if LEFT_DOWN.load(Ordering::Relaxed) {
+                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+                    } else if RIGHT_DOWN.load(Ordering::Relaxed) {
+                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+                    } else {
+                        let _ = CGWarpMouseCursorPosition(pt);
+                        let _ = CGAssociateMouseAndMouseCursorPosition(true);
+                        (K_CG_EVENT_MOUSE_MOVED, 0)
+                    };
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
                     if !ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
                 }
@@ -489,6 +544,28 @@ mod platform {
                         y: LAST_Y.load(Ordering::Relaxed) as f64,
                     };
                     let pressed = b != 0;
+                    // Track double-click state within 450ms for macOS Finder/apps.
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let click_state = if a == 0 && pressed {
+                        let prev = LAST_CLICK_MS.swap(now_ms, Ordering::Relaxed);
+                        let next = if now_ms.saturating_sub(prev) <= 450 {
+                            (CLICK_COUNT.load(Ordering::Relaxed) + 1).min(3)
+                        } else {
+                            1
+                        };
+                        CLICK_COUNT.store(next, Ordering::Relaxed);
+                        next
+                    } else {
+                        CLICK_COUNT.load(Ordering::Relaxed).max(1)
+                    };
+                    if a == 0 {
+                        LEFT_DOWN.store(pressed, Ordering::Relaxed);
+                    } else if a == 1 {
+                        RIGHT_DOWN.store(pressed, Ordering::Relaxed);
+                    }
                     // HudMouseButton: 0 = left, 1 = right, 2 = middle
                     let (ev_type, btn) = match a {
                         0 => (
@@ -516,25 +593,26 @@ mod platform {
                             2,
                         ),
                     };
+                    let _ = CGWarpMouseCursorPosition(pt);
                     let ev = CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, btn);
                     if !ev.is_null() {
                         // kCGMouseEventClickState = 1
-                        CGEventSetIntegerValueField(ev, 1, 1);
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CGEventSetIntegerValueField(ev, 1, i64::from(click_state));
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
                 }
                 INPUT_MOUSE_WHEEL => {
                     let ev = CGEventCreateScrollWheelEvent(std::ptr::null(), 0, 2, b, a);
                     if !ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
                 }
                 INPUT_KEY => {
                     let ev = CGEventCreateKeyboardEvent(std::ptr::null(), a as u16, b != 0);
                     if !ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                         CFRelease(ev);
                     }
                 }
@@ -848,7 +926,11 @@ mod platform {
         }
     }
 
-    pub fn inject_input(kind: u8, a: i32, b: i32, _scr_w: u32, _scr_h: u32) {
+    pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static LAST_ABS_X: AtomicI32 = AtomicI32::new(32768);
+        static LAST_ABS_Y: AtomicI32 = AtomicI32::new(32768);
+
         const INPUT_MOUSE: u32 = 0;
         const INPUT_KEYBOARD: u32 = 1;
         const MOUSEEVENTF_MOVE: u32 = 0x0001;
@@ -864,8 +946,12 @@ mod platform {
 
         let inp = match kind {
             INPUT_MOUSE_ABS => {
-                let px = ((a.clamp(0, 65535) as i64 * _scr_w as i64) / 65535) as i32;
-                let py = ((b.clamp(0, 65535) as i64 * _scr_h as i64) / 65535) as i32;
+                let ax = a.clamp(0, 65535);
+                let ay = b.clamp(0, 65535);
+                LAST_ABS_X.store(ax, Ordering::Relaxed);
+                LAST_ABS_Y.store(ay, Ordering::Relaxed);
+                let px = ((ax as i64 * scr_w as i64) / 65535) as i32;
+                let py = ((ay as i64 * scr_h as i64) / 65535) as i32;
                 // SAFETY: `SetCursorPos` moves the desktop cursor directly in screen coordinates.
                 unsafe {
                     let _ = SetCursorPos(px, py);
@@ -874,8 +960,8 @@ mod platform {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
                         mi: std::mem::ManuallyDrop::new(MouseInput {
-                            dx: a.clamp(0, 65535),
-                            dy: b.clamp(0, 65535),
+                            dx: ax,
+                            dy: ay,
                             mouse_data: 0,
                             dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                             time: 0,
@@ -885,9 +971,17 @@ mod platform {
                 }
             }
             INPUT_MOUSE_BTN => {
+                let ax = LAST_ABS_X.load(Ordering::Relaxed);
+                let ay = LAST_ABS_Y.load(Ordering::Relaxed);
+                let px = ((ax as i64 * scr_w as i64) / 65535) as i32;
+                let py = ((ay as i64 * scr_h as i64) / 65535) as i32;
+                // SAFETY: Ensure cursor is positioned at exact click point before SendInput.
+                unsafe {
+                    let _ = SetCursorPos(px, py);
+                }
                 let pressed = b != 0;
                 // HudMouseButton: 0 = left, 1 = right, 2 = middle
-                let flags = match a {
+                let btn_flag = match a {
                     0 => if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP },
                     1 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
                     _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
@@ -896,10 +990,10 @@ mod platform {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
                         mi: std::mem::ManuallyDrop::new(MouseInput {
-                            dx: 0,
-                            dy: 0,
+                            dx: ax,
+                            dy: ay,
                             mouse_data: 0,
-                            dw_flags: flags,
+                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | btn_flag,
                             time: 0,
                             dw_extra_info: 0,
                         }),

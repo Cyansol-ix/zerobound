@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io' show Platform, exit;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,19 +9,262 @@ import 'features/discovery/discovery_page.dart';
 import 'features/settings/settings_page.dart';
 import 'features/viewer/viewer_overlay_page.dart';
 
-void main() {
+class _ViewerLaunchArgs {
+  const _ViewerLaunchArgs({
+    required this.host,
+    required this.port,
+    required this.displayName,
+    this.pin,
+    required this.width,
+    required this.height,
+    required this.fps,
+    required this.quality,
+    required this.fillViewport,
+  });
+
+  final String host;
+  final int port;
+  final String displayName;
+  final String? pin;
+  final int width;
+  final int height;
+  final int fps;
+  final int quality;
+  final bool fillViewport;
+
+  static _ViewerLaunchArgs? parse(List<String> args) {
+    final env = Platform.environment;
+    if (env['ZB_VIEWER_MODE'] == '1') {
+      return _ViewerLaunchArgs(
+        host: env['ZB_VIEWER_HOST'] ?? '127.0.0.1',
+        port: int.tryParse(env['ZB_VIEWER_PORT'] ?? '') ?? 47990,
+        displayName: env['ZB_VIEWER_NAME'] ?? '远程桌面',
+        pin: env['ZB_VIEWER_PIN'],
+        width: int.tryParse(env['ZB_VIEWER_WIDTH'] ?? '') ?? 1920,
+        height: int.tryParse(env['ZB_VIEWER_HEIGHT'] ?? '') ?? 1080,
+        fps: int.tryParse(env['ZB_VIEWER_FPS'] ?? '') ?? 60,
+        quality: int.tryParse(env['ZB_VIEWER_QUALITY'] ?? '') ?? 78,
+        fillViewport: env['ZB_VIEWER_FILL'] == '1',
+      );
+    }
+    if (!args.contains('--viewer')) return null;
+    String host = '127.0.0.1';
+    int port = 47990;
+    String name = '远程桌面';
+    String? pin;
+    int width = 1920;
+    int height = 1080;
+    int fps = 60;
+    int quality = 78;
+    bool fill = false;
+    for (final arg in args) {
+      if (arg.startsWith('--host=')) {
+        host = arg.substring('--host='.length);
+      } else if (arg.startsWith('--port=')) {
+        port = int.tryParse(arg.substring('--port='.length)) ?? 47990;
+      } else if (arg.startsWith('--name=')) {
+        name = arg.substring('--name='.length);
+      } else if (arg.startsWith('--pin=')) {
+        pin = arg.substring('--pin='.length);
+      } else if (arg.startsWith('--width=')) {
+        width = int.tryParse(arg.substring('--width='.length)) ?? 1920;
+      } else if (arg.startsWith('--height=')) {
+        height = int.tryParse(arg.substring('--height='.length)) ?? 1080;
+      } else if (arg.startsWith('--fps=')) {
+        fps = int.tryParse(arg.substring('--fps='.length)) ?? 60;
+      } else if (arg.startsWith('--quality=')) {
+        quality = int.tryParse(arg.substring('--quality='.length)) ?? 78;
+      } else if (arg == '--fill=1') {
+        fill = true;
+      }
+    }
+    return _ViewerLaunchArgs(
+      host: host,
+      port: port,
+      displayName: name,
+      pin: pin,
+      width: width,
+      height: height,
+      fps: fps,
+      quality: quality,
+      fillViewport: fill,
+    );
+  }
+}
+
+void main(List<String> args) {
   runZonedGuarded<void>(
     () {
       WidgetsFlutterBinding.ensureInitialized();
       FlutterError.onError = (FlutterErrorDetails details) {
         FlutterError.presentError(details);
       };
-      runApp(const ZeroBoundApp());
+      final viewerArgs = _ViewerLaunchArgs.parse(args);
+      if (viewerArgs != null) {
+        runApp(_StandaloneViewerApp(launchArgs: viewerArgs));
+      } else {
+        runApp(const ZeroBoundApp());
+      }
     },
     (Object error, StackTrace stack) {
       debugPrint('ZeroBound uncaught error: $error');
     },
   );
+}
+
+/// Dedicated independent OS window for a live remote desktop session (`--viewer`),
+/// mirroring UU Remote's multi-window architecture.
+class _StandaloneViewerApp extends StatefulWidget {
+  const _StandaloneViewerApp({required this.launchArgs});
+
+  final _ViewerLaunchArgs launchArgs;
+
+  @override
+  State<_StandaloneViewerApp> createState() => _StandaloneViewerAppState();
+}
+
+class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
+    with WidgetsBindingObserver {
+  late final SessionController _controller;
+  bool _connectFinished = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _controller = SessionController();
+    _controller.setJpegQuality(widget.launchArgs.quality);
+    _controller.setFillViewport(widget.launchArgs.fillViewport);
+    unawaited(_startSession());
+  }
+
+  Future<void> _startSession() async {
+    final a = widget.launchArgs;
+    final cfg = _controller.streamConfig.copyWith(
+      hostId: 'viewer-${a.host}',
+      targetAddr: a.host,
+      port: a.port,
+      width: a.width,
+      height: a.height,
+      fps: a.fps,
+    );
+    await _controller.connectToHost(config: cfg, pinCode: a.pin);
+    if (mounted) {
+      setState(() => _connectFinished = true);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _controller.releaseAllKeys();
+    } else if (state == AppLifecycleState.detached) {
+      unawaited(_closeViewerWindow());
+    }
+  }
+
+  Future<void> _closeViewerWindow() async {
+    await _controller.disconnect();
+    exit(0);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (BuildContext context, _) {
+        final a = widget.launchArgs;
+        return MaterialApp(
+          title: 'ZeroBound · ${a.displayName}',
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.light,
+            colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1677FF)),
+          ),
+          home: _controller.isStreaming
+              ? ViewerOverlayPage(
+                  controller: _controller,
+                  remoteHostName: a.displayName,
+                  onOpenHudEditor: () {},
+                  onOpenTransferPanel: () {},
+                  onOpenSettings: () {},
+                  onDisconnected: () => unawaited(_closeViewerWindow()),
+                )
+              : Scaffold(
+                  backgroundColor: const Color(0xFF0F172A),
+                  body: Center(
+                    child: Container(
+                      width: 380,
+                      padding: const EdgeInsets.all(24),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (!_connectFinished) ...<Widget>[
+                            const CircularProgressIndicator(strokeWidth: 2.5),
+                            const SizedBox(height: 16),
+                            Text(
+                              '正在连接 ${a.displayName} (${a.host}:${a.port})...',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF0F172A),
+                              ),
+                            ),
+                          ] else ...<Widget>[
+                            const Icon(
+                              Icons.error_outline_rounded,
+                              size: 36,
+                              color: Color(0xFFDC2626),
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              _controller.lastError ?? '连接已断开或无法访问目标主机',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 13.5, color: Color(0xFF334155)),
+                            ),
+                            const SizedBox(height: 18),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: <Widget>[
+                                OutlinedButton(
+                                  onPressed: () => exit(0),
+                                  child: const Text('关闭窗口'),
+                                ),
+                                const SizedBox(width: 10),
+                                FilledButton(
+                                  onPressed: () {
+                                    setState(() => _connectFinished = false);
+                                    unawaited(_startSession());
+                                  },
+                                  child: const Text('重试连接'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+        );
+      },
+    );
+  }
 }
 
 /// ZeroBound on-demand Flutter Impeller UI root styled after clean macOS / UU Remote light UI.
@@ -152,6 +395,19 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
   }
 
   Future<void> _connectSelectedHost(DiscoveredHost host) async {
+    if (Platform.isMacOS || Platform.isWindows) {
+      final launched = await widget.controller.launchViewerWindow(
+        hostAddr: host.address,
+        port: host.port,
+        displayName: host.displayName,
+      );
+      if (!launched && mounted && widget.controller.lastError != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(widget.controller.lastError!)),
+        );
+      }
+      return;
+    }
     final cfg = widget.controller.streamConfig.copyWith(
       hostId: host.hostId,
       targetAddr: host.address,
