@@ -393,8 +393,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       return Stack(
                         fit: StackFit.expand,
                         children: <Widget>[
-                          // Live remote desktop GPU texture layer (direct RawImage, zero ImageCache churn).
-                          if (decodedImage != null)
+                          // Native macOS zero-copy AVSampleBufferDisplayLayer sits underneath (alpha = 0).
+                          if (ctrl.isNativeVideoActive)
+                            const Positioned.fill(
+                              child: ColoredBox(color: Colors.transparent),
+                            )
+                          else if (decodedImage != null)
                             Positioned.fill(
                               child: ColoredBox(
                                 color: Colors.black,

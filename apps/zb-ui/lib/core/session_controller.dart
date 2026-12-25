@@ -18,11 +18,13 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
 import 'ipc_client.dart';
+import 'win_h264_decoder.dart';
 
 /// Session lifecycle states for the ZeroBound client UI.
 enum SessionLifecycleState {
@@ -184,7 +186,11 @@ class SessionController extends ChangeNotifier {
   RawDatagramSocket? _lanSocket;
   Timer? _lanScanTimer;
 
-  // Live desktop stream over TCP (matched to MacLiveHost.swift & live_host.rs).
+  // Live desktop stream over TCP (matched to MacLiveHost/MainFlutterWindowLive & live_host.rs).
+  static const MethodChannel _macVideoChannel = MethodChannel('com.zerobound/live_video');
+  bool _nativeMacVideoActive = false;
+  bool _macVideoHandlerBound = false;
+  WinH264Decoder? _winH264Decoder;
   Socket? _liveSocket;
   StreamSubscription<Uint8List>? _liveSub;
   Uint8List? _latestFrameBytes;
@@ -238,6 +244,7 @@ class SessionController extends ChangeNotifier {
   String? get lastError => _lastError;
   Uint8List? get latestFrameBytes => _latestFrameBytes;
   ui.Image? get decodedFrame => _decodedFrame;
+  bool get isNativeVideoActive => _nativeMacVideoActive;
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
   int get jpegQuality => _jpegQuality;
@@ -592,7 +599,7 @@ class SessionController extends ChangeNotifier {
 
   void updateStreamConfig(ZbStreamConfig next) {
     _streamConfig = next;
-    if (isStreaming && _liveSocket != null) {
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive)) {
       _sendLiveInput(5, next.width, next.fps);
     }
     notifyListeners();
@@ -600,7 +607,7 @@ class SessionController extends ChangeNotifier {
 
   void setJpegQuality(int qualityPct) {
     _jpegQuality = qualityPct.clamp(35, 95);
-    if (isStreaming && _liveSocket != null) {
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive)) {
       _sendLiveInput(6, _jpegQuality, 0);
     }
     notifyListeners();
@@ -609,6 +616,9 @@ class SessionController extends ChangeNotifier {
   void setFillViewport(bool fill) {
     if (_fillViewport == fill) return;
     _fillViewport = fill;
+    if (_nativeMacVideoActive) {
+      unawaited(_macVideoChannel.invokeMethod<void>('setFillViewport', <String, Object>{'fill': fill}));
+    }
     notifyListeners();
   }
 
@@ -675,7 +685,93 @@ class SessionController extends ChangeNotifier {
     final sessionId = _nextLocalSessionSeq++;
     _activeSessionId = sessionId;
 
-    // 1. Connect live TCP screen + input channel to zb-agent (default port 47990).
+    // 1A. macOS native zero-copy Hardware H.264 path (AVSampleBufferDisplayLayer @ 120Hz)
+    if (Platform.isMacOS) {
+      if (!_macVideoHandlerBound) {
+        _macVideoHandlerBound = true;
+        _macVideoChannel.setMethodCallHandler((MethodCall call) async {
+          if (_disposed) return;
+          if (call.method == 'onMetrics' && call.arguments is Map) {
+            final map = call.arguments as Map<Object?, Object?>;
+            final fps = (map['fps'] as num?)?.toDouble() ?? _metrics.fps;
+            final kbps = (map['bitrateKbps'] as num?)?.toInt() ?? _metrics.bitrateKbps;
+            final rtt = (map['rttMs'] as num?)?.toDouble() ?? _liveRttMs;
+            final rw = (map['remoteW'] as num?)?.toInt();
+            final rh = (map['remoteH'] as num?)?.toInt();
+            if (rw != null && rw > 0) _remoteScreenWidth = rw;
+            if (rh != null && rh > 0) _remoteScreenHeight = rh;
+            _liveRttMs = rtt;
+            _metrics = ZbSessionMetrics(
+              sessionId: _activeSessionId,
+              linkBadge: _metrics.linkBadge,
+              rttMs: rtt,
+              pipelineLatencyMs: rtt + 2.5,
+              fps: fps,
+              bitrateKbps: kbps,
+              packetLossPct: 0.0,
+            );
+            notifyListeners();
+          } else if (call.method == 'onDisconnected') {
+            if (isStreaming) {
+              unawaited(disconnect());
+            }
+          }
+        });
+      }
+      try {
+        final pin6 = (pinCode != null && pinCode.trim().length == 6) ? pinCode.trim() : '000000';
+        final res = await _macVideoChannel.invokeMapMethod<String, Object?>(
+          'start',
+          <String, Object>{
+            'host': config.targetAddr,
+            'port': config.port,
+            'pin': pin6,
+            'width': config.width,
+            'fps': config.fps,
+            'quality': _jpegQuality,
+            'fill': _fillViewport,
+            'topInset': 38.0,
+          },
+        );
+        if (res != null && res['ok'] == true) {
+          _nativeMacVideoActive = true;
+          _remoteScreenWidth = (res['width'] as num?)?.toInt() ?? 1920;
+          _remoteScreenHeight = (res['height'] as num?)?.toInt() ?? 1080;
+          _liveRttMs = (res['rttMs'] as num?)?.toDouble() ?? 1.0;
+          _lifecycle = SessionLifecycleState.streaming;
+          _metrics = ZbSessionMetrics(
+            sessionId: sessionId,
+            linkBadge: _inferInitialLinkBadge(config.targetAddr),
+            rttMs: _liveRttMs,
+            pipelineLatencyMs: _liveRttMs + 2.5,
+            fps: 0.0,
+            bitrateKbps: 0,
+            packetLossPct: 0.0,
+          );
+          notifyListeners();
+          return true;
+        }
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = (res?['error'] as String?) ?? '连接远端主机失败';
+        notifyListeners();
+        return false;
+      } on MissingPluginException {
+        // Fallback to Dart TCP path if native video channel is absent (e.g. widget tests).
+      } on Object catch (err) {
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = '连接远端主机失败 ($err)';
+        notifyListeners();
+        return false;
+      }
+    }
+
+    // 1B. Windows / cross-platform TCP ZBH2 (Hardware H.264 via zb_live_h264.dll) or ZBHI (JPEG)
+    _winH264Decoder?.dispose();
+    _winH264Decoder = WinH264Decoder.tryOpen();
+    final helloMagic = _winH264Decoder != null ? 'ZBH2' : 'ZBHI';
+
     final connectSw = Stopwatch()..start();
     Socket? liveSock;
     try {
@@ -688,7 +784,7 @@ class SessionController extends ChangeNotifier {
       final pin6 = (pinCode != null && pinCode.trim().length == 6)
           ? pinCode.trim()
           : '000000';
-      liveSock.add(utf8.encode('ZBHI$pin6'));
+      liveSock.add(utf8.encode('$helloMagic$pin6'));
       await liveSock.flush();
 
       final handshakeCompleter = Completer<Uint8List>();
@@ -815,12 +911,14 @@ class SessionController extends ChangeNotifier {
 
   void _drainLiveFrames() {
     var offset = 0;
-    Uint8List? newestFrame;
+    Uint8List? newestJpeg;
+    final h264Frames = <Uint8List>[];
     final len = _rxPending.length;
     final bd = ByteData.sublistView(_rxPending);
 
     while (len - offset >= 13) {
-      if (_rxPending[offset] != 0x01) {
+      final ftype = _rxPending[offset];
+      if (ftype != 0x01 && ftype != 0x02) {
         _rxPending = Uint8List(0);
         return;
       }
@@ -833,9 +931,14 @@ class SessionController extends ChangeNotifier {
       if (len - offset < totalNeed) {
         break;
       }
-      newestFrame = Uint8List.fromList(
+      final payload = Uint8List.fromList(
         _rxPending.sublist(offset + 13, offset + totalNeed),
       );
+      if (ftype == 0x02) {
+        h264Frames.add(payload);
+      } else {
+        newestJpeg = payload;
+      }
       offset += totalNeed;
       _rxBytesInWindow += totalNeed;
     }
@@ -846,50 +949,90 @@ class SessionController extends ChangeNotifier {
           : Uint8List.fromList(_rxPending.sublist(offset));
     }
 
-    if (newestFrame != null) {
-      _latestFrameBytes = newestFrame;
+    // Decode all incoming H.264 access units in order (P-frames depend on prior frames),
+    // then upload only the latest decoded RGBA frame to GPU texture.
+    if (h264Frames.isNotEmpty && _winH264Decoder != null) {
+      ({Uint8List rgba, int width, int height})? lastRgba;
+      for (final au in h264Frames) {
+        final decoded = _winH264Decoder!.decodeAnnexB(au);
+        if (decoded != null) {
+          lastRgba = decoded;
+        }
+      }
+      if (lastRgba != null && _inFlightDecodes < 2) {
+        _inFlightDecodes++;
+        final seq = ++_decodeSeq;
+        final frame = lastRgba;
+        ui.decodeImageFromPixels(
+          frame.rgba,
+          frame.width,
+          frame.height,
+          ui.PixelFormat.rgba8888,
+          (ui.Image img) => _onDecodedImageReady(seq, img),
+        );
+      }
+      return;
+    }
+
+    if (newestJpeg != null) {
+      _latestFrameBytes = newestJpeg;
       if (_inFlightDecodes < 2) {
         _inFlightDecodes++;
         final seq = ++_decodeSeq;
-        ui.decodeImageFromList(newestFrame, (ui.Image img) {
-          _inFlightDecodes = (_inFlightDecodes - 1).clamp(0, 8);
-          if (_disposed || !isStreaming || seq < _appliedSeq) {
-            img.dispose();
-            return;
-          }
-          _appliedSeq = seq;
-          final prev = _decodedFrame;
-          _decodedFrame = img;
-          prev?.dispose();
-          _rxFramesInWindow++;
-
-          final nowMs = DateTime.now().millisecondsSinceEpoch;
-          final elapsedMs = nowMs - _rxWindowStartMs;
-          if (elapsedMs >= 1000) {
-            final fps = (_rxFramesInWindow * 1000.0) / elapsedMs;
-            final kbps = (_rxBytesInWindow * 8.0) / elapsedMs;
-            _metrics = ZbSessionMetrics(
-              sessionId: _activeSessionId,
-              linkBadge: _metrics.linkBadge,
-              rttMs: _liveRttMs,
-              pipelineLatencyMs: _liveRttMs + 4.2,
-              fps: fps,
-              bitrateKbps: kbps.round(),
-              packetLossPct: 0.0,
-            );
-            _rxFramesInWindow = 0;
-            _rxBytesInWindow = 0;
-            _rxWindowStartMs = nowMs;
-          }
-          notifyListeners();
-        });
+        ui.decodeImageFromList(
+          newestJpeg,
+          (ui.Image img) => _onDecodedImageReady(seq, img),
+        );
       }
     }
   }
 
+  void _onDecodedImageReady(int seq, ui.Image img) {
+    _inFlightDecodes = (_inFlightDecodes - 1).clamp(0, 8);
+    if (_disposed || !isStreaming || seq < _appliedSeq) {
+      img.dispose();
+      return;
+    }
+    _appliedSeq = seq;
+    final prev = _decodedFrame;
+    _decodedFrame = img;
+    prev?.dispose();
+    _rxFramesInWindow++;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final elapsedMs = nowMs - _rxWindowStartMs;
+    if (elapsedMs >= 500) {
+      final fps = (_rxFramesInWindow * 1000.0) / elapsedMs;
+      final kbps = (_rxBytesInWindow * 8.0) / elapsedMs;
+      _metrics = ZbSessionMetrics(
+        sessionId: _activeSessionId,
+        linkBadge: _metrics.linkBadge,
+        rttMs: _liveRttMs,
+        pipelineLatencyMs: _liveRttMs + 2.8,
+        fps: fps,
+        bitrateKbps: kbps.round(),
+        packetLossPct: 0.0,
+      );
+      _rxFramesInWindow = 0;
+      _rxBytesInWindow = 0;
+      _rxWindowStartMs = nowMs;
+    }
+    notifyListeners();
+  }
+
   void _sendLiveInput(int kind, int a, int b) {
+    if (!isStreaming) return;
+    if (_nativeMacVideoActive) {
+      unawaited(
+        _macVideoChannel.invokeMethod<void>(
+          'sendInput',
+          <String, Object>{'kind': kind, 'a': a, 'b': b},
+        ),
+      );
+      return;
+    }
     final sock = _liveSocket;
-    if (sock == null || !isStreaming) return;
+    if (sock == null) return;
     final pkt = Uint8List(10);
     final bd = ByteData.sublistView(pkt);
     pkt[0] = 0x03;
@@ -904,12 +1047,22 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<void> _closeLiveSocket() async {
+    if (_nativeMacVideoActive) {
+      _nativeMacVideoActive = false;
+      try {
+        await _macVideoChannel.invokeMethod<void>('stop');
+      } on Object {
+        // Ignore if native channel is already detached.
+      }
+    }
     final sub = _liveSub;
     _liveSub = null;
     await sub?.cancel();
     final sock = _liveSocket;
     _liveSocket = null;
     sock?.destroy();
+    _winH264Decoder?.dispose();
+    _winH264Decoder = null;
     _rxPending = Uint8List(0);
     _latestFrameBytes = null;
     _decodedFrame?.dispose();
@@ -952,7 +1105,7 @@ class SessionController extends ChangeNotifier {
     _metricsTimer?.cancel();
     _metricsTimer = null;
 
-    final wasLiveTcp = _liveSocket != null;
+    final wasLiveTcp = _liveSocket != null || _nativeMacVideoActive;
     releaseAllKeys();
     await _closeLiveSocket();
     await setRelativePointerLock(false);
@@ -988,12 +1141,12 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseAbs(int normX, int normY, {bool immediate = false}) {
     if (!isStreaming) return;
-    if (_liveSocket == null) {
+    if (_liveSocket == null && !_nativeMacVideoActive) {
       _ffi.pushMouseAbs(_activeSessionId, normX, normY);
       return;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (!immediate && nowMs - _lastMouseMoveSentMs < 16) return;
+    if (!immediate && nowMs - _lastMouseMoveSentMs < 8) return;
     _lastMouseMoveSentMs = nowMs;
     final u16X = ((normX.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
     final u16Y = ((normY.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
@@ -1002,7 +1155,7 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseRel(int dx, int dy) {
     if (!isStreaming) return;
-    if (_liveSocket == null) {
+    if (_liveSocket == null && !_nativeMacVideoActive) {
       _ffi.pushMouseRel(_activeSessionId, dx, dy);
     }
   }
@@ -1014,7 +1167,7 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedMouseButtons.remove(button);
     }
-    if (_liveSocket == null) {
+    if (_liveSocket == null && !_nativeMacVideoActive) {
       _ffi.pushMouseButton(_activeSessionId, button, pressed);
     } else {
       _sendLiveInput(2, button, pressed ? 1 : 0);
@@ -1033,7 +1186,7 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedHidKeys.remove(hidScancode);
     }
-    if (_liveSocket == null) {
+    if (_liveSocket == null && !_nativeMacVideoActive) {
       _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
     } else {
       _sendLiveInput(4, hidScancode, pressed ? 1 : 0);

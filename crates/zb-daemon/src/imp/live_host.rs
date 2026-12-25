@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const MAGIC_HELLO: &[u8; 4] = b"ZBHI";
+const MAGIC_HELLO_V1: &[u8; 4] = b"ZBHI";
+const MAGIC_HELLO_V2: &[u8; 4] = b"ZBH2";
 const MAGIC_OK: &[u8; 4] = b"ZBOK";
 const MAGIC_ERR: &[u8; 4] = b"ZBER";
 
-const FRAME_TYPE_VIDEO: u8 = 0x01;
+const FRAME_TYPE_JPEG: u8 = 0x01;
+#[cfg(target_os = "windows")]
+const FRAME_TYPE_H264: u8 = 0x02;
 const FRAME_TYPE_INPUT: u8 = 0x03;
 const FRAME_TYPE_PING: u8 = 0x05;
 
@@ -28,6 +31,7 @@ const INPUT_MOUSE_WHEEL: u8 = 3;
 const INPUT_KEY: u8 = 4;
 const INPUT_SET_CONFIG: u8 = 5;
 const INPUT_SET_QUALITY: u8 = 6;
+const INPUT_REQUEST_IDR: u8 = 7;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -77,13 +81,17 @@ async fn handle_live_client(
     mut stream: TcpStream,
     ipc_server: Arc<LocalIpcServer>,
 ) -> std::io::Result<()> {
-    // 1. Handshake: ZBHI + 6-byte ASCII PIN
+    // 1. Handshake: ZBH2 (Hardware H.264) or ZBHI (JPEG) + 6-byte ASCII PIN
     let mut hello = [0u8; 10];
     stream.read_exact(&mut hello).await?;
-    if &hello[0..4] != MAGIC_HELLO {
+    let want_h264 = if &hello[0..4] == MAGIC_HELLO_V2 {
+        true
+    } else if &hello[0..4] == MAGIC_HELLO_V1 {
+        false
+    } else {
         let _ = stream.write_all(MAGIC_ERR).await;
         return Ok(());
-    }
+    };
     let client_pin = std::str::from_utf8(&hello[4..10]).unwrap_or("");
     let snap = ipc_server.status_snapshot();
     let cfg = ipc_server.host_config();
@@ -105,9 +113,11 @@ async fn handle_live_client(
     let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(1920));
     let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(60));
     let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(78));
+    let force_idr = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let cfg_w = Arc::clone(&target_max_width);
     let cfg_fps = Arc::clone(&target_fps);
     let cfg_q = Arc::clone(&target_quality);
+    let cfg_idr = Arc::clone(&force_idr);
 
     // 2. Spawn real-time input injection & live config reader task
     let input_task = tokio::spawn(async move {
@@ -134,13 +144,17 @@ async fn handle_live_client(
                                 std::sync::atomic::Ordering::Relaxed,
                             );
                         }
+                        cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                     } else if kind == INPUT_SET_QUALITY {
                         if a >= 30 {
                             cfg_q.store(
                                 a.clamp(35, 95) as u32,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                            cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
+                    } else if kind == INPUT_REQUEST_IDR {
+                        cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         let (cur_w, cur_h) = platform::screen_dimensions();
                         platform::inject_input(kind, a, b, cur_w, cur_h);
@@ -154,69 +168,86 @@ async fn handle_live_client(
         }
     });
 
-    // 3. Multi-worker parallel capture + encode pipeline to achieve full 60/90/120 FPS.
-    // Spawns 3 parallel capture/encode workers coordinated by an atomic frame pacing clock
-    // and ordered by sequence number so out-of-order stale frames are dropped cleanly.
+    // 3. Hardware H.264 stream (Windows DXGI + MediaFoundation via zb_live_h264.dll) when client
+    // negotiated `ZBH2`, falling back seamlessly to multi-worker JPEG `0x01` if unavailable.
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let next_tick_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(4);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u64, u8, Vec<u8>)>(4);
     let session_start = Instant::now();
 
-    let worker_count: usize = if cfg!(target_os = "windows") { 4 } else { 2 };
-    let mut capture_handles = Vec::with_capacity(worker_count);
-    for idx in 0..worker_count {
-        let cap_stop = Arc::clone(&stop_flag);
-        let cap_w = Arc::clone(&target_max_width);
-        let cap_fps = Arc::clone(&target_fps);
-        let cap_q = Arc::clone(&target_quality);
-        let seq_gen = Arc::clone(&next_seq);
-        let tick_clock = Arc::clone(&next_tick_us);
-        let tx = frame_tx.clone();
-        if let Ok(h) = std::thread::Builder::new()
-            .name(format!("zb-live-cap-{idx}"))
-            .spawn(move || {
-                while !cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
-                    let interval_us = 1_000_000u64 / u64::from(fps);
-                    let now_us = session_start.elapsed().as_micros() as u64;
-                    let slot_us = tick_clock.try_update(
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                        |cur| {
-                            if cur <= now_us {
-                                Some(now_us + interval_us)
-                            } else {
-                                Some(cur + interval_us)
+    let mut capture_handles = Vec::new();
+    let started_h264 = if want_h264 {
+        platform::try_spawn_h264_capture(
+            Arc::clone(&stop_flag),
+            Arc::clone(&target_max_width),
+            Arc::clone(&target_fps),
+            Arc::clone(&target_quality),
+            Arc::clone(&force_idr),
+            Arc::clone(&next_seq),
+            frame_tx.clone(),
+        )
+    } else {
+        None
+    };
+
+    if let Some(h264_handle) = started_h264 {
+        capture_handles.push(h264_handle);
+    } else {
+        let worker_count: usize = if cfg!(target_os = "windows") { 4 } else { 2 };
+        for idx in 0..worker_count {
+            let cap_stop = Arc::clone(&stop_flag);
+            let cap_w = Arc::clone(&target_max_width);
+            let cap_fps = Arc::clone(&target_fps);
+            let cap_q = Arc::clone(&target_quality);
+            let seq_gen = Arc::clone(&next_seq);
+            let tick_clock = Arc::clone(&next_tick_us);
+            let tx = frame_tx.clone();
+            if let Ok(h) = std::thread::Builder::new()
+                .name(format!("zb-live-cap-{idx}"))
+                .spawn(move || {
+                    while !cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+                        let interval_us = 1_000_000u64 / u64::from(fps);
+                        let now_us = session_start.elapsed().as_micros() as u64;
+                        let slot_us = tick_clock.try_update(
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                            |cur| {
+                                if cur <= now_us {
+                                    Some(now_us + interval_us)
+                                } else {
+                                    Some(cur + interval_us)
+                                }
+                            },
+                        );
+                        if let Ok(scheduled_us) = slot_us {
+                            if scheduled_us > now_us {
+                                let wait_us = (scheduled_us - now_us).min(100_000);
+                                std::thread::sleep(Duration::from_micros(wait_us));
                             }
-                        },
-                    );
-                    if let Ok(scheduled_us) = slot_us {
-                        if scheduled_us > now_us {
-                            let wait_us = (scheduled_us - now_us).min(100_000);
-                            std::thread::sleep(Duration::from_micros(wait_us));
+                        }
+                        if cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let seq = seq_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let max_w = cap_w.load(std::sync::atomic::Ordering::Relaxed);
+                        let quality = cap_q.load(std::sync::atomic::Ordering::Relaxed).clamp(35, 95);
+                        if let Some(bytes) = platform::capture_screen_frame(max_w, quality) {
+                            if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
+                                match tx.try_send((seq, FRAME_TYPE_JPEG, bytes)) {
+                                    Ok(()) => {}
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            }
                         }
                     }
-                    if cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let seq = seq_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let max_w = cap_w.load(std::sync::atomic::Ordering::Relaxed);
-                    let quality = cap_q.load(std::sync::atomic::Ordering::Relaxed).clamp(35, 95);
-                    if let Some(bytes) = platform::capture_screen_frame(max_w, quality) {
-                        if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
-                            match tx.try_send((seq, bytes)) {
-                                Ok(()) => {}
-                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                            }
-                        }
-                    }
-                }
-            })
-        {
-            capture_handles.push(h);
+                })
+            {
+                capture_handles.push(h);
+            }
         }
     }
     drop(frame_tx);
@@ -229,10 +260,9 @@ async fn handle_live_client(
             f = frame_rx.recv() => f,
             _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
         };
-        let Some((seq, bytes)) = next_frame else {
+        let Some((seq, ftype, bytes)) = next_frame else {
             break;
         };
-        // Drop any out-of-order frame older than the last sent frame.
         let prev = last_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
         if seq <= prev {
             continue;
@@ -241,7 +271,7 @@ async fn handle_live_client(
 
         let ts_us = session_start.elapsed().as_micros() as u64;
         let mut frame_hdr = [0u8; 13];
-        frame_hdr[0] = FRAME_TYPE_VIDEO;
+        frame_hdr[0] = ftype;
         frame_hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
         frame_hdr[5..13].copy_from_slice(&ts_us.to_le_bytes());
         if writer.write_all(&frame_hdr).await.is_err()
@@ -658,6 +688,19 @@ mod platform {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_h264_capture(
+        _stop: Arc<std::sync::atomic::AtomicBool>,
+        _target_w: Arc<std::sync::atomic::AtomicU32>,
+        _target_fps: Arc<std::sync::atomic::AtomicU32>,
+        _target_q: Arc<std::sync::atomic::AtomicU32>,
+        _force_idr: Arc<std::sync::atomic::AtomicBool>,
+        _next_seq: Arc<std::sync::atomic::AtomicU64>,
+        _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -751,6 +794,8 @@ mod platform {
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
         fn GlobalSize(hmem: *mut c_void) -> usize;
+        fn LoadLibraryA(lp_lib_file_name: *const i8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
     }
 
     #[link(name = "gdiplus")]
@@ -1115,10 +1160,153 @@ mod platform {
             _ => 0,
         }
     }
+
+    type EncCreateFn = unsafe extern "C" fn(u32, u32, u32) -> *mut c_void;
+    type EncStepFn = unsafe extern "C" fn(*mut c_void, u32, i32, *mut u8, u32) -> i32;
+    type EncSetBitrateFn = unsafe extern "C" fn(*mut c_void, u32);
+    type EncDestroyFn = unsafe extern "C" fn(*mut c_void);
+
+    fn quality_to_bitrate_bps(q: u32) -> u32 {
+        if q >= 90 {
+            48_000_000
+        } else if q >= 80 {
+            28_000_000
+        } else if q >= 65 {
+            16_000_000
+        } else {
+            8_000_000
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_h264_capture(
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        target_w: Arc<std::sync::atomic::AtomicU32>,
+        target_fps: Arc<std::sync::atomic::AtomicU32>,
+        target_q: Arc<std::sync::atomic::AtomicU32>,
+        force_idr: Arc<std::sync::atomic::AtomicBool>,
+        next_seq: Arc<std::sync::atomic::AtomicU64>,
+        tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        // Dynamically load zb_live_h264.dll on demand (zero eager GPU DLL imports during standby).
+        // SAFETY: Standard Win32 LoadLibraryA/GetProcAddress for our bundled DLL next to zb-agent.exe.
+        let (create_fn, step_fn, set_br_fn, destroy_fn) = unsafe {
+            let hmod = LoadLibraryA(c"zb_live_h264.dll".as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let p_create = GetProcAddress(hmod, c"zb_win_h264_enc_create".as_ptr());
+            let p_step = GetProcAddress(hmod, c"zb_win_h264_enc_step".as_ptr());
+            let p_br = GetProcAddress(hmod, c"zb_win_h264_enc_set_bitrate".as_ptr());
+            let p_destroy = GetProcAddress(hmod, c"zb_win_h264_enc_destroy".as_ptr());
+            if p_create.is_null() || p_step.is_null() || p_br.is_null() || p_destroy.is_null() {
+                return None;
+            }
+            (
+                std::mem::transmute::<*mut c_void, EncCreateFn>(p_create),
+                std::mem::transmute::<*mut c_void, EncStepFn>(p_step),
+                std::mem::transmute::<*mut c_void, EncSetBitrateFn>(p_br),
+                std::mem::transmute::<*mut c_void, EncDestroyFn>(p_destroy),
+            )
+        };
+
+        // Probe encoder creation synchronously so we cleanly fall back to JPEG if DXGI is unavailable.
+        let init_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
+        let init_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+        let init_q = target_q.load(std::sync::atomic::Ordering::Relaxed);
+        let init_br = quality_to_bitrate_bps(init_q);
+        // SAFETY: Valid function pointer from zb_live_h264.dll.
+        let initial_enc = unsafe { create_fn(init_w, init_fps, init_br) };
+        if initial_enc.is_null() {
+            return None;
+        }
+        let initial_enc_addr = initial_enc as usize;
+
+        std::thread::Builder::new()
+            .name("zb-win-dxgi-h264".to_string())
+            .spawn(move || {
+                let mut enc = initial_enc_addr as *mut c_void;
+                let mut cur_w = init_w;
+                let mut cur_fps = init_fps;
+                let mut cur_br = init_br;
+                let mut out_buf = vec![0u8; 4 * 1024 * 1024];
+
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let frame_start = Instant::now();
+                    let want_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
+                    let want_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+                    let want_br = quality_to_bitrate_bps(
+                        target_q.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+
+                    if want_w != cur_w || want_fps != cur_fps {
+                        // SAFETY: Rebuilding encoder handle cleanly on resolution/FPS change.
+                        unsafe {
+                            if !enc.is_null() {
+                                destroy_fn(enc);
+                            }
+                            enc = create_fn(want_w, want_fps, want_br);
+                        }
+                        if enc.is_null() {
+                            break;
+                        }
+                        cur_w = want_w;
+                        cur_fps = want_fps;
+                        cur_br = want_br;
+                        force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if want_br != cur_br {
+                        // SAFETY: Live bitrate adjustment on active encoder handle.
+                        unsafe {
+                            set_br_fn(enc, want_br);
+                        }
+                        cur_br = want_br;
+                    }
+
+                    let need_idr = force_idr.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    let timeout_ms = (1000 / cur_fps).clamp(4, 33);
+                    // SAFETY: `enc` is non-null and `out_buf` has `out_buf.len()` writable bytes.
+                    let n = unsafe {
+                        step_fn(
+                            enc,
+                            timeout_ms,
+                            if need_idr { 1 } else { 0 },
+                            out_buf.as_mut_ptr(),
+                            out_buf.len() as u32,
+                        )
+                    };
+                    if n > 0 {
+                        let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let payload = out_buf[..n as usize].to_vec();
+                        match tx.try_send((seq, FRAME_TYPE_H264, payload)) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    } else if n < 0 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+
+                    let target_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
+                    if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
+                        std::thread::sleep(remaining);
+                    }
+                }
+
+                // SAFETY: Free native DXGI/MF encoder before thread exit.
+                unsafe {
+                    if !enc.is_null() {
+                        destroy_fn(enc);
+                    }
+                }
+            })
+            .ok()
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
+    use super::*;
+
     pub fn screen_dimensions() -> (u32, u32) {
         (1920, 1080)
     }
@@ -1126,4 +1314,16 @@ mod platform {
         None
     }
     pub fn inject_input(_kind: u8, _a: i32, _b: i32, _scr_w: u32, _scr_h: u32) {}
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_h264_capture(
+        _stop: Arc<std::sync::atomic::AtomicBool>,
+        _target_w: Arc<std::sync::atomic::AtomicU32>,
+        _target_fps: Arc<std::sync::atomic::AtomicU32>,
+        _target_q: Arc<std::sync::atomic::AtomicU32>,
+        _force_idr: Arc<std::sync::atomic::AtomicBool>,
+        _next_seq: Arc<std::sync::atomic::AtomicU64>,
+        _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
 }

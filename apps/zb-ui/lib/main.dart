@@ -183,6 +183,7 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
       animation: _controller,
       builder: (BuildContext context, _) {
         final a = widget.launchArgs;
+        final streaming = _controller.isStreaming;
         return MaterialApp(
           title: 'ZeroBound · ${a.displayName}',
           debugShowCheckedModeBanner: false,
@@ -190,6 +191,8 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
             useMaterial3: true,
             brightness: Brightness.light,
             colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1677FF)),
+            scaffoldBackgroundColor: streaming ? Colors.transparent : const Color(0xFF0F172A),
+            canvasColor: streaming ? Colors.transparent : Colors.white,
           ),
           home: _controller.isStreaming
               ? ViewerOverlayPage(

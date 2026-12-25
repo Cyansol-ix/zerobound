@@ -1,17 +1,23 @@
-import Cocoa
-import FlutterMacOS
 import ApplicationServices
+import Cocoa
 import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
+import FlutterMacOS
 import Foundation
 import Metal
 import ScreenCaptureKit
+import VideoToolbox
 
-/// High-frame-rate (60-120 FPS) macOS live desktop capture & input injector running
-/// directly inside `ZeroBound.app` (`com.zerobound.zbUi`) so macOS TCC Screen Recording
-/// and Accessibility (`CGEventPost`) permissions match the app bundle 100%.
+/// High-frame-rate (60-120 FPS) macOS live desktop host running inside `ZeroBound.app`
+/// (`com.zerobound.zbUi`) so macOS TCC Screen Recording and Accessibility (`CGEventPost`)
+/// match the app bundle 100%.
+///
+/// Supports:
+/// - `ZBH2` protocol: Zero-copy `ScreenCaptureKit` (`CVPixelBuffer`/`IOSurface`) ->
+///   `VideoToolbox` Hardware H.264 (`0 B-frames`, RealTime, Annex-B `0x02` frames) at 60-120 FPS.
+/// - `ZBHI` legacy fallback: Metal `CIContext` JPEG `0x01` frames.
 @available(macOS 12.3, *)
 final class MacLiveHost: NSObject {
     static let shared = MacLiveHost()
@@ -21,6 +27,7 @@ final class MacLiveHost: NSObject {
     private var activeSessions: [ObjectIdentifier: MacLiveSession] = [:]
     private var listenFd: Int32 = -1
     private var started = false
+    fileprivate static var promptedScreenCaptureOnce = false
 
     func startIfMainApp(port: UInt16 = 47990) {
         if ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1" {
@@ -69,7 +76,7 @@ final class MacLiveHost: NSObject {
             var one: Int32 = 1
             setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var sndBuf: Int32 = 2 * 1024 * 1024
+            var sndBuf: Int32 = 4 * 1024 * 1024
             setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
 
             let session = MacLiveSession(clientFd: clientFd) { [weak self] finished in
@@ -98,6 +105,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let fd: Int32
     private let onClosed: (MacLiveSession) -> Void
     private let sendLock = NSLock()
+    private let vtLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
         label: "com.zerobound.livehost.encode",
@@ -113,11 +121,18 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let ctxLock = NSLock()
 
     private var stream: SCStream?
+    private var cachedDisplay: SCDisplay?
+    private var vtSession: VTCompressionSession?
+    private var vtWidth: Int32 = 0
+    private var vtHeight: Int32 = 0
+    private var useH264: Bool = true
+    private var forceNextKeyFrame: Bool = true
+
     private var displayWidth: Int = 1920
     private var displayHeight: Int = 1080
     private var targetMaxWidth: Int = 1920
     private var targetFps: Int = 60
-    private var jpegQuality: Double = 0.78
+    private var qualityPct: Int = 78
     private var closed = false
     private let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -150,13 +165,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func runSession() {
-        // 1. Handshake: read 10B "ZBHI<6-digit pin>"
+        // 1. Handshake: read 10B "ZBH2<6-digit pin>" (H.264) or "ZBHI<6-digit pin>" (JPEG)
         var hello = [UInt8](repeating: 0, count: 10)
         guard readExact(&hello, count: 10),
-              hello[0] == 0x5A, hello[1] == 0x42, hello[2] == 0x48, hello[3] == 0x49 else {
+              hello[0] == 0x5A, hello[1] == 0x42, hello[2] == 0x48,
+              (hello[3] == 0x32 || hello[3] == 0x49) else {
             closeSession()
             return
         }
+        useH264 = (hello[3] == 0x32)
 
         let mainDisp = CGMainDisplayID()
         displayWidth = max(1280, Int(CGDisplayPixelsWide(mainDisp)))
@@ -183,7 +200,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        // 2. Start GPU ScreenCaptureKit stream
+        // 2. Start GPU ScreenCaptureKit stream (with single-prompt preflight guard)
         startScreenCaptureStream()
 
         // 3. Read 10B real-time input & dynamic config packets
@@ -210,10 +227,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     applyStreamConfiguration()
                 }
             } else if kind == 6 {
-                // SET_QUALITY: a = 35..95
+                // SET_QUALITY: a = 35..95 -> update bitrate & JPEG quality live
                 if a >= 30 {
-                    jpegQuality = Double(min(max(Int(a), 35), 95)) / 100.0
+                    qualityPct = min(max(Int(a), 35), 95)
+                    updateBitrateLive()
                 }
+            } else if kind == 7 {
+                // REQUEST_IDR
+                vtLock.lock()
+                forceNextKeyFrame = true
+                vtLock.unlock()
             } else {
                 injectInput(kind: kind, a: a, b: b)
             }
@@ -222,16 +245,23 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         closeSession()
     }
 
+    private func targetBitrateBps() -> Int {
+        // Map qualityPct (35..95) -> 6 Mbps .. 55 Mbps for razor-sharp 1080p/2K/4K H.264
+        if qualityPct >= 90 { return 48_000_000 }
+        if qualityPct >= 80 { return 28_000_000 }
+        if qualityPct >= 65 { return 16_000_000 }
+        return 8_000_000
+    }
+
     private func buildStreamConfig(display: SCDisplay) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
         let srcW = max(1, display.width)
         let srcH = max(1, display.height)
         let capW = min(srcW, targetMaxWidth)
         let capH = max(2, (srcH * capW) / srcW)
-        // Align to even pixel dimensions for Metal / VideoToolbox
         cfg.width = capW & ~1
         cfg.height = capH & ~1
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.pixelFormat = useH264 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(targetFps, 144))))
         cfg.queueDepth = 3
         cfg.showsCursor = true
@@ -239,10 +269,20 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func startScreenCaptureStream() {
+        // Prevent macOS TCC popup loops: check preflight first, only request once per app launch.
+        if !CGPreflightScreenCaptureAccess() {
+            if !MacLiveHost.promptedScreenCaptureOnce {
+                MacLiveHost.promptedScreenCaptureOnce = true
+                _ = CGRequestScreenCaptureAccess()
+            }
+            return
+        }
+
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in
             guard let self = self, !self.closed, err == nil, let display = content?.displays.first else {
                 return
             }
+            self.cachedDisplay = display
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let cfg = self.buildStreamConfig(display: display)
             let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
@@ -257,12 +297,68 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func applyStreamConfiguration() {
-        guard let scStream = stream else { return }
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, _ in
-            guard let self = self, !self.closed, let display = content?.displays.first else { return }
-            let cfg = self.buildStreamConfig(display: display)
-            scStream.updateConfiguration(cfg) { _ in }
+        // Use cached SCDisplay directly — NEVER re-call SCShareableContent (avoids TCC prompts!).
+        guard let scStream = stream, let display = cachedDisplay else { return }
+        let cfg = buildStreamConfig(display: display)
+        scStream.updateConfiguration(cfg) { _ in }
+        vtLock.lock()
+        forceNextKeyFrame = true
+        vtLock.unlock()
+    }
+
+    private func updateBitrateLive() {
+        vtLock.lock()
+        defer { vtLock.unlock() }
+        if let vt = vtSession {
+            let bps = targetBitrateBps() as CFNumber
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps)
+            forceNextKeyFrame = true
         }
+    }
+
+    private func ensureVtEncoder(width: Int32, height: Int32) -> VTCompressionSession? {
+        vtLock.lock()
+        defer { vtLock.unlock() }
+        if let existing = vtSession, vtWidth == width, vtHeight == height {
+            return existing
+        }
+        if let old = vtSession {
+            VTCompressionSessionInvalidate(old)
+            vtSession = nil
+        }
+
+        var sessionOut: VTCompressionSession?
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+        ]
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOut
+        )
+        guard status == noErr, let vt = sessionOut else {
+            return nil
+        }
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: targetBitrateBps() as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(vt)
+
+        vtSession = vt
+        vtWidth = width
+        vtHeight = height
+        forceNextKeyFrame = true
+        return vt
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -270,11 +366,43 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
-        // Non-blocking backpressure: drop frame if 2 Metal encoders are already busy.
-        guard encodeSem.wait(timeout: .now()) == .success else {
+
+        if useH264 {
+            let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
+            let h = Int32(CVPixelBufferGetHeight(pixelBuffer))
+            guard w >= 16, h >= 16, let vt = ensureVtEncoder(width: w, height: h) else {
+                return
+            }
+            vtLock.lock()
+            let needKey = forceNextKeyFrame
+            forceNextKeyFrame = false
+            vtLock.unlock()
+
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let frameProps: CFDictionary? = needKey
+                ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
+                : nil
+
+            VTCompressionSessionEncodeFrame(
+                vt,
+                imageBuffer: pixelBuffer,
+                presentationTimeStamp: pts,
+                duration: .invalid,
+                frameProperties: frameProps,
+                infoFlagsOut: nil
+            ) { [weak self] status, _, encodedSample in
+                guard status == noErr, let self = self, !self.closed,
+                      let sample = encodedSample else {
+                    return
+                }
+                self.emitH264SampleBuffer(sample)
+            }
             return
         }
-        let q = jpegQuality
+
+        // Legacy ZBHI JPEG fallback
+        guard encodeSem.wait(timeout: .now()) == .success else { return }
+        let q = Double(qualityPct) / 100.0
         encodeQueue.async { [weak self] in
             defer { self?.encodeSem.signal() }
             guard let self = self, !self.closed else { return }
@@ -291,25 +419,85 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             ), !jpegData.isEmpty, jpegData.count <= 8 * 1024 * 1024 else {
                 return
             }
+            self.sendVideoFrame(frameType: 0x01, payload: jpegData)
+        }
+    }
 
-            let tsUs = UInt64(max(0, (CFAbsoluteTimeGetCurrent() - self.startTime) * 1_000_000.0))
-            var lenLe = UInt32(jpegData.count).littleEndian
-            var tsLe = tsUs.littleEndian
-            var hdr = [UInt8](repeating: 0, count: 13)
-            hdr[0] = 0x01
-            withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(1..<5, with: $0) }
-            withUnsafeBytes(of: &tsLe) { hdr.replaceSubrange(5..<13, with: $0) }
+    private func emitH264SampleBuffer(_ sample: CMSampleBuffer) {
+        guard let blockBuf = CMSampleBufferGetDataBuffer(sample) else { return }
+        var annexB = Data()
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-            self.sendLock.lock()
-            let ok1 = self.writeAllRaw(&hdr, count: 13)
-            let ok2 = ok1 && jpegData.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return false }
-                return self.writeAllRaw(base, count: jpegData.count)
+        // Detect keyframe and prepend SPS + PPS in Annex-B format
+        var isKeyFrame = false
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first {
+            let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+            isKeyFrame = !notSync
+        }
+
+        if isKeyFrame, let fmt = CMSampleBufferGetFormatDescription(sample) {
+            var spsPtr: UnsafePointer<UInt8>?
+            var spsSize = 0
+            var ppsPtr: UnsafePointer<UInt8>?
+            var ppsSize = 0
+            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr,
+                parameterSetSizeOut: &spsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            ) == noErr, let sps = spsPtr, spsSize > 0 {
+                annexB.append(contentsOf: startCode)
+                annexB.append(sps, count: spsSize)
             }
-            self.sendLock.unlock()
-            if !ok2 {
-                self.closeSession()
+            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr,
+                parameterSetSizeOut: &ppsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            ) == noErr, let pps = ppsPtr, ppsSize > 0 {
+                annexB.append(contentsOf: startCode)
+                annexB.append(pps, count: ppsSize)
             }
+        }
+
+        // Convert AVCC 4-byte length-prefixed NALUs -> Annex-B 00 00 00 01
+        var totalLen = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(blockBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == noErr,
+              let basePtr = dataPtr, totalLen > 4 else {
+            return
+        }
+        let rawBytes = UnsafeRawPointer(basePtr)
+        var offset = 0
+        while offset + 4 <= totalLen {
+            let beLen = rawBytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            let nalLen = Int(UInt32(bigEndian: beLen))
+            offset += 4
+            if nalLen <= 0 || offset + nalLen > totalLen { break }
+            annexB.append(contentsOf: startCode)
+            annexB.append(rawBytes.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: nalLen)
+            offset += nalLen
+        }
+
+        guard !annexB.isEmpty, annexB.count <= 8 * 1024 * 1024 else { return }
+        sendVideoFrame(frameType: 0x02, payload: annexB)
+    }
+
+    private func sendVideoFrame(frameType: UInt8, payload: Data) {
+        let tsUs = UInt64(max(0, (CFAbsoluteTimeGetCurrent() - startTime) * 1_000_000.0))
+        var lenLe = UInt32(payload.count).littleEndian
+        var tsLe = tsUs.littleEndian
+        var hdr = [UInt8](repeating: 0, count: 13)
+        hdr[0] = frameType
+        withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(1..<5, with: $0) }
+        withUnsafeBytes(of: &tsLe) { hdr.replaceSubrange(5..<13, with: $0) }
+
+        sendLock.lock()
+        let ok1 = writeAllRaw(&hdr, count: 13)
+        let ok2 = ok1 && payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            return writeAllRaw(base, count: payload.count)
+        }
+        sendLock.unlock()
+        if !ok2 {
+            closeSession()
         }
     }
 
@@ -504,6 +692,12 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         closed = true
         stream?.stopCapture { _ in }
         stream = nil
+        vtLock.lock()
+        if let vt = vtSession {
+            VTCompressionSessionInvalidate(vt)
+            vtSession = nil
+        }
+        vtLock.unlock()
         Darwin.shutdown(fd, SHUT_RDWR)
         Darwin.close(fd)
         onClosed(self)
