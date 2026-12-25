@@ -599,12 +599,12 @@ private final class ZBMacLiveClient {
             )
         }
 
-        DispatchQueue.main.async {
-            if self.displayLayer.status == .failed {
-                self.displayLayer.flush()
-            }
-            self.displayLayer.enqueue(sample)
+        // Enqueue directly on ioQueue (AVSampleBufferDisplayLayer is thread-safe),
+        // eliminating 2-8ms AppKit main-thread RunLoop scheduling jitter per frame!
+        if self.displayLayer.status == .failed {
+            self.displayLayer.flush()
         }
+        self.displayLayer.enqueue(sample)
     }
 
     private func splitAnnexBNalus(_ data: Data) -> [Data] {

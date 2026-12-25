@@ -32,6 +32,7 @@ const INPUT_KEY: u8 = 4;
 const INPUT_SET_CONFIG: u8 = 5;
 const INPUT_SET_QUALITY: u8 = 6;
 const INPUT_REQUEST_IDR: u8 = 7;
+const INPUT_SET_SUPER_SCREEN: u8 = 8;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -111,12 +112,16 @@ async fn handle_live_client(
     let (mut reader, mut writer) = stream.into_split();
 
     let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(scr_w));
-    let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(60));
+    let target_max_height = Arc::new(std::sync::atomic::AtomicU32::new(scr_h));
+    let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(120));
     let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(78));
+    let super_screen_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let force_idr = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let cfg_w = Arc::clone(&target_max_width);
+    let cfg_h = Arc::clone(&target_max_height);
     let cfg_fps = Arc::clone(&target_fps);
     let cfg_q = Arc::clone(&target_quality);
+    let cfg_super = Arc::clone(&super_screen_enabled);
     let cfg_idr = Arc::clone(&force_idr);
 
     // 2. Spawn real-time input injection & live config reader task
@@ -133,10 +138,9 @@ async fn handle_live_client(
                     let b = i32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]);
                     if kind == INPUT_SET_CONFIG {
                         if a >= 640 {
-                            cfg_w.store(
-                                a.clamp(640, 3840) as u32,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            let nw = a.clamp(640, 3840) as u32;
+                            cfg_w.store(nw, std::sync::atomic::Ordering::Relaxed);
+                            cfg_h.store(0, std::sync::atomic::Ordering::Relaxed);
                         }
                         if b >= 15 {
                             cfg_fps.store(
@@ -154,6 +158,22 @@ async fn handle_live_client(
                             cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     } else if kind == INPUT_REQUEST_IDR {
+                        cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if kind == INPUT_SET_SUPER_SCREEN {
+                        if a <= 0 {
+                            // Disable Super Screen and restore physical monitor
+                            cfg_super.store(false, std::sync::atomic::Ordering::Relaxed);
+                            cfg_w.store(scr_w, std::sync::atomic::Ordering::Relaxed);
+                            cfg_h.store(scr_h, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            let nw = a.clamp(1280, 3840) as u32;
+                            let nh = ((b as u32) >> 16).clamp(720, 2160);
+                            let nfps = ((b as u32) & 0xFFFF).clamp(15, 144);
+                            cfg_w.store(nw, std::sync::atomic::Ordering::Relaxed);
+                            cfg_h.store(nh, std::sync::atomic::Ordering::Relaxed);
+                            cfg_fps.store(nfps, std::sync::atomic::Ordering::Relaxed);
+                            cfg_super.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         let (cur_w, cur_h) = platform::screen_dimensions();
@@ -182,8 +202,10 @@ async fn handle_live_client(
         platform::try_spawn_h264_capture(
             Arc::clone(&stop_flag),
             Arc::clone(&target_max_width),
+            Arc::clone(&target_max_height),
             Arc::clone(&target_fps),
             Arc::clone(&target_quality),
+            Arc::clone(&super_screen_enabled),
             Arc::clone(&force_idr),
             Arc::clone(&next_seq),
             frame_tx.clone(),
@@ -693,8 +715,10 @@ mod platform {
     pub fn try_spawn_h264_capture(
         _stop: Arc<std::sync::atomic::AtomicBool>,
         _target_w: Arc<std::sync::atomic::AtomicU32>,
+        _target_h: Arc<std::sync::atomic::AtomicU32>,
         _target_fps: Arc<std::sync::atomic::AtomicU32>,
         _target_q: Arc<std::sync::atomic::AtomicU32>,
+        _super_screen: Arc<std::sync::atomic::AtomicBool>,
         _force_idr: Arc<std::sync::atomic::AtomicBool>,
         _next_seq: Arc<std::sync::atomic::AtomicU64>,
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
@@ -1026,14 +1050,29 @@ mod platform {
         }
     }
 
+    static CAP_ORIGIN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static CAP_ORIGIN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static CAP_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CAP_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
         use std::sync::atomic::{AtomicI32, Ordering};
         static LAST_ABS_X: AtomicI32 = AtomicI32::new(32768);
         static LAST_ABS_Y: AtomicI32 = AtomicI32::new(32768);
 
+        let origin_x = CAP_ORIGIN_X.load(Ordering::Relaxed);
+        let origin_y = CAP_ORIGIN_Y.load(Ordering::Relaxed);
+        let eff_w = match CAP_WIDTH.load(Ordering::Relaxed) {
+            0 => scr_w,
+            w => w,
+        };
+        let eff_h = match CAP_HEIGHT.load(Ordering::Relaxed) {
+            0 => scr_h,
+            h => h,
+        };
+
         const INPUT_MOUSE: u32 = 0;
         const INPUT_KEYBOARD: u32 = 1;
-        const MOUSEEVENTF_MOVE: u32 = 0x0001;
         const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
         const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
         const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
@@ -1041,7 +1080,6 @@ mod platform {
         const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
         const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
         const MOUSEEVENTF_WHEEL: u32 = 0x0800;
-        const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
         const KEYEVENTF_KEYUP: u32 = 0x0002;
 
         let inp = match kind {
@@ -1050,31 +1088,20 @@ mod platform {
                 let ay = b.clamp(0, 65535);
                 LAST_ABS_X.store(ax, Ordering::Relaxed);
                 LAST_ABS_Y.store(ay, Ordering::Relaxed);
-                let px = ((ax as i64 * scr_w as i64) / 65535) as i32;
-                let py = ((ay as i64 * scr_h as i64) / 65535) as i32;
-                // SAFETY: `SetCursorPos` moves the desktop cursor directly in screen coordinates.
+                let px = origin_x + ((ax as i64 * eff_w as i64) / 65535) as i32;
+                let py = origin_y + ((ay as i64 * eff_h as i64) / 65535) as i32;
+                // SAFETY: `SetCursorPos` positions the cursor directly on the active monitor
+                // (primary OR virtual Super Screen) without monitor-0 clamping.
                 unsafe {
                     let _ = SetCursorPos(px, py);
                 }
-                WinInput {
-                    r#type: INPUT_MOUSE,
-                    u: InputUnion {
-                        mi: std::mem::ManuallyDrop::new(MouseInput {
-                            dx: ax,
-                            dy: ay,
-                            mouse_data: 0,
-                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                            time: 0,
-                            dw_extra_info: 0,
-                        }),
-                    },
-                }
+                return;
             }
             INPUT_MOUSE_BTN => {
                 let ax = LAST_ABS_X.load(Ordering::Relaxed);
                 let ay = LAST_ABS_Y.load(Ordering::Relaxed);
-                let px = ((ax as i64 * scr_w as i64) / 65535) as i32;
-                let py = ((ay as i64 * scr_h as i64) / 65535) as i32;
+                let px = origin_x + ((ax as i64 * eff_w as i64) / 65535) as i32;
+                let py = origin_y + ((ay as i64 * eff_h as i64) / 65535) as i32;
                 // SAFETY: Position cursor cleanly at exact target pixel before pure button event.
                 unsafe {
                     let _ = SetCursorPos(px, py);
@@ -1180,20 +1207,21 @@ mod platform {
         }
     }
 
-    type EncCreateFn = unsafe extern "C" fn(u32, u32, u32) -> *mut c_void;
+    type EncCreateExFn = unsafe extern "C" fn(u32, u32, u32, u32, i32) -> *mut c_void;
+    type EncGetRectFn = unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32, *mut u32, *mut u32);
     type EncStepFn = unsafe extern "C" fn(*mut c_void, u32, i32, *mut u8, u32) -> i32;
     type EncSetBitrateFn = unsafe extern "C" fn(*mut c_void, u32);
     type EncDestroyFn = unsafe extern "C" fn(*mut c_void);
 
     fn quality_to_bitrate_bps(q: u32) -> u32 {
         if q >= 90 {
-            48_000_000
+            36_000_000
         } else if q >= 80 {
-            28_000_000
+            24_000_000
         } else if q >= 65 {
-            16_000_000
+            14_000_000
         } else {
-            8_000_000
+            7_000_000
         }
     }
 
@@ -1201,44 +1229,66 @@ mod platform {
     pub fn try_spawn_h264_capture(
         stop: Arc<std::sync::atomic::AtomicBool>,
         target_w: Arc<std::sync::atomic::AtomicU32>,
+        target_h: Arc<std::sync::atomic::AtomicU32>,
         target_fps: Arc<std::sync::atomic::AtomicU32>,
         target_q: Arc<std::sync::atomic::AtomicU32>,
+        super_screen: Arc<std::sync::atomic::AtomicBool>,
         force_idr: Arc<std::sync::atomic::AtomicBool>,
         next_seq: Arc<std::sync::atomic::AtomicU64>,
         tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
     ) -> Option<std::thread::JoinHandle<()>> {
         // Dynamically load zb_live_h264.dll on demand (zero eager GPU DLL imports during standby).
         // SAFETY: Standard Win32 LoadLibraryA/GetProcAddress for our bundled DLL next to zb-agent.exe.
-        let (create_fn, step_fn, set_br_fn, destroy_fn) = unsafe {
+        let (create_ex_fn, get_rect_fn, step_fn, set_br_fn, destroy_fn) = unsafe {
             let hmod = LoadLibraryA(c"zb_live_h264.dll".as_ptr().cast::<u8>());
             if hmod.is_null() {
                 return None;
             }
-            let p_create = GetProcAddress(hmod, c"zb_win_h264_enc_create".as_ptr().cast::<u8>());
+            let p_create = GetProcAddress(hmod, c"zb_win_h264_enc_create_ex".as_ptr().cast::<u8>());
+            let p_rect = GetProcAddress(hmod, c"zb_win_h264_enc_get_capture_rect".as_ptr().cast::<u8>());
             let p_step = GetProcAddress(hmod, c"zb_win_h264_enc_step".as_ptr().cast::<u8>());
             let p_br = GetProcAddress(hmod, c"zb_win_h264_enc_set_bitrate".as_ptr().cast::<u8>());
             let p_destroy = GetProcAddress(hmod, c"zb_win_h264_enc_destroy".as_ptr().cast::<u8>());
-            if p_create.is_null() || p_step.is_null() || p_br.is_null() || p_destroy.is_null() {
+            if p_create.is_null()
+                || p_rect.is_null()
+                || p_step.is_null()
+                || p_br.is_null()
+                || p_destroy.is_null()
+            {
                 return None;
             }
             (
-                std::mem::transmute::<*const c_void, EncCreateFn>(p_create),
+                std::mem::transmute::<*const c_void, EncCreateExFn>(p_create),
+                std::mem::transmute::<*const c_void, EncGetRectFn>(p_rect),
                 std::mem::transmute::<*const c_void, EncStepFn>(p_step),
                 std::mem::transmute::<*const c_void, EncSetBitrateFn>(p_br),
                 std::mem::transmute::<*const c_void, EncDestroyFn>(p_destroy),
             )
         };
 
-        // Probe encoder creation synchronously so we cleanly fall back to JPEG if DXGI is unavailable.
         let init_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
+        let init_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
         let init_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
         let init_q = target_q.load(std::sync::atomic::Ordering::Relaxed);
         let init_br = quality_to_bitrate_bps(init_q);
+        let init_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: Valid function pointer from zb_live_h264.dll.
-        let initial_enc = unsafe { create_fn(init_w, init_fps, init_br) };
+        let initial_enc = unsafe { create_ex_fn(init_w, init_h, init_fps, init_br, i32::from(init_super)) };
         if initial_enc.is_null() {
             return None;
         }
+        let mut rx = 0i32;
+        let mut ry = 0i32;
+        let mut rw = 0u32;
+        let mut rh = 0u32;
+        // SAFETY: Query exact captured desktop monitor bounds for mouse coordinate mapping.
+        unsafe {
+            get_rect_fn(initial_enc, &mut rx, &mut ry, &mut rw, &mut rh);
+        }
+        CAP_ORIGIN_X.store(rx, std::sync::atomic::Ordering::Relaxed);
+        CAP_ORIGIN_Y.store(ry, std::sync::atomic::Ordering::Relaxed);
+        CAP_WIDTH.store(rw, std::sync::atomic::Ordering::Relaxed);
+        CAP_HEIGHT.store(rh, std::sync::atomic::Ordering::Relaxed);
         let initial_enc_addr = initial_enc as usize;
 
         std::thread::Builder::new()
@@ -1246,32 +1296,51 @@ mod platform {
             .spawn(move || {
                 let mut enc = initial_enc_addr as *mut c_void;
                 let mut cur_w = init_w;
+                let mut cur_h = init_h;
                 let mut cur_fps = init_fps;
                 let mut cur_br = init_br;
+                let mut cur_super = init_super;
                 let mut out_buf = vec![0u8; 4 * 1024 * 1024];
 
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let frame_start = Instant::now();
                     let want_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
+                    let want_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
                     let want_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
                     let want_br = quality_to_bitrate_bps(
                         target_q.load(std::sync::atomic::Ordering::Relaxed),
                     );
+                    let want_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
 
-                    if want_w != cur_w || want_fps != cur_fps {
-                        // SAFETY: Rebuilding encoder handle cleanly on resolution/FPS change.
+                    if want_w != cur_w || want_h != cur_h || want_fps != cur_fps || want_super != cur_super {
+                        // SAFETY: Rebuild encoder & Super Screen cleanly on resolution/FPS/VDD change.
                         unsafe {
                             if !enc.is_null() {
                                 destroy_fn(enc);
                             }
-                            enc = create_fn(want_w, want_fps, want_br);
+                            enc = create_ex_fn(want_w, want_h, want_fps, want_br, i32::from(want_super));
                         }
                         if enc.is_null() {
                             break;
                         }
+                        let mut nx = 0i32;
+                        let mut ny = 0i32;
+                        let mut nw = 0u32;
+                        let mut nh = 0u32;
+                        // SAFETY: Refresh capture bounds after Super Screen switch.
+                        unsafe {
+                            get_rect_fn(enc, &mut nx, &mut ny, &mut nw, &mut nh);
+                        }
+                        CAP_ORIGIN_X.store(nx, std::sync::atomic::Ordering::Relaxed);
+                        CAP_ORIGIN_Y.store(ny, std::sync::atomic::Ordering::Relaxed);
+                        CAP_WIDTH.store(nw, std::sync::atomic::Ordering::Relaxed);
+                        CAP_HEIGHT.store(nh, std::sync::atomic::Ordering::Relaxed);
+
                         cur_w = want_w;
+                        cur_h = want_h;
                         cur_fps = want_fps;
                         cur_br = want_br;
+                        cur_super = want_super;
                         force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                     } else if want_br != cur_br {
                         // SAFETY: Live bitrate adjustment on active encoder handle.
@@ -1298,7 +1367,10 @@ mod platform {
                         let payload = out_buf[..n as usize].to_vec();
                         match tx.try_send((seq, FRAME_TYPE_H264, payload)) {
                             Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                // Never let a dropped P-frame corrupt the next 10s GOP!
+                                force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                         }
                         let target_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
@@ -1313,7 +1385,12 @@ mod platform {
                     }
                 }
 
-                // SAFETY: Free native DXGI/MF encoder before thread exit.
+                // Reset capture bounds and destroy encoder (triggers Super Screen automatic rollback!).
+                CAP_ORIGIN_X.store(0, std::sync::atomic::Ordering::Relaxed);
+                CAP_ORIGIN_Y.store(0, std::sync::atomic::Ordering::Relaxed);
+                CAP_WIDTH.store(0, std::sync::atomic::Ordering::Relaxed);
+                CAP_HEIGHT.store(0, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: Free native DXGI/MF encoder and restore physical display before thread exit.
                 unsafe {
                     if !enc.is_null() {
                         destroy_fn(enc);
@@ -1339,8 +1416,10 @@ mod platform {
     pub fn try_spawn_h264_capture(
         _stop: Arc<std::sync::atomic::AtomicBool>,
         _target_w: Arc<std::sync::atomic::AtomicU32>,
+        _target_h: Arc<std::sync::atomic::AtomicU32>,
         _target_fps: Arc<std::sync::atomic::AtomicU32>,
         _target_q: Arc<std::sync::atomic::AtomicU32>,
+        _super_screen: Arc<std::sync::atomic::AtomicBool>,
         _force_idr: Arc<std::sync::atomic::AtomicBool>,
         _next_seq: Arc<std::sync::atomic::AtomicU64>,
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,

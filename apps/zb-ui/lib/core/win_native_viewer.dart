@@ -84,6 +84,32 @@ typedef _GetErrorDart = int Function(
   int,
 );
 
+typedef _OpenMenuNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+  ffi.Int32,
+);
+typedef _OpenMenuDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+);
+
+typedef _SuperAvailNative = ffi.Int32 Function();
+typedef _SuperAvailDart = int Function();
+
 typedef _DestroyNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
 typedef _DestroyDart = void Function(ffi.Pointer<ffi.Void>);
 
@@ -135,6 +161,7 @@ class WinNativeViewer {
     required _ReleaseAllDart releaseAllFn,
     required _PollDart pollFn,
     required _GetErrorDart getErrorFn,
+    required _OpenMenuDart openMenuFn,
     required _DestroyDart destroyFn,
     required _FreeDart freeFn,
     required ffi.Pointer<ffi.Void> handle,
@@ -148,6 +175,7 @@ class WinNativeViewer {
         _releaseAllFn = releaseAllFn,
         _pollFn = pollFn,
         _getErrorFn = getErrorFn,
+        _openMenuFn = openMenuFn,
         _destroyFn = destroyFn,
         _freeFn = freeFn,
         _handle = handle,
@@ -162,6 +190,7 @@ class WinNativeViewer {
   final _ReleaseAllDart _releaseAllFn;
   final _PollDart _pollFn;
   final _GetErrorDart _getErrorFn;
+  final _OpenMenuDart _openMenuFn;
   final _DestroyDart _destroyFn;
   final _FreeDart _freeFn;
 
@@ -213,6 +242,8 @@ class WinNativeViewer {
       final pollFn = lib.lookupFunction<_PollNative, _PollDart>('zb_win_viewer_poll');
       final getErrorFn =
           lib.lookupFunction<_GetErrorNative, _GetErrorDart>('zb_win_viewer_get_error');
+      final openMenuFn =
+          lib.lookupFunction<_OpenMenuNative, _OpenMenuDart>('zb_win_viewer_open_menu');
       final destroyFn = lib.lookupFunction<_DestroyNative, _DestroyDart>('zb_win_viewer_destroy');
 
       final hostPtr = _allocCString(mallocFn, host);
@@ -256,6 +287,7 @@ class WinNativeViewer {
         releaseAllFn: releaseAllFn,
         pollFn: pollFn,
         getErrorFn: getErrorFn,
+        openMenuFn: openMenuFn,
         destroyFn: destroyFn,
         freeFn: freeFn,
         handle: handle,
@@ -327,6 +359,46 @@ class WinNativeViewer {
       decodeMode: _scratchU32[5],
       decodeMs: _scratchU32[6] / 10.0,
     );
+  }
+
+  int openNativeMenu({
+    required int curWidth,
+    required int curHeight,
+    required int remoteWidth,
+    required int remoteHeight,
+    required int curFps,
+    required int curQuality,
+    required bool fillViewport,
+    required bool superScreenEnabled,
+  }) {
+    if (_disposed || _handle == ffi.nullptr) return 0;
+    return _openMenuFn(
+      _handle,
+      curWidth,
+      curHeight,
+      remoteWidth,
+      remoteHeight,
+      curFps,
+      curQuality,
+      fillViewport ? 1 : 0,
+      superScreenEnabled ? 1 : 0,
+    );
+  }
+
+  static bool isSuperScreenDriverInstalled() {
+    if (!Platform.isWindows) return false;
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final dllPath = p.join(exeDir, 'zb_live_h264.dll');
+      if (!File(dllPath).existsSync()) return false;
+      final lib = ffi.DynamicLibrary.open(dllPath);
+      final fn = lib.lookupFunction<_SuperAvailNative, _SuperAvailDart>(
+        'zb_win_super_screen_available',
+      );
+      return fn() != 0;
+    } on Object {
+      return false;
+    }
   }
 
   String getLastError() {

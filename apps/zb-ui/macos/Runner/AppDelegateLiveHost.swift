@@ -281,6 +281,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 vtLock.lock()
                 forceNextKeyFrame = true
                 vtLock.unlock()
+            } else if kind == 8 {
+                // SET_SUPER_SCREEN (Windows virtual display command; on Mac update resolution/FPS)
+                if a >= 640 {
+                    let nw = min(max(Int(a), 640), 3840)
+                    let nf = Int(b & 0xFFFF)
+                    var changed = false
+                    if nw != targetMaxWidth { targetMaxWidth = nw; changed = true }
+                    if nf >= 15 && nf <= 144 && nf != targetFps { targetFps = nf; changed = true }
+                    if changed { applyStreamConfiguration() }
+                }
             } else {
                 injectInput(kind: kind, a: a, b: b)
             }
@@ -356,7 +366,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         vtLock.lock()
         if let vt = vtSession {
             VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 10) as CFNumber)
         }
         forceNextKeyFrame = true
         vtLock.unlock()
@@ -410,7 +420,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         // frame buffering (0 ms decoder queue delay) in Windows MediaFoundation H.264 Decoder MFT!
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 10) as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)

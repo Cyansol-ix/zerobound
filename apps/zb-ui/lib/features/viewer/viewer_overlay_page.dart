@@ -168,19 +168,61 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       _toolbarExpanded = expanded;
       _activeControlSubmenu = expanded ? submenu : null;
     });
-    if (widget.controller.isWinNativeViewerActive) {
-      if (!expanded) {
-        widget.controller.setWinPopoverHole(open: false);
-      } else {
-        // Punch exact top-right cutout out of the native Win32 SwapChain HWND so Flutter's
-        // crisp UU Control Center menu renders and receives clicks cleanly over live video.
-        final hasSub = submenu != null;
-        widget.controller.setWinPopoverHole(
-          open: true,
-          widthDip: hasSub ? 520 : 245,
-          heightDip: hasSub ? 420 : 260,
-        );
-      }
+  }
+
+  void _openWindowsNativeControlMenu() {
+    final ctrl = widget.controller;
+    final cfg = ctrl.streamConfig;
+    final cmd = ctrl.openWinNativeMenu();
+    switch (cmd) {
+      case 501:
+        ctrl.setSuperScreen(enabled: true, width: 2560, height: 1440, fps: cfg.fps);
+      case 502:
+        ctrl.setSuperScreen(enabled: true, width: 3840, height: 2160, fps: cfg.fps);
+      case 503:
+        ctrl.setSuperScreen(enabled: true, width: 3440, height: 1440, fps: cfg.fps);
+      case 500:
+        ctrl.setSuperScreen(enabled: false, fps: cfg.fps);
+      case 100:
+        ctrl.setSuperScreen(enabled: false, width: ctrl.remoteScreenWidth, height: ctrl.remoteScreenHeight, fps: cfg.fps);
+      case 101:
+        ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720));
+      case 102:
+        ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900));
+      case 103:
+        ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080));
+      case 104:
+        ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440));
+      case 105:
+        ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160));
+      case 201:
+        ctrl.setJpegQuality(95);
+      case 202:
+        ctrl.setJpegQuality(85);
+      case 203:
+        ctrl.setJpegQuality(72);
+      case 204:
+        ctrl.setJpegQuality(55);
+      case 211:
+        ctrl.updateStreamConfig(cfg.copyWith(fps: 120));
+      case 212:
+        ctrl.updateStreamConfig(cfg.copyWith(fps: 90));
+      case 213:
+        ctrl.updateStreamConfig(cfg.copyWith(fps: 60));
+      case 214:
+        ctrl.updateStreamConfig(cfg.copyWith(fps: 30));
+      case 301:
+        ctrl.setFillViewport(false);
+      case 302:
+        ctrl.setFillViewport(true);
+      case 401:
+        _triggerUacSasPenetration();
+      case 402:
+        ctrl.releaseAllKeys();
+      case 600:
+        unawaited(ctrl.disconnect().then((_) => widget.onDisconnected()));
+      default:
+        break;
     }
   }
 
@@ -572,10 +614,16 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             borderRadius: BorderRadius.circular(16),
             child: InkWell(
               borderRadius: BorderRadius.circular(16),
-              onTap: () => _setControlCenterState(
-                expanded: !_toolbarExpanded,
-                submenu: null,
-              ),
+              onTap: () {
+                if (widget.controller.isWinNativeViewerActive) {
+                  _openWindowsNativeControlMenu();
+                  return;
+                }
+                _setControlCenterState(
+                  expanded: !_toolbarExpanded,
+                  submenu: null,
+                );
+              },
               child: const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                 child: Row(
@@ -630,6 +678,13 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
+              _buildUuMenuRow(
+                icon: Icons.auto_awesome_mosaic_outlined,
+                label: ctrl.superScreenEnabled ? '超级屏 (已开启)' : '超级屏 (虚拟屏)',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'super',
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'super'),
+              ),
               _buildUuMenuRow(
                 icon: Icons.monitor_outlined,
                 label: '分辨率 (${cfg.width}×${cfg.height})',
@@ -695,7 +750,29 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          if (submenu == 'display') ...<Widget>[
+          if (submenu == 'super') ...<Widget>[
+            _buildUuCheckRow(
+              label: '2K 超级屏 (2560 × 1440)',
+              checked: ctrl.superScreenEnabled && cfg.width == 2560 && cfg.height == 1440,
+              onTap: () => ctrl.setSuperScreen(enabled: true, width: 2560, height: 1440, fps: cfg.fps),
+            ),
+            _buildUuCheckRow(
+              label: '4K 超级屏 (3840 × 2160)',
+              checked: ctrl.superScreenEnabled && cfg.width == 3840 && cfg.height == 2160,
+              onTap: () => ctrl.setSuperScreen(enabled: true, width: 3840, height: 2160, fps: cfg.fps),
+            ),
+            _buildUuCheckRow(
+              label: '2K 带鱼超级屏 (3440 × 1440)',
+              checked: ctrl.superScreenEnabled && cfg.width == 3440 && cfg.height == 1440,
+              onTap: () => ctrl.setSuperScreen(enabled: true, width: 3440, height: 1440, fps: cfg.fps),
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            _buildUuCheckRow(
+              label: '关闭超级屏（恢复物理显示器）',
+              checked: !ctrl.superScreenEnabled,
+              onTap: () => ctrl.setSuperScreen(enabled: false, fps: cfg.fps),
+            ),
+          ] else if (submenu == 'display') ...<Widget>[
             _buildUuCheckRow(
               label: '跟随被控端 (${ctrl.remoteScreenWidth} × ${ctrl.remoteScreenHeight})',
               checked: cfg.width == ctrl.remoteScreenWidth,

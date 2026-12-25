@@ -170,7 +170,7 @@ class SessionController extends ChangeNotifier {
     port: 47990,
     width: 1920,
     height: 1080,
-    fps: 60,
+    fps: 120,
     bitrateKbps: 25000,
     preferCodec: ZbCodecType.auto,
     chroma444: false,
@@ -192,6 +192,8 @@ class SessionController extends ChangeNotifier {
   static const MethodChannel _macPermChannel = MethodChannel('com.zerobound/permissions');
   bool _macScreenRecordingGranted = true;
   bool _macAccessibilityGranted = true;
+  bool _winSuperScreenDriverInstalled = false;
+  bool _superScreenEnabled = false;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
   WinNativeViewer? _winNativeViewer;
@@ -266,6 +268,8 @@ class SessionController extends ChangeNotifier {
   bool get fillViewport => _fillViewport;
   bool get macScreenRecordingGranted => _macScreenRecordingGranted;
   bool get macAccessibilityGranted => _macAccessibilityGranted;
+  bool get winSuperScreenDriverInstalled => _winSuperScreenDriverInstalled;
+  bool get superScreenEnabled => _superScreenEnabled;
 
   bool get relativePointerLocked => _relativePointerLocked;
   bool get privacyScreenEnabled => _privacyScreenEnabled;
@@ -330,9 +334,91 @@ class SessionController extends ChangeNotifier {
     } else if (Platform.isWindows) {
       // Ensure any stale/non-elevated zb-agent.exe is replaced by this elevated build's zb-agent.exe.
       await _restartBundledWinAgent();
+      refreshWinSuperScreenStatus();
     }
     await refreshLocalDaemonStatus();
     await startLanDiscovery();
+  }
+
+  void refreshWinSuperScreenStatus() {
+    if (!Platform.isWindows || _disposed) return;
+    _winSuperScreenDriverInstalled = WinNativeViewer.isSuperScreenDriverInstalled();
+    notifyListeners();
+  }
+
+  Future<bool> installWinSuperScreenDriver() async {
+    if (!Platform.isWindows) return false;
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final scriptPath = p.join(exeDir, 'install_super_screen.ps1');
+      if (!File(scriptPath).existsSync()) {
+        _lastError = '未找到安装脚本 install_super_screen.ps1';
+        notifyListeners();
+        return false;
+      }
+      final res = await Process.run(
+        'powershell',
+        <String>['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      );
+      refreshWinSuperScreenStatus();
+      if (res.exitCode != 0) {
+        _lastError = '超级屏驱动安装未完成 (exit=${res.exitCode})';
+        notifyListeners();
+        return false;
+      }
+      _lastError = null;
+      notifyListeners();
+      return true;
+    } on Object catch (err) {
+      _lastError = '启动超级屏安装失败: $err';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Toggles Windows Super Screen (Virtual Display) over `kind=8` (`SET_SUPER_SCREEN`).
+  void setSuperScreen({
+    required bool enabled,
+    int? width,
+    int? height,
+    int? fps,
+  }) {
+    final targetW = width ?? (enabled ? 2560 : _remoteScreenWidth);
+    final targetH = height ?? (enabled ? 1440 : _remoteScreenHeight);
+    final targetFps = (fps ?? _streamConfig.fps).clamp(15, 144);
+    _superScreenEnabled = enabled;
+    _streamConfig = _streamConfig.copyWith(
+      useVirtualMonitor: enabled,
+      width: targetW,
+      height: targetH,
+      fps: targetFps,
+    );
+    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+      if (enabled) {
+        final packedB = ((targetH & 0xFFFF) << 16) | (targetFps & 0xFFFF);
+        _sendLiveInput(8, targetW, packedB);
+      } else {
+        _sendLiveInput(8, 0, targetFps);
+      }
+    }
+    notifyListeners();
+  }
+
+  /// Opens the native Win32 cascading Control Center menu over the live D3D11 SwapChain
+  /// with zero black Flutter cutout artifacts.
+  int openWinNativeMenu() {
+    final v = _winNativeViewer;
+    if (v == null) return 0;
+    return v.openNativeMenu(
+      curWidth: _streamConfig.width,
+      curHeight: _streamConfig.height,
+      remoteWidth: _remoteScreenWidth,
+      remoteHeight: _remoteScreenHeight,
+      curFps: _streamConfig.fps,
+      curQuality: _jpegQuality,
+      fillViewport: _fillViewport,
+      superScreenEnabled: _superScreenEnabled,
+    );
   }
 
   /// Read-only macOS TCC status check (`CGPreflightScreenCaptureAccess` + `AXIsProcessTrusted`).
@@ -1311,6 +1397,7 @@ class SessionController extends ChangeNotifier {
 
     _activeSessionId = 0;
     _privacyScreenEnabled = false;
+    _superScreenEnabled = false;
     _lifecycle = SessionLifecycleState.idle;
     notifyListeners();
   }

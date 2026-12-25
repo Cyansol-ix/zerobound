@@ -17,6 +17,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <timeapi.h>
+#include <setupapi.h>
 #include <d3d11_1.h>
 #include <dxgi1_5.h>
 #include <mfapi.h>
@@ -31,8 +33,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <string>
@@ -46,6 +50,8 @@ namespace {
 std::once_flag g_mf_once;
 void EnsureMfStarted() {
     std::call_once(g_mf_once, []() {
+        // Drop Windows timer granularity from 15.6 ms -> 1.0 ms for jitter-free 60/120/144 FPS pacing!
+        timeBeginPeriod(1);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE);
     });
@@ -217,10 +223,281 @@ HWND FindCurrentProcessMainHwnd() {
 }  // namespace
 
 // ============================================================================
+// ============================================================================
+// 0. Windows 超级屏 (Virtual Display / Super Screen) Manager
+//    Tier 1: Parsec WHQL-signed VDD (Root\Parsec\VDA) hot-plug + 100ms watchdog
+//    Tier 2: Existing Virtual Display adapter (MttVDD / ZeroBoundIdd / UU / IddCx)
+//    Tier 3: Native / GPU DSR / VSR volatile display mode switch
+//    Guaranteed automatic unplug & original topology rollback on session exit.
+// ============================================================================
+
+struct ZbSuperScreenManager {
+    static constexpr DWORD kIoctlAdd = 0x0022E004;
+    static constexpr DWORD kIoctlRemove = 0x0022A008;
+    static constexpr DWORD kIoctlUpdate = 0x0022A00C;
+
+    static GUID ParsecVddGuid() {
+        return GUID{0x00b41627, 0x04c4, 0x429e, {0xa2, 0x6e, 0x02, 0x65, 0xcf, 0x50, 0xc8, 0xfa}};
+    }
+
+    static HANDLE OpenParsecVddHandle() {
+        GUID guid = ParsecVddGuid();
+        HDEVINFO dev_info = SetupDiGetClassDevsW(
+            &guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (dev_info == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+        SP_DEVICE_INTERFACE_DATA if_data{};
+        if_data.cbSize = sizeof(if_data);
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (SetupDiEnumDeviceInterfaces(dev_info, nullptr, &guid, 0, &if_data)) {
+            DWORD req_size = 0;
+            SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, nullptr, 0, &req_size, nullptr);
+            if (req_size > 0) {
+                std::vector<uint8_t> buf(req_size);
+                auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(buf.data());
+                detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+                if (SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, detail, req_size, nullptr, nullptr)) {
+                    h = CreateFileW(
+                        detail->DevicePath,
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_WRITE_THROUGH,
+                        nullptr);
+                }
+            }
+        }
+        SetupDiDestroyDeviceInfoList(dev_info);
+        return h;
+    }
+
+    static bool SendVddIoctl(HANDLE h, DWORD code, const uint8_t* in_buf, DWORD in_len, uint8_t* out_buf, DWORD out_len) {
+        if (h == INVALID_HANDLE_VALUE) return false;
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
+        DWORD br = 0;
+        BOOL ok = DeviceIoControl(h, code, const_cast<uint8_t*>(in_buf), in_len, out_buf, out_len, &br, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            ok = GetOverlappedResultEx(h, &ov, &br, 3000, FALSE);
+            if (!ok) CancelIoEx(h, &ov);
+        }
+        CloseHandle(ov.hEvent);
+        return ok != FALSE;
+    }
+
+    static bool IsVirtualDisplayDeviceString(const std::wstring& s) {
+        std::wstring low = s;
+        for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+        return low.find(L"parsec") != std::wstring::npos ||
+               low.find(L"virtual display") != std::wstring::npos ||
+               low.find(L"iddsample") != std::wstring::npos ||
+               low.find(L"zerobound") != std::wstring::npos ||
+               low.find(L"mttvdd") != std::wstring::npos ||
+               low.find(L"indirect display") != std::wstring::npos;
+    }
+
+    static bool FindExistingVirtualDisplayName(std::wstring& out_dev_name) {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        for (DWORD idx = 0; EnumDisplayDevicesW(nullptr, idx, &dd, 0); ++idx) {
+            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+                IsVirtualDisplayDeviceString(dd.DeviceString)) {
+                out_dev_name = dd.DeviceName;
+                return true;
+            }
+            dd.cb = sizeof(dd);
+        }
+        return false;
+    }
+
+    static bool IsDriverAvailable() {
+        HANDLE h = OpenParsecVddHandle();
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            return true;
+        }
+        std::wstring existing;
+        return FindExistingVirtualDisplayName(existing);
+    }
+
+    static bool ApplyDisplayMode(const std::wstring& dev_name, uint32_t w, uint32_t h, uint32_t fps, bool persistent_reg) {
+        DEVMODEW best{};
+        bool found_exact = false;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        for (DWORD m = 0; EnumDisplaySettingsExW(dev_name.c_str(), m, &dm, 0); ++m) {
+            if (dm.dmPelsWidth == w && dm.dmPelsHeight == h && dm.dmBitsPerPel == 32) {
+                if (!found_exact ||
+                    std::abs(static_cast<int>(dm.dmDisplayFrequency) - static_cast<int>(fps)) <
+                        std::abs(static_cast<int>(best.dmDisplayFrequency) - static_cast<int>(fps))) {
+                    best = dm;
+                    found_exact = true;
+                }
+            }
+            dm.dmSize = sizeof(dm);
+        }
+        if (!found_exact) {
+            // Try direct mode request on virtual display drivers that synthesize custom resolutions
+            ZeroMemory(&best, sizeof(best));
+            best.dmSize = sizeof(best);
+            best.dmPelsWidth = w;
+            best.dmPelsHeight = h;
+            best.dmBitsPerPel = 32;
+            best.dmDisplayFrequency = std::clamp(fps, 30u, 144u);
+            best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        } else {
+            best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        }
+        DWORD flags = persistent_reg ? CDS_UPDATEREGISTRY : 0;
+        LONG rc = ChangeDisplaySettingsExW(dev_name.c_str(), &best, nullptr, flags, nullptr);
+        if (rc != DISP_CHANGE_SUCCESSFUL) {
+            // Retry without forcing refresh rate (some monitors expose 2K/4K only at 60Hz)
+            best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+            rc = ChangeDisplaySettingsExW(dev_name.c_str(), &best, nullptr, flags, nullptr);
+        }
+        return rc == DISP_CHANGE_SUCCESSFUL;
+    }
+
+    HANDLE vdd_handle = INVALID_HANDLE_VALUE;
+    int vdd_display_index = -1;
+    std::atomic<bool> vdd_hb_stop{false};
+    std::thread vdd_hb_thread;
+
+    bool saved_orig_mode = false;
+    std::wstring orig_dev_name;
+    DEVMODEW orig_dev_mode{};
+    bool changed_primary_mode = false;
+
+    std::wstring active_dev_name;
+    bool super_screen_active = false;
+
+    void SavePrimarySnapshotIfNeeded() {
+        if (saved_orig_mode) return;
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        for (DWORD idx = 0; EnumDisplayDevicesW(nullptr, idx, &dd, 0); ++idx) {
+            if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+                DEVMODEW cur{};
+                cur.dmSize = sizeof(cur);
+                if (EnumDisplaySettingsExW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &cur, 0)) {
+                    orig_dev_name = dd.DeviceName;
+                    orig_dev_mode = cur;
+                    saved_orig_mode = true;
+                }
+                break;
+            }
+            dd.cb = sizeof(dd);
+        }
+    }
+
+    bool Activate(uint32_t want_w, uint32_t want_h, uint32_t want_fps) {
+        SavePrimarySnapshotIfNeeded();
+        if (want_w < 640 || want_h < 480) return false;
+
+        // Tier 1: Hot-plug Parsec WHQL-signed virtual display if installed
+        if (vdd_handle == INVALID_HANDLE_VALUE) {
+            HANDLE h = OpenParsecVddHandle();
+            if (h != INVALID_HANDLE_VALUE) {
+                uint8_t in_buf[32]{};
+                uint8_t out_buf[4]{};
+                if (SendVddIoctl(h, kIoctlAdd, in_buf, sizeof(in_buf), out_buf, sizeof(out_buf))) {
+                    int idx = 0;
+                    std::memcpy(&idx, out_buf, 4);
+                    vdd_handle = h;
+                    vdd_display_index = idx;
+                    vdd_hb_stop.store(false, std::memory_order_release);
+                    vdd_hb_thread = std::thread([this]() {
+                        uint8_t hb[32]{};
+                        while (!vdd_hb_stop.load(std::memory_order_acquire)) {
+                            SendVddIoctl(vdd_handle, kIoctlUpdate, hb, sizeof(hb), nullptr, 0);
+                            Sleep(100);
+                        }
+                    });
+                    // Wait up to 1.5s for Windows DWM to enumerate the new virtual monitor
+                    std::wstring vdd_dev;
+                    for (int w_try = 0; w_try < 30; ++w_try) {
+                        if (FindExistingVirtualDisplayName(vdd_dev)) break;
+                        Sleep(50);
+                    }
+                    if (!vdd_dev.empty()) {
+                        ApplyDisplayMode(vdd_dev, want_w, want_h, want_fps, false);
+                        active_dev_name = vdd_dev;
+                        super_screen_active = true;
+                        return true;
+                    }
+                } else {
+                    CloseHandle(h);
+                }
+            }
+        } else if (!active_dev_name.empty()) {
+            // Already hot-plugged: just switch virtual display resolution live!
+            ApplyDisplayMode(active_dev_name, want_w, want_h, want_fps, false);
+            super_screen_active = true;
+            return true;
+        }
+
+        // Tier 2: Reuse any already-attached Virtual Display Adapter (MttVDD / ZeroBoundIdd / UU)
+        std::wstring existing_vdd;
+        if (FindExistingVirtualDisplayName(existing_vdd)) {
+            if (ApplyDisplayMode(existing_vdd, want_w, want_h, want_fps, false)) {
+                active_dev_name = existing_vdd;
+                super_screen_active = true;
+                return true;
+            }
+        }
+
+        // Tier 3: Native / GPU DSR / VSR mode switch on primary display (volatile, auto-restored!)
+        if (saved_orig_mode && !orig_dev_name.empty()) {
+            if (ApplyDisplayMode(orig_dev_name, want_w, want_h, want_fps, false)) {
+                changed_primary_mode = true;
+                active_dev_name = orig_dev_name;
+                super_screen_active = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Restore() {
+        super_screen_active = false;
+        active_dev_name.clear();
+
+        if (vdd_handle != INVALID_HANDLE_VALUE) {
+            vdd_hb_stop.store(true, std::memory_order_release);
+            if (vdd_hb_thread.joinable()) {
+                vdd_hb_thread.join();
+            }
+            if (vdd_display_index >= 0) {
+                uint8_t in_buf[32]{};
+                in_buf[0] = static_cast<uint8_t>((vdd_display_index >> 8) & 0xFF);
+                in_buf[1] = static_cast<uint8_t>(vdd_display_index & 0xFF);
+                SendVddIoctl(vdd_handle, kIoctlRemove, in_buf, sizeof(in_buf), nullptr, 0);
+                vdd_display_index = -1;
+            }
+            CloseHandle(vdd_handle);
+            vdd_handle = INVALID_HANDLE_VALUE;
+        }
+
+        if (changed_primary_mode && saved_orig_mode && !orig_dev_name.empty()) {
+            orig_dev_mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+            ChangeDisplaySettingsExW(orig_dev_name.c_str(), &orig_dev_mode, nullptr, 0, nullptr);
+            changed_primary_mode = false;
+        }
+    }
+
+    ~ZbSuperScreenManager() {
+        Restore();
+    }
+};
+
+// ============================================================================
 // 1. Windows Host: DXGI Desktop Duplication + GPU VideoProcessor NV12 + MF H.264
 // ============================================================================
 
 struct ZbWinH264Enc {
+    ZbSuperScreenManager super_screen;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIOutputDuplication> dup;
@@ -244,6 +521,8 @@ struct ZbWinH264Enc {
     int pending_need_input = 0;
     int frames_in_flight = 0;
 
+    int32_t cap_left = 0;
+    int32_t cap_top = 0;
     uint32_t src_w = 0;
     uint32_t src_h = 0;
     uint32_t enc_w = 0;
@@ -254,14 +533,61 @@ struct ZbWinH264Enc {
 
     std::vector<uint8_t> cached_sps_pps;
 
-    bool InitD3DAndDup(uint32_t target_max_w) {
+    bool InitD3DAndDup(uint32_t target_max_w, uint32_t target_max_h, bool want_super_screen) {
+        // Auto-activate Super Screen when explicitly requested OR when client wants a resolution
+        // larger than the physical primary display (UU Remote behavior!).
+        const uint32_t phys_w = static_cast<uint32_t>(std::max(640, GetSystemMetrics(SM_CXSCREEN)));
+        const uint32_t eff_h = target_max_h >= 480
+            ? target_max_h
+            : std::max(480u, (target_max_w * 9u) / 16u);
+        if (want_super_screen || target_max_w > phys_w) {
+            super_screen.Activate(target_max_w, eff_h, fps);
+            Sleep(150);  // Allow DWM to settle DXGI output topology
+        }
+
+        // Enumerate all DXGI adapters & outputs so we bind the exact adapter hosting the
+        // Super Screen (or primary display if Super Screen is not active).
+        ComPtr<IDXGIFactory1> factory1;
+        ComPtr<IDXGIAdapter1> chosen_adapter;
+        ComPtr<IDXGIOutput> chosen_output;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory1)))) {
+            for (UINT ai = 0;; ++ai) {
+                ComPtr<IDXGIAdapter1> ad;
+                if (FAILED(factory1->EnumAdapters1(ai, &ad))) break;
+                for (UINT oi = 0;; ++oi) {
+                    ComPtr<IDXGIOutput> out;
+                    if (FAILED(ad->EnumOutputs(oi, &out))) break;
+                    DXGI_OUTPUT_DESC od{};
+                    if (SUCCEEDED(out->GetDesc(&od)) && od.AttachedToDesktop) {
+                        if (!super_screen.active_dev_name.empty()) {
+                            if (wcscmp(od.DeviceName, super_screen.active_dev_name.c_str()) == 0) {
+                                chosen_adapter = ad;
+                                chosen_output = out;
+                                break;
+                            }
+                        } else if (!chosen_output) {
+                            chosen_adapter = ad;
+                            chosen_output = out;
+                        }
+                    }
+                }
+                if (chosen_output && !super_screen.active_dev_name.empty()) break;
+            }
+        }
+
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-            levels, 2, D3D11_SDK_VERSION, &device, &fl, &ctx);
-        if (FAILED(hr)) return false;
+            chosen_adapter.Get(),
+            chosen_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+            nullptr, flags, levels, 2, D3D11_SDK_VERSION, &device, &fl, &ctx);
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                levels, 2, D3D11_SDK_VERSION, &device, &fl, &ctx);
+            if (FAILED(hr)) return false;
+        }
 
         ComPtr<ID3D10Multithread> mt;
         if (SUCCEEDED(device.As(&mt))) {
@@ -339,12 +665,30 @@ struct ZbWinH264Enc {
         if (FAILED(device.As(&dxgi_dev))) return false;
         ComPtr<IDXGIAdapter> adapter;
         if (FAILED(dxgi_dev->GetAdapter(&adapter))) return false;
-        ComPtr<IDXGIOutput> output;
-        if (FAILED(adapter->EnumOutputs(0, &output))) return false;
+
+        ComPtr<IDXGIOutput> matched_output;
+        ComPtr<IDXGIOutput> first_output;
+        for (UINT oi = 0;; ++oi) {
+            ComPtr<IDXGIOutput> out;
+            if (FAILED(adapter->EnumOutputs(oi, &out))) break;
+            DXGI_OUTPUT_DESC od{};
+            if (SUCCEEDED(out->GetDesc(&od)) && od.AttachedToDesktop) {
+                if (!first_output) first_output = out;
+                if (!super_screen.active_dev_name.empty() &&
+                    wcscmp(od.DeviceName, super_screen.active_dev_name.c_str()) == 0) {
+                    matched_output = out;
+                    break;
+                }
+            }
+        }
+        ComPtr<IDXGIOutput> target = matched_output ? matched_output : first_output;
+        if (!target) return false;
         ComPtr<IDXGIOutput1> output1;
-        if (FAILED(output.As(&output1))) return false;
+        if (FAILED(target.As(&output1))) return false;
         DXGI_OUTPUT_DESC odesc{};
-        output->GetDesc(&odesc);
+        target->GetDesc(&odesc);
+        cap_left = odesc.DesktopCoordinates.left;
+        cap_top = odesc.DesktopCoordinates.top;
         src_w = static_cast<uint32_t>(odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left);
         src_h = static_cast<uint32_t>(odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top);
         if (src_w < 64 || src_h < 64) return false;
@@ -363,7 +707,7 @@ struct ZbWinH264Enc {
             return false;
         }
         HGDIOBJ old = SelectObject(hdc_mem, hbm);
-        BitBlt(hdc_mem, 0, 0, static_cast<int>(src_w), static_cast<int>(src_h), hdc_scr, 0, 0, SRCCOPY);
+        BitBlt(hdc_mem, 0, 0, static_cast<int>(src_w), static_cast<int>(src_h), hdc_scr, cap_left, cap_top, SRCCOPY);
         SelectObject(hdc_mem, old);
 
         std::vector<uint8_t> pixels(static_cast<size_t>(src_w) * src_h * 4);
@@ -424,7 +768,7 @@ struct ZbWinH264Enc {
             api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
             v.vt = VT_UI4;
-            v.ulVal = fps * 2;
+            v.ulVal = fps * 10;  // Lossless TCP: avoid 2s keyframe spikes on Wi-Fi!
             api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
         }
 
@@ -985,12 +1329,24 @@ struct ZbWinNativeViewer {
     std::mutex err_mu;
     std::string last_error;
 
-    // Socket & input send mutex
+    // Socket & non-blocking coalescing input queue (never stalls Win32 UI thread!)
+    struct PendingInputPkt {
+        uint8_t kind = 0;
+        int32_t a = 0;
+        int32_t b = 0;
+    };
     std::mutex send_mu;
     SOCKET sock = INVALID_SOCKET;
+    std::mutex input_q_mu;
+    std::condition_variable input_q_cv;
+    bool has_pending_move = false;
+    int32_t pending_move_x = 0;
+    int32_t pending_move_y = 0;
+    std::deque<PendingInputPkt> input_queue;
     std::chrono::steady_clock::time_point last_move_sent{};
     std::set<uint16_t> pressed_keys;
     std::set<int32_t> pressed_btns;
+    std::thread input_worker;
 
     // D3D11 + DXGI SwapChain + D3D11VA MFT (owned strictly by worker thread)
     ComPtr<ID3D11Device> device;
@@ -1045,20 +1401,101 @@ struct ZbWinNativeViewer {
         SetWindowPos(
             video_hwnd, HWND_TOP, 0, top_px, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (popover_open && popover_w_dip > 0 && popover_h_dip > 0) {
-            UINT dpi = QueryWindowDpi(parent_hwnd);
-            const int hw = std::min(w, static_cast<int>(std::lround(popover_w_dip * (dpi / 96.0))));
-            const int hh = std::min(h, static_cast<int>(std::lround(popover_h_dip * (dpi / 96.0))));
-            HRGN full = CreateRectRgn(0, 0, w, h);
-            HRGN hole = CreateRectRgn(std::max(0, w - hw), 0, w, hh);
-            CombineRgn(full, full, hole, RGN_DIFF);
-            DeleteObject(hole);
-            // SetWindowRgn takes ownership of `full`
-            SetWindowRgn(video_hwnd, full, TRUE);
-        } else {
-            SetWindowRgn(video_hwnd, nullptr, TRUE);
-        }
+        // Never punch rectangular holes into video_hwnd (eliminates black Flutter backdrop corners);
+        // Control Center uses a native Windows 11 cascading TrackPopupMenuEx floating above video!
+        SetWindowRgn(video_hwnd, nullptr, TRUE);
         need_resize.store(true, std::memory_order_release);
+    }
+
+    /// Displays a crisp native Windows 11 cascading popup menu directly below the "控制中心"
+    /// button with ZERO black cutout blocks while 120 FPS video keeps rendering live behind it.
+    int32_t OpenNativeControlMenu(
+        int32_t cur_w,
+        int32_t cur_h,
+        int32_t rem_w,
+        int32_t rem_h,
+        int32_t cur_fps,
+        int32_t cur_q,
+        bool fill_mode,
+        bool super_screen_on) {
+        if (!parent_hwnd) return 0;
+
+        HMENU root = CreatePopupMenu();
+        HMENU sub_super = CreatePopupMenu();
+        HMENU sub_res = CreatePopupMenu();
+        HMENU sub_qual = CreatePopupMenu();
+        HMENU sub_scale = CreatePopupMenu();
+        HMENU sub_tools = CreatePopupMenu();
+
+        // 1. 超级屏 (虚拟显示器)
+        AppendMenuW(sub_super, MF_STRING | (super_screen_on && cur_w == 2560 && cur_h == 1440 ? MF_CHECKED : 0),
+                    501, L"开启 2K 超级屏 (2560 × 1440)");
+        AppendMenuW(sub_super, MF_STRING | (super_screen_on && cur_w == 3840 && cur_h == 2160 ? MF_CHECKED : 0),
+                    502, L"开启 4K 超级屏 (3840 × 2160)");
+        AppendMenuW(sub_super, MF_STRING | (super_screen_on && cur_w == 3440 && cur_h == 1440 ? MF_CHECKED : 0),
+                    503, L"开启 2K 带鱼超级屏 (3440 × 1440)");
+        AppendMenuW(sub_super, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_super, MF_STRING | (!super_screen_on ? MF_CHECKED : 0),
+                    500, L"关闭超级屏（恢复被控物理屏）");
+
+        // 2. 分辨率
+        std::wstring follow_lbl = L"跟随被控端 (" + std::to_wstring(rem_w) + L" × " + std::to_wstring(rem_h) + L")";
+        AppendMenuW(sub_res, MF_STRING | (!super_screen_on && cur_w == rem_w ? MF_CHECKED : 0), 100, follow_lbl.c_str());
+        AppendMenuW(sub_res, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_res, MF_STRING | (cur_w == 1280 && rem_w != 1280 ? MF_CHECKED : 0), 101, L"极速高帧 (1280 × 720)");
+        AppendMenuW(sub_res, MF_STRING | (cur_w == 1600 && rem_w != 1600 ? MF_CHECKED : 0), 102, L"流畅均衡 (1600 × 900)");
+        AppendMenuW(sub_res, MF_STRING | (cur_w == 1920 && rem_w != 1920 ? MF_CHECKED : 0), 103, L"1080p 清晰 (1920 × 1080)");
+        AppendMenuW(sub_res, MF_STRING | (cur_w == 2560 && rem_w != 2560 ? MF_CHECKED : 0), 104, L"2K 清晰 (2560 × 1440 · 超物理屏自动开超级屏)");
+        AppendMenuW(sub_res, MF_STRING | (cur_w == 3840 && rem_w != 3840 ? MF_CHECKED : 0), 105, L"4K 原生 (3840 × 2160 · 超物理屏自动开超级屏)");
+
+        // 3. 画质与帧率
+        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 90 ? MF_CHECKED : 0), 201, L"原画清晰 (95%)");
+        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 80 && cur_q < 90 ? MF_CHECKED : 0), 202, L"超清清晰 (85%)");
+        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 65 && cur_q < 80 ? MF_CHECKED : 0), 203, L"高清均衡 (72%)");
+        AppendMenuW(sub_qual, MF_STRING | (cur_q < 65 ? MF_CHECKED : 0), 204, L"流畅省流 (55%)");
+        AppendMenuW(sub_qual, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_qual, MF_STRING | (cur_fps == 120 ? MF_CHECKED : 0), 211, L"120 帧（推荐 · 零抖动）");
+        AppendMenuW(sub_qual, MF_STRING | (cur_fps == 90 ? MF_CHECKED : 0), 212, L"90 帧");
+        AppendMenuW(sub_qual, MF_STRING | (cur_fps == 60 ? MF_CHECKED : 0), 213, L"60 帧");
+        AppendMenuW(sub_qual, MF_STRING | (cur_fps == 30 ? MF_CHECKED : 0), 214, L"30 帧");
+
+        // 4. 画面显示
+        AppendMenuW(sub_scale, MF_STRING | (!fill_mode ? MF_CHECKED : 0), 301, L"适应窗口（保持比例，无裁剪）");
+        AppendMenuW(sub_scale, MF_STRING | (fill_mode ? MF_CHECKED : 0), 302, L"铺满窗口（消除黑边）");
+
+        // 5. 快捷操作
+        AppendMenuW(sub_tools, MF_STRING, 401, L"发送 Ctrl+Alt+Del (UAC)");
+        AppendMenuW(sub_tools, MF_STRING, 402, L"一键释放卡键");
+
+        std::wstring res_title = L"分辨率 (" + std::to_wstring(cur_w) + L"×" + std::to_wstring(cur_h) + L")";
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_super),
+                    super_screen_on ? L"超级屏 (虚拟显示器 · 已开启)" : L"超级屏 (虚拟显示器)");
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_res), res_title.c_str());
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_qual), L"画质与帧率");
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_scale), L"画面显示");
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_tools), L"快捷操作");
+        AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(root, MF_STRING, 600, L"退出远控");
+
+        RECT prc{};
+        GetClientRect(parent_hwnd, &prc);
+        UINT dpi = QueryWindowDpi(parent_hwnd);
+        POINT pt{};
+        pt.x = std::max<LONG>(10, prc.right - static_cast<LONG>(std::lround(14 * (dpi / 96.0))));
+        pt.y = TopBarPx();
+        ClientToScreen(parent_hwnd, &pt);
+
+        SetForegroundWindow(parent_hwnd);
+        int32_t cmd = static_cast<int32_t>(TrackPopupMenuEx(
+            root,
+            TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x, pt.y, parent_hwnd, nullptr));
+
+        DestroyMenu(root);
+        if (video_hwnd && cmd != 600) {
+            SetFocus(video_hwnd);
+        }
+        return cmd;
     }
 
     void ComputeNormCursor(int client_x, int client_y, int32_t& out_u16_x, int32_t& out_u16_y) const {
@@ -1097,17 +1534,64 @@ struct ZbWinNativeViewer {
         return true;
     }
 
+    void InputWorkerLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            std::vector<PendingInputPkt> batch;
+            {
+                std::unique_lock<std::mutex> lk(input_q_mu);
+                input_q_cv.wait(lk, [this]() {
+                    return stop_flag.load(std::memory_order_acquire) ||
+                           has_pending_move || !input_queue.empty();
+                });
+                if (stop_flag.load(std::memory_order_acquire)) break;
+                if (has_pending_move) {
+                    batch.push_back(PendingInputPkt{1, pending_move_x, pending_move_y});
+                    has_pending_move = false;
+                }
+                while (!input_queue.empty()) {
+                    batch.push_back(input_queue.front());
+                    input_queue.pop_front();
+                }
+            }
+            if (!batch.empty()) {
+                std::vector<uint8_t> wire(batch.size() * 10);
+                for (size_t i = 0; i < batch.size(); ++i) {
+                    uint8_t* p = wire.data() + i * 10;
+                    p[0] = 0x03;
+                    p[1] = batch[i].kind;
+                    std::memcpy(p + 2, &batch[i].a, 4);
+                    std::memcpy(p + 6, &batch[i].b, 4);
+                }
+                std::lock_guard<std::mutex> lk(send_mu);
+                SendPacketRawLocked(wire.data(), static_cast<int>(wire.size()));
+            }
+        }
+    }
+
     void SendInput(uint8_t kind, int32_t a, int32_t b) {
         if (kind == 5 && b >= 15) {
             init_fps = std::clamp(b, 15, 144);
+        } else if (kind == 8 && (b & 0xFFFF) >= 15) {
+            init_fps = std::clamp(b & 0xFFFF, 15, 144);
         }
-        uint8_t pkt[10];
-        pkt[0] = 0x03;
-        pkt[1] = kind;
-        std::memcpy(pkt + 2, &a, 4);
-        std::memcpy(pkt + 6, &b, 4);
-        std::lock_guard<std::mutex> lk(send_mu);
-        SendPacketRawLocked(pkt, 10);
+        {
+            std::lock_guard<std::mutex> lk(input_q_mu);
+            if (kind == 1) {
+                // Coalesce rapid mouse moves to only the freshest coordinate (zero move backlog!)
+                has_pending_move = true;
+                pending_move_x = a;
+                pending_move_y = b;
+            } else {
+                // Flush any pending mouse move BEFORE button/wheel/key so click lands at exact spot!
+                if (has_pending_move) {
+                    input_queue.push_back(PendingInputPkt{1, pending_move_x, pending_move_y});
+                    has_pending_move = false;
+                }
+                input_queue.push_back(PendingInputPkt{kind, a, b});
+            }
+        }
+        input_q_cv.notify_one();
     }
 
     void SendMouseMoveFromPoint(int x, int y, bool immediate) {
@@ -1806,6 +2290,7 @@ struct ZbWinNativeViewer {
     }
 
     void WorkerLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         EnsureMfStarted();
         EnsureWsaStarted();
@@ -1961,6 +2446,10 @@ struct ZbWinNativeViewer {
 
     void Shutdown() {
         stop_flag.store(true, std::memory_order_release);
+        input_q_cv.notify_all();
+        if (input_worker.joinable()) {
+            input_worker.join();
+        }
         ReleaseAllHeld();
         {
             std::lock_guard<std::mutex> lk(send_mu);
@@ -1983,17 +2472,40 @@ struct ZbWinNativeViewer {
 
 extern "C" {
 
-__declspec(dllexport) ZbWinH264Enc* zb_win_h264_enc_create(
-    uint32_t target_max_w, uint32_t target_fps, uint32_t bitrate_bps) {
+__declspec(dllexport) int32_t zb_win_super_screen_available() {
+    return ZbSuperScreenManager::IsDriverAvailable() ? 1 : 0;
+}
+
+__declspec(dllexport) ZbWinH264Enc* zb_win_h264_enc_create_ex(
+    uint32_t target_max_w,
+    uint32_t target_max_h,
+    uint32_t target_fps,
+    uint32_t bitrate_bps,
+    int32_t enable_super_screen) {
     EnsureMfStarted();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     auto* enc = new ZbWinH264Enc();
     enc->fps = std::clamp(target_fps, 15u, 144u);
     enc->bitrate_bps = std::clamp(bitrate_bps, 2000000u, 80000000u);
-    if (!enc->InitD3DAndDup(target_max_w) || !enc->InitEncoder()) {
+    if (!enc->InitD3DAndDup(target_max_w, target_max_h, enable_super_screen != 0) || !enc->InitEncoder()) {
         delete enc;
         return nullptr;
     }
     return enc;
+}
+
+__declspec(dllexport) ZbWinH264Enc* zb_win_h264_enc_create(
+    uint32_t target_max_w, uint32_t target_fps, uint32_t bitrate_bps) {
+    return zb_win_h264_enc_create_ex(target_max_w, 0, target_fps, bitrate_bps, 0);
+}
+
+__declspec(dllexport) void zb_win_h264_enc_get_capture_rect(
+    ZbWinH264Enc* enc, int32_t* out_x, int32_t* out_y, uint32_t* out_w, uint32_t* out_h) {
+    if (!enc) return;
+    if (out_x) *out_x = enc->cap_left;
+    if (out_y) *out_y = enc->cap_top;
+    if (out_w) *out_w = enc->src_w;
+    if (out_h) *out_h = enc->src_h;
 }
 
 __declspec(dllexport) int32_t zb_win_h264_enc_step(
@@ -2075,8 +2587,24 @@ __declspec(dllexport) ZbWinNativeViewer* zb_win_viewer_create(
         delete v;
         return nullptr;
     }
+    v->input_worker = std::thread([v]() { v->InputWorkerLoop(); });
     v->worker = std::thread([v]() { v->WorkerLoop(); });
     return v;
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_open_menu(
+    ZbWinNativeViewer* v,
+    int32_t cur_w,
+    int32_t cur_h,
+    int32_t rem_w,
+    int32_t rem_h,
+    int32_t cur_fps,
+    int32_t cur_q,
+    int32_t fill_mode,
+    int32_t super_screen_on) {
+    if (!v) return 0;
+    return v->OpenNativeControlMenu(
+        cur_w, cur_h, rem_w, rem_h, cur_fps, cur_q, fill_mode != 0, super_screen_on != 0);
 }
 
 __declspec(dllexport) void zb_win_viewer_show(ZbWinNativeViewer* v) {

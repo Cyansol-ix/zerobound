@@ -169,6 +169,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       ctrl.triggerLanScan();
                       unawaited(ctrl.refreshLocalDaemonStatus());
                       unawaited(ctrl.refreshMacPermissions());
+                      ctrl.refreshWinSuperScreenStatus();
                     },
                     icon: const Icon(Icons.refresh_rounded, size: 16),
                     label: const Text('刷新设备', style: TextStyle(fontSize: 13)),
@@ -452,6 +453,23 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
               ],
             ),
           ],
+          if (Platform.isWindows) ...<Widget>[
+            const SizedBox(height: 14),
+            const Divider(height: 1, color: Color(0xFFF1F5F9)),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                _buildPermissionChip(
+                  label: '超级屏驱动',
+                  granted: ctrl.winSuperScreenDriverInstalled,
+                  ungrantedSuffix: '未安装（一键安装）',
+                  onTap: () => unawaited(ctrl.installWinSuperScreenDriver()),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -460,6 +478,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
   Widget _buildPermissionChip({
     required String label,
     required bool granted,
+    String ungrantedSuffix = '未授权（点击授权）',
     required VoidCallback onTap,
   }) {
     return InkWell(
@@ -484,7 +503,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
             ),
             const SizedBox(width: 5),
             Text(
-              granted ? '$label · 已授权' : '$label · 未授权（点击授权）',
+              granted ? '$label · 已就绪' : '$label · $ungrantedSuffix',
               style: TextStyle(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w600,
