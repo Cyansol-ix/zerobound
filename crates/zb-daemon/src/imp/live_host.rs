@@ -794,8 +794,8 @@ mod platform {
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
         fn GlobalSize(hmem: *mut c_void) -> usize;
-        fn LoadLibraryA(lp_lib_file_name: *const i8) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     }
 
     #[link(name = "gdiplus")]
@@ -1191,22 +1191,22 @@ mod platform {
         // Dynamically load zb_live_h264.dll on demand (zero eager GPU DLL imports during standby).
         // SAFETY: Standard Win32 LoadLibraryA/GetProcAddress for our bundled DLL next to zb-agent.exe.
         let (create_fn, step_fn, set_br_fn, destroy_fn) = unsafe {
-            let hmod = LoadLibraryA(c"zb_live_h264.dll".as_ptr());
+            let hmod = LoadLibraryA(c"zb_live_h264.dll".as_ptr().cast::<u8>());
             if hmod.is_null() {
                 return None;
             }
-            let p_create = GetProcAddress(hmod, c"zb_win_h264_enc_create".as_ptr());
-            let p_step = GetProcAddress(hmod, c"zb_win_h264_enc_step".as_ptr());
-            let p_br = GetProcAddress(hmod, c"zb_win_h264_enc_set_bitrate".as_ptr());
-            let p_destroy = GetProcAddress(hmod, c"zb_win_h264_enc_destroy".as_ptr());
+            let p_create = GetProcAddress(hmod, c"zb_win_h264_enc_create".as_ptr().cast::<u8>());
+            let p_step = GetProcAddress(hmod, c"zb_win_h264_enc_step".as_ptr().cast::<u8>());
+            let p_br = GetProcAddress(hmod, c"zb_win_h264_enc_set_bitrate".as_ptr().cast::<u8>());
+            let p_destroy = GetProcAddress(hmod, c"zb_win_h264_enc_destroy".as_ptr().cast::<u8>());
             if p_create.is_null() || p_step.is_null() || p_br.is_null() || p_destroy.is_null() {
                 return None;
             }
             (
-                std::mem::transmute::<*mut c_void, EncCreateFn>(p_create),
-                std::mem::transmute::<*mut c_void, EncStepFn>(p_step),
-                std::mem::transmute::<*mut c_void, EncSetBitrateFn>(p_br),
-                std::mem::transmute::<*mut c_void, EncDestroyFn>(p_destroy),
+                std::mem::transmute::<*const c_void, EncCreateFn>(p_create),
+                std::mem::transmute::<*const c_void, EncStepFn>(p_step),
+                std::mem::transmute::<*const c_void, EncSetBitrateFn>(p_br),
+                std::mem::transmute::<*const c_void, EncDestroyFn>(p_destroy),
             )
         };
 
