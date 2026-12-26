@@ -333,9 +333,9 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       case 503:
         ctrl.setSuperScreen(enabled: true, width: 3440, height: 1440, fps: cfg.fps);
       case 500:
-        ctrl.setSuperScreen(enabled: false, fps: cfg.fps);
+        ctrl.setSuperScreen(enabled: false, fps: cfg.fps, followHostResolution: true);
       case 100:
-        ctrl.setSuperScreen(enabled: false, width: ctrl.remoteScreenWidth, height: ctrl.remoteScreenHeight, fps: cfg.fps);
+        ctrl.setFollowHostResolution(true);
       case 101:
         ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720));
       case 102:
@@ -696,12 +696,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 ),
 
                 // 2. Top-edge hover sensor (when auto-hidden on macOS/fallback, moving cursor to
-                //    top 6px smoothly slides the slim top bar down without shifting the video).
+                //    top 6px anywhere smoothly slides the slim top bar down with ZERO floating icon).
                 if (autoHide && !_topBarRevealed && !ctrl.isWinNativeViewerActive)
                   Positioned(
                     top: 0,
                     left: 0,
-                    right: 52,
+                    right: 0,
                     height: 6,
                     child: MouseRegion(
                       opaque: false,
@@ -734,17 +734,9 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                   ),
                 ),
 
-                // 4. Fullscreen / Auto-Hidden Top-Right Floating "控制中心" Icon Pill (Fig 3!)
-                if (autoHide && !_topBarRevealed && !ctrl.isWinNativeViewerActive)
-                  Positioned(
-                    top: 8,
-                    right: 12,
-                    child: _buildCornerControlPill(),
-                  ),
-
-                // 5. Floating Banners & Cascading Light-Blue UU "控制中心" Popover
+                // 4. Floating Banners & Cascading Light-Blue UU "控制中心" Popover
                 Positioned(
-                  top: (!autoHide || _topBarRevealed) ? (_topBarHeight + 6) : 40,
+                  top: _topBarHeight + 6,
                   left: 12,
                   right: 12,
                   child: Column(
@@ -965,38 +957,6 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     );
   }
 
-  /// Minimal top-right corner icon pill matching UU Remote Fullscreen (Fig 3).
-  Widget _buildCornerControlPill() {
-    return Material(
-      color: _toolbarExpanded ? const Color(0xF5DCEBFE) : const Color(0xE8F1F6FC),
-      borderRadius: BorderRadius.circular(8),
-      elevation: 3,
-      shadowColor: const Color(0x38000000),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: () {
-          _setControlCenterState(
-            expanded: !_toolbarExpanded,
-            submenu: null,
-          );
-        },
-        child: Container(
-          width: 30,
-          height: 26,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: const Color(0xFFBBD6FA)),
-          ),
-          child: const Icon(
-            Icons.tune_rounded,
-            size: 15,
-            color: Color(0xFF1E293B),
-          ),
-        ),
-      ),
-    );
-  }
-
   /// Compact bottom-right dark translucent monospace telemetry box (matches UU Figs 3 & 4).
   Widget _buildBottomRightStatsHud(ZbSessionMetrics metrics) {
     final ctrl = widget.controller;
@@ -1164,41 +1124,39 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             _buildUuCheckRow(
               label: '关闭超级屏（恢复物理显示器）',
               checked: !ctrl.superScreenEnabled,
-              onTap: () => ctrl.setSuperScreen(enabled: false, fps: cfg.fps),
+              onTap: () => ctrl.setSuperScreen(enabled: false, fps: cfg.fps, followHostResolution: true),
             ),
           ] else if (submenu == 'display') ...<Widget>[
             _buildUuCheckRow(
               label: '跟随被控端 (${ctrl.remoteScreenWidth} × ${ctrl.remoteScreenHeight})',
-              checked: cfg.width == ctrl.remoteScreenWidth,
-              onTap: () => ctrl.updateStreamConfig(
-                cfg.copyWith(width: ctrl.remoteScreenWidth, height: ctrl.remoteScreenHeight),
-              ),
+              checked: !ctrl.superScreenEnabled && ctrl.followHostResolution,
+              onTap: () => ctrl.setFollowHostResolution(true),
             ),
             const Divider(height: 10, color: Color(0xFFC7DCFA)),
             _buildUuCheckRow(
               label: '极速高帧 (1280 × 720)',
-              checked: cfg.width == 1280 && ctrl.remoteScreenWidth != 1280,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720)),
+              checked: !ctrl.superScreenEnabled && !ctrl.followHostResolution && cfg.width == 1280,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720), followHost: false),
             ),
             _buildUuCheckRow(
               label: '流畅均衡 (1600 × 900)',
-              checked: cfg.width == 1600 && ctrl.remoteScreenWidth != 1600,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900)),
+              checked: !ctrl.superScreenEnabled && !ctrl.followHostResolution && cfg.width == 1600,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900), followHost: false),
             ),
             _buildUuCheckRow(
               label: '1080p 清晰 (1920 × 1080)',
-              checked: cfg.width == 1920 && ctrl.remoteScreenWidth != 1920,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080)),
+              checked: !ctrl.superScreenEnabled && !ctrl.followHostResolution && cfg.width == 1920,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080), followHost: false),
             ),
             _buildUuCheckRow(
               label: '2K 清晰 (2560 × 1440)',
-              checked: cfg.width == 2560 && ctrl.remoteScreenWidth != 2560,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440)),
+              checked: !ctrl.superScreenEnabled && !ctrl.followHostResolution && cfg.width == 2560,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440), followHost: false),
             ),
             _buildUuCheckRow(
               label: '4K 原生 (3840 × 2160)',
-              checked: cfg.width == 3840 && ctrl.remoteScreenWidth != 3840,
-              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160)),
+              checked: !ctrl.superScreenEnabled && !ctrl.followHostResolution && cfg.width == 3840,
+              onTap: () => ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160), followHost: false),
             ),
           ] else if (submenu == 'quality') ...<Widget>[
             _buildUuCheckRow(

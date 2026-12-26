@@ -24,6 +24,7 @@ import 'package:path/path.dart' as p;
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
 import 'ipc_client.dart';
+import 'viewer_prefs.dart';
 import 'win_h264_decoder.dart';
 import 'win_native_viewer.dart';
 
@@ -150,6 +151,7 @@ class SessionController extends ChangeNotifier {
     ZbFfiBridge? ffiBridge,
     NativeSurfaceChannel? surfaceChannel,
   }) : _ffi = ffiBridge ?? ZbFfiBridge.open() {
+    _loadPersistedPrefs();
     _surfaceChannel = surfaceChannel ??
         NativeSurfaceChannel(
           onFocusLostReleaseKeys: releaseAllKeys,
@@ -157,6 +159,42 @@ class SessionController extends ChangeNotifier {
             unawaited(handleDesktopWindowClose());
           },
         );
+  }
+
+  void reloadPersistedPrefs() {
+    if (isStreaming || _disposed) return;
+    _loadPersistedPrefs();
+    notifyListeners();
+  }
+
+  void _loadPersistedPrefs() {
+    final prefs = ViewerPrefs.loadSync();
+    _followHostResolution = prefs.followHostResolution;
+    _jpegQuality = prefs.quality;
+    _fillViewport = prefs.fillViewport;
+    _superScreenEnabled = prefs.superScreenEnabled;
+    _autoHideTopBar = prefs.autoHideTopBar;
+    _showStatsHud = prefs.showStatsHud;
+    _streamConfig = _streamConfig.copyWith(
+      width: prefs.width,
+      height: prefs.height,
+      fps: prefs.fps,
+      useVirtualMonitor: prefs.superScreenEnabled,
+    );
+  }
+
+  void _persistViewerPrefs() {
+    ViewerPrefs(
+      followHostResolution: _followHostResolution,
+      width: _streamConfig.width,
+      height: _streamConfig.height,
+      fps: _streamConfig.fps,
+      quality: _jpegQuality,
+      fillViewport: _fillViewport,
+      superScreenEnabled: _superScreenEnabled,
+      autoHideTopBar: _autoHideTopBar,
+      showStatsHud: _showStatsHud,
+    ).saveSync();
   }
 
   final ZbFfiBridge _ffi;
@@ -194,6 +232,7 @@ class SessionController extends ChangeNotifier {
   bool _macAccessibilityGranted = true;
   bool _winSuperScreenDriverInstalled = false;
   bool _superScreenEnabled = false;
+  bool _followHostResolution = true;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
   WinNativeViewer? _winNativeViewer;
@@ -221,7 +260,7 @@ class SessionController extends ChangeNotifier {
   int _rxWindowStartMs = 0;
   int _lastMouseMoveSentMs = 0;
   double _liveRttMs = 1.0;
-  int _jpegQuality = 78;
+  int _jpegQuality = 85;
   bool _fillViewport = false;
 
   bool _relativePointerLocked = false;
@@ -311,6 +350,7 @@ class SessionController extends ChangeNotifier {
   void setAutoHideTopBar(bool enable) {
     if (_autoHideTopBar == enable) return;
     _autoHideTopBar = enable;
+    _persistViewerPrefs();
     notifyListeners();
   }
 
@@ -318,12 +358,14 @@ class SessionController extends ChangeNotifier {
     if (_showStatsHud == visible) return;
     _showStatsHud = visible;
     _winNativeViewer?.setStatsHudVisible(visible);
+    _persistViewerPrefs();
     notifyListeners();
   }
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
   int get jpegQuality => _jpegQuality;
   bool get fillViewport => _fillViewport;
+  bool get followHostResolution => _followHostResolution;
   bool get macScreenRecordingGranted => _macScreenRecordingGranted;
   bool get macAccessibilityGranted => _macAccessibilityGranted;
   bool get winSuperScreenDriverInstalled => _winSuperScreenDriverInstalled;
@@ -440,17 +482,24 @@ class SessionController extends ChangeNotifier {
     int? width,
     int? height,
     int? fps,
+    bool? followHostResolution,
   }) {
     final targetW = width ?? (enabled ? 2560 : _remoteScreenWidth);
     final targetH = height ?? (enabled ? 1440 : _remoteScreenHeight);
     final targetFps = (fps ?? _streamConfig.fps).clamp(15, 144);
     _superScreenEnabled = enabled;
+    if (enabled) {
+      _followHostResolution = false;
+    } else if (followHostResolution != null) {
+      _followHostResolution = followHostResolution;
+    }
     _streamConfig = _streamConfig.copyWith(
       useVirtualMonitor: enabled,
       width: targetW,
       height: targetH,
       fps: targetFps,
     );
+    _persistViewerPrefs();
     if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
       if (enabled) {
         final packedB = ((targetH & 0xFFFF) << 16) | (targetFps & 0xFFFF);
@@ -479,6 +528,7 @@ class SessionController extends ChangeNotifier {
       isFullscreen: _isFullscreen,
       autoHideTopBar: _autoHideTopBar,
       statsHudVisible: _showStatsHud,
+      followHostResolution: _followHostResolution,
     );
   }
 
@@ -570,6 +620,10 @@ class SessionController extends ChangeNotifier {
       return false;
     }
     try {
+      // Reload latest disk prefs first in case user updated settings inside a viewer window!
+      if (!isStreaming) {
+        _loadPersistedPrefs();
+      }
       final env = <String, String>{
         'ZB_VIEWER_MODE': '1',
         'ZB_VIEWER_HOST': hostAddr,
@@ -580,6 +634,7 @@ class SessionController extends ChangeNotifier {
         'ZB_VIEWER_HEIGHT': '${_streamConfig.height}',
         'ZB_VIEWER_FPS': '${_streamConfig.fps}',
         'ZB_VIEWER_QUALITY': '$_jpegQuality',
+        'ZB_VIEWER_FOLLOW_HOST': _followHostResolution ? '1' : '0',
         if (_fillViewport) 'ZB_VIEWER_FILL': '1',
       };
       await Process.start(
@@ -798,8 +853,33 @@ class SessionController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void updateStreamConfig(ZbStreamConfig next) {
+  void setFollowHostResolution(bool follow) {
+    _followHostResolution = follow;
+    if (follow) {
+      _superScreenEnabled = false;
+      _streamConfig = _streamConfig.copyWith(
+        useVirtualMonitor: false,
+        width: _remoteScreenWidth,
+        height: _remoteScreenHeight,
+      );
+      if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+        _sendLiveInput(8, 0, _streamConfig.fps);
+        _sendLiveInput(5, _remoteScreenWidth, _streamConfig.fps);
+      }
+    }
+    _persistViewerPrefs();
+    notifyListeners();
+  }
+
+  void updateStreamConfig(ZbStreamConfig next, {bool? followHost}) {
+    final resChanged = next.width != _streamConfig.width || next.height != _streamConfig.height;
+    if (followHost != null) {
+      _followHostResolution = followHost;
+    } else if (resChanged) {
+      _followHostResolution = false;
+    }
     _streamConfig = next;
+    _persistViewerPrefs();
     if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
       _sendLiveInput(5, next.width, next.fps);
     }
@@ -808,6 +888,7 @@ class SessionController extends ChangeNotifier {
 
   void setJpegQuality(int qualityPct) {
     _jpegQuality = qualityPct.clamp(35, 95);
+    _persistViewerPrefs();
     if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
       _sendLiveInput(6, _jpegQuality, 0);
     }
@@ -817,6 +898,7 @@ class SessionController extends ChangeNotifier {
   void setFillViewport(bool fill) {
     if (_fillViewport == fill) return;
     _fillViewport = fill;
+    _persistViewerPrefs();
     if (_nativeMacVideoActive) {
       unawaited(_macVideoChannel.invokeMethod<void>('setFillViewport', <String, Object>{'fill': fill}));
     }
@@ -931,17 +1013,18 @@ class SessionController extends ChangeNotifier {
       }
       try {
         final pin6 = (pinCode != null && pinCode.trim().length == 6) ? pinCode.trim() : '000000';
+        final requestedWidth = (_followHostResolution && !_superScreenEnabled) ? 0 : config.width;
         final res = await _macVideoChannel.invokeMapMethod<String, Object?>(
           'start',
           <String, Object>{
             'host': config.targetAddr,
             'port': config.port,
             'pin': pin6,
-            'width': 0, // 0 = follow host native resolution initially
+            'width': requestedWidth,
             'fps': config.fps,
             'quality': _jpegQuality,
             'fill': _fillViewport,
-            'topInset': 34.0,
+            'topInset': _autoHideTopBar ? 0.0 : 34.0,
           },
         );
         if (res != null && res['ok'] == true) {
@@ -949,10 +1032,12 @@ class SessionController extends ChangeNotifier {
           _decodeEngineBadge = 'VT硬解';
           _remoteScreenWidth = (res['width'] as num?)?.toInt() ?? 1920;
           _remoteScreenHeight = (res['height'] as num?)?.toInt() ?? 1080;
-          _streamConfig = _streamConfig.copyWith(
-            width: _remoteScreenWidth,
-            height: _remoteScreenHeight,
-          );
+          if (_followHostResolution && !_superScreenEnabled) {
+            _streamConfig = _streamConfig.copyWith(
+              width: _remoteScreenWidth,
+              height: _remoteScreenHeight,
+            );
+          }
           _liveRttMs = (res['rttMs'] as num?)?.toDouble() ?? 1.0;
           _lifecycle = SessionLifecycleState.streaming;
           _metrics = ZbSessionMetrics(
@@ -964,6 +1049,10 @@ class SessionController extends ChangeNotifier {
             bitrateKbps: 0,
             packetLossPct: 0.0,
           );
+          if (_superScreenEnabled) {
+            final packedB = ((_streamConfig.height & 0xFFFF) << 16) | (_streamConfig.fps & 0xFFFF);
+            _sendLiveInput(8, _streamConfig.width, packedB);
+          }
           notifyListeners();
           return true;
         }
@@ -987,15 +1076,16 @@ class SessionController extends ChangeNotifier {
     // SwapChain + native Win32 input on a dedicated C++ thread, zero Dart UI thread blocking!).
     if (Platform.isWindows) {
       final pin6 = (pinCode != null && pinCode.trim().length == 6) ? pinCode.trim() : '000000';
+      final requestedWidth = (_followHostResolution && !_superScreenEnabled) ? 0 : config.width;
       final nativeViewer = WinNativeViewer.tryStart(
         host: config.targetAddr,
         port: config.port,
         pin: pin6,
-        targetWidth: 0, // 0 = follow host native resolution initially (e.g. 2560x1440 on 2K Mac)
+        targetWidth: requestedWidth,
         fps: config.fps,
         quality: _jpegQuality,
         fillViewport: _fillViewport,
-        topInsetDip: 34,
+        topInsetDip: _autoHideTopBar ? 0 : 34,
       );
       if (nativeViewer != null) {
         final deadline = DateTime.now().add(const Duration(seconds: 6));
@@ -1009,10 +1099,12 @@ class SessionController extends ChangeNotifier {
           _decodeEngineBadge = snap.decodeBadge;
           _remoteScreenWidth = snap.remoteWidth;
           _remoteScreenHeight = snap.remoteHeight;
-          _streamConfig = _streamConfig.copyWith(
-            width: _remoteScreenWidth,
-            height: _remoteScreenHeight,
-          );
+          if (_followHostResolution && !_superScreenEnabled) {
+            _streamConfig = _streamConfig.copyWith(
+              width: _remoteScreenWidth,
+              height: _remoteScreenHeight,
+            );
+          }
           _liveRttMs = snap.rttMs > 0 ? snap.rttMs : 1.0;
           _lifecycle = SessionLifecycleState.streaming;
           _metrics = ZbSessionMetrics(
@@ -1024,7 +1116,12 @@ class SessionController extends ChangeNotifier {
             bitrateKbps: snap.bitrateKbps,
             packetLossPct: 0.0,
           );
+          nativeViewer.setStatsHudVisible(_showStatsHud);
           nativeViewer.show();
+          if (_superScreenEnabled) {
+            final packedB = ((_streamConfig.height & 0xFFFF) << 16) | (_streamConfig.fps & 0xFFFF);
+            _sendLiveInput(8, _streamConfig.width, packedB);
+          }
           _startWinViewerPolling();
           notifyListeners();
           return true;
@@ -1477,7 +1574,6 @@ class SessionController extends ChangeNotifier {
 
     _activeSessionId = 0;
     _privacyScreenEnabled = false;
-    _superScreenEnabled = false;
     _isFullscreen = false;
     _lifecycle = SessionLifecycleState.idle;
     notifyListeners();

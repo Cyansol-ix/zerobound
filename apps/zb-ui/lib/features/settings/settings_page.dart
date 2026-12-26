@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../core/session_controller.dart';
 
-/// Clean UU Remote light-theme settings page where EVERY option takes immediate real effect
-/// on the live remote desktop session (resolution, FPS, JPEG clarity, and viewport fit).
+/// Clean UU Remote light-theme settings page where EVERY option persists automatically to disk
+/// and takes immediate real effect on the live remote desktop session.
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
     super.key,
@@ -26,7 +26,7 @@ class SettingsPage extends StatelessWidget {
           children: <Widget>[
             const _SectionHeader(
               title: '画质清晰度',
-              subtitle: '实时调整远端画面编码质量，数值越高文字越锐利',
+              subtitle: '实时调整远端画面编码质量（自动保存），数值越高文字越锐利',
             ),
             const SizedBox(height: 10),
             _OptionCard(
@@ -85,36 +85,44 @@ class SettingsPage extends StatelessWidget {
             const SizedBox(height: 18),
             const _SectionHeader(
               title: '采集分辨率上限',
-              subtitle: '远控中切换会立即通知被控端动态生效',
+              subtitle: '自动持久化保存，远控中切换会立即生效',
             ),
             const SizedBox(height: 10),
             _OptionCard(
               child: Wrap(
                 spacing: 8,
                 runSpacing: 8,
-                children: const <(String, int, int)>[
-                  ('720p 极速 (1280×720)', 1280, 720),
-                  ('900p 流畅 (1600×900)', 1600, 900),
-                  ('1080p 清晰 (1920×1080)', 1920, 1080),
-                  ('2K 超清 (2560×1440)', 2560, 1440),
-                  ('4K 原生 (3840×2160)', 3840, 2160),
-                ].map(((String, int, int) item) {
-                  final active = cfg.width == item.$2;
-                  return _SelectPill(
-                    label: item.$1,
-                    selected: active,
-                    onTap: () => controller.updateStreamConfig(
-                      cfg.copyWith(width: item.$2, height: item.$3),
+                children: <Widget>[
+                  _SelectPill(
+                    label: '跟随被控端原生分辨率',
+                    selected: controller.followHostResolution && !controller.superScreenEnabled,
+                    onTap: () => controller.setFollowHostResolution(true),
+                  ),
+                  for (final item in const <(String, int, int)>[
+                    ('720p 极速 (1280×720)', 1280, 720),
+                    ('900p 流畅 (1600×900)', 1600, 900),
+                    ('1080p 清晰 (1920×1080)', 1920, 1080),
+                    ('2K 超清 (2560×1440)', 2560, 1440),
+                    ('4K 原生 (3840×2160)', 3840, 2160),
+                  ])
+                    _SelectPill(
+                      label: item.$1,
+                      selected: !controller.followHostResolution &&
+                          !controller.superScreenEnabled &&
+                          cfg.width == item.$2,
+                      onTap: () => controller.updateStreamConfig(
+                        cfg.copyWith(width: item.$2, height: item.$3),
+                        followHost: false,
+                      ),
                     ),
-                  );
-                }).toList(),
+                ],
               ),
             ),
 
             const SizedBox(height: 18),
             const _SectionHeader(
               title: '目标帧率',
-              subtitle: '控制被控端采集与推送上限',
+              subtitle: '控制被控端采集与推送上限（自动保存）',
             ),
             const SizedBox(height: 10),
             _OptionCard(
@@ -134,22 +142,48 @@ class SettingsPage extends StatelessWidget {
             const SizedBox(height: 18),
             const _SectionHeader(
               title: '画面缩放模式',
-              subtitle: '控制远控画面在当前窗口内的铺满方式',
+              subtitle: '控制远控画面在当前窗口内的铺满方式（自动保存）',
             ),
             const SizedBox(height: 10),
             _OptionCard(
-              child: Row(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: <Widget>[
                   _SelectPill(
                     label: '适应窗口（保持比例，无裁剪）',
                     selected: !fill,
                     onTap: () => controller.setFillViewport(false),
                   ),
-                  const SizedBox(width: 8),
                   _SelectPill(
                     label: '铺满窗口（消除黑边）',
                     selected: fill,
                     onTap: () => controller.setFillViewport(true),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 18),
+            const _SectionHeader(
+              title: '顶栏与性能浮窗',
+              subtitle: '窗口与全屏交互偏好（自动保存）',
+            ),
+            const SizedBox(height: 10),
+            _OptionCard(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  _SelectPill(
+                    label: controller.autoHideTopBar ? '窗口顶栏：自动上移隐藏' : '窗口顶栏：常驻显示',
+                    selected: controller.autoHideTopBar,
+                    onTap: () => controller.setAutoHideTopBar(!controller.autoHideTopBar),
+                  ),
+                  _SelectPill(
+                    label: controller.showStatsHud ? '右下角性能浮窗：开启' : '右下角性能浮窗：关闭',
+                    selected: controller.showStatsHud,
+                    onTap: () => controller.setShowStatsHud(!controller.showStatsHud),
                   ),
                 ],
               ),

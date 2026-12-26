@@ -1,0 +1,156 @@
+import 'dart:convert';
+import 'dart:io' show Directory, File, Platform;
+
+import 'package:path/path.dart' as p;
+
+/// Persistent user display & viewer preferences saved locally across sessions and windows
+/// (macOS: `~/Library/Application Support/ZeroBound/viewer_prefs.json`,
+///  Windows: `%APPDATA%\ZeroBound\viewer_prefs.json`).
+class ViewerPrefs {
+  const ViewerPrefs({
+    this.followHostResolution = true,
+    this.width = 1920,
+    this.height = 1080,
+    this.fps = 120,
+    this.quality = 85,
+    this.fillViewport = false,
+    this.superScreenEnabled = false,
+    this.autoHideTopBar = false,
+    this.showStatsHud = true,
+  });
+
+  final bool followHostResolution;
+  final int width;
+  final int height;
+  final int fps;
+  final int quality;
+  final bool fillViewport;
+  final bool superScreenEnabled;
+  final bool autoHideTopBar;
+  final bool showStatsHud;
+
+  ViewerPrefs copyWith({
+    bool? followHostResolution,
+    int? width,
+    int? height,
+    int? fps,
+    int? quality,
+    bool? fillViewport,
+    bool? superScreenEnabled,
+    bool? autoHideTopBar,
+    bool? showStatsHud,
+  }) {
+    return ViewerPrefs(
+      followHostResolution: followHostResolution ?? this.followHostResolution,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      fps: fps ?? this.fps,
+      quality: quality ?? this.quality,
+      fillViewport: fillViewport ?? this.fillViewport,
+      superScreenEnabled: superScreenEnabled ?? this.superScreenEnabled,
+      autoHideTopBar: autoHideTopBar ?? this.autoHideTopBar,
+      showStatsHud: showStatsHud ?? this.showStatsHud,
+    );
+  }
+
+  Map<String, Object> toJson() => <String, Object>{
+        'followHostResolution': followHostResolution,
+        'width': width,
+        'height': height,
+        'fps': fps,
+        'quality': quality,
+        'fillViewport': fillViewport,
+        'superScreenEnabled': superScreenEnabled,
+        'autoHideTopBar': autoHideTopBar,
+        'showStatsHud': showStatsHud,
+      };
+
+  static ViewerPrefs fromJson(Map<String, Object?> json) {
+    final w = ((json['width'] as num?)?.toInt() ?? 1920).clamp(640, 3840);
+    final h = ((json['height'] as num?)?.toInt() ?? 1080).clamp(480, 2160);
+    final fps = ((json['fps'] as num?)?.toInt() ?? 120).clamp(15, 144);
+    final q = ((json['quality'] as num?)?.toInt() ?? 85).clamp(35, 95);
+    return ViewerPrefs(
+      followHostResolution: (json['followHostResolution'] as bool?) ?? true,
+      width: w,
+      height: h,
+      fps: fps,
+      quality: q,
+      fillViewport: (json['fillViewport'] as bool?) ?? false,
+      superScreenEnabled: (json['superScreenEnabled'] as bool?) ?? false,
+      autoHideTopBar: (json['autoHideTopBar'] as bool?) ?? false,
+      showStatsHud: (json['showStatsHud'] as bool?) ?? true,
+    );
+  }
+
+  static File? _prefsFile() {
+    try {
+      final env = Platform.environment;
+      String? baseDir;
+      if (Platform.isMacOS) {
+        final home = env['HOME'];
+        if (home != null && home.isNotEmpty) {
+          baseDir = p.join(home, 'Library', 'Application Support', 'ZeroBound');
+        }
+      } else if (Platform.isWindows) {
+        final appData = env['APPDATA'] ?? env['LOCALAPPDATA'];
+        if (appData != null && appData.isNotEmpty) {
+          baseDir = p.join(appData, 'ZeroBound');
+        }
+      } else {
+        final home = env['HOME'];
+        if (home != null && home.isNotEmpty) {
+          baseDir = p.join(home, '.config', 'zerobound');
+        }
+      }
+      if (baseDir == null || baseDir.isEmpty) return null;
+      return File(p.join(baseDir, 'viewer_prefs.json'));
+    } on Object {
+      return null;
+    }
+  }
+
+  static ViewerPrefs loadSync() {
+    try {
+      final file = _prefsFile();
+      if (file == null || !file.existsSync()) return const ViewerPrefs();
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is Map<String, Object?>) {
+        return fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return fromJson(
+          decoded.map<String, Object?>(
+            (Object? k, Object? v) => MapEntry<String, Object?>(k.toString(), v),
+          ),
+        );
+      }
+    } on Object {
+      // Fall back cleanly to defaults if file is missing or unreadable.
+    }
+    return const ViewerPrefs();
+  }
+
+  void saveSync() {
+    try {
+      final file = _prefsFile();
+      if (file == null) return;
+      final dir = Directory(file.parent.path);
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      final tmp = File('${file.path}.tmp.${DateTime.now().microsecondsSinceEpoch}');
+      tmp.writeAsStringSync(jsonEncode(toJson()), flush: true);
+      if (file.existsSync()) {
+        try {
+          file.deleteSync();
+        } on Object {
+          // On POSIX rename atomically replaces; Windows benefits from deleting target first.
+        }
+      }
+      tmp.renameSync(file.path);
+    } on Object {
+      // Non-fatal in read-only sandboxes or widget tests.
+    }
+  }
+}

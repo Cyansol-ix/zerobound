@@ -97,9 +97,11 @@ typedef _OpenMenuNative = ffi.Int32 Function(
   ffi.Int32,
   ffi.Int32,
   ffi.Int32,
+  ffi.Int32,
 );
 typedef _OpenMenuDart = int Function(
   ffi.Pointer<ffi.Void>,
+  int,
   int,
   int,
   int,
@@ -455,6 +457,7 @@ class WinNativeViewer {
     required bool isFullscreen,
     required bool autoHideTopBar,
     required bool statsHudVisible,
+    required bool followHostResolution,
   }) {
     if (_disposed || _handle == ffi.nullptr) return 0;
     return _openMenuFn(
@@ -470,6 +473,7 @@ class WinNativeViewer {
       isFullscreen ? 1 : 0,
       autoHideTopBar ? 1 : 0,
       statsHudVisible ? 1 : 0,
+      followHostResolution ? 1 : 0,
     );
   }
 

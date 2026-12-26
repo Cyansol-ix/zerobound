@@ -114,7 +114,7 @@ async fn handle_live_client(
     let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(scr_w));
     let target_max_height = Arc::new(std::sync::atomic::AtomicU32::new(scr_h));
     let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(120));
-    let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(78));
+    let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(85));
     let super_screen_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let force_idr = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let cfg_w = Arc::clone(&target_max_width);
@@ -1216,13 +1216,13 @@ mod platform {
 
     fn quality_to_bitrate_bps(q: u32) -> u32 {
         if q >= 90 {
-            36_000_000
+            55_000_000
         } else if q >= 80 {
-            24_000_000
+            38_000_000
         } else if q >= 65 {
-            14_000_000
+            24_000_000
         } else {
-            7_000_000
+            14_000_000
         }
     }
 

@@ -43,7 +43,7 @@ class _ViewerLaunchArgs {
         width: int.tryParse(env['ZB_VIEWER_WIDTH'] ?? '') ?? 1920,
         height: int.tryParse(env['ZB_VIEWER_HEIGHT'] ?? '') ?? 1080,
         fps: int.tryParse(env['ZB_VIEWER_FPS'] ?? '') ?? 120,
-        quality: int.tryParse(env['ZB_VIEWER_QUALITY'] ?? '') ?? 78,
+        quality: int.tryParse(env['ZB_VIEWER_QUALITY'] ?? '') ?? 85,
         fillViewport: env['ZB_VIEWER_FILL'] == '1',
       );
     }
@@ -132,9 +132,9 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // SessionController automatically loads persisted ViewerPrefs from disk so every new
+    // remote window retains the user's saved resolution, FPS, quality, Super Screen & HUD!
     _controller = SessionController();
-    _controller.setJpegQuality(widget.launchArgs.quality);
-    _controller.setFillViewport(widget.launchArgs.fillViewport);
     unawaited(_startSession());
   }
 
@@ -144,9 +144,6 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
       hostId: 'viewer-${a.host}',
       targetAddr: a.host,
       port: a.port,
-      width: a.width,
-      height: a.height,
-      fps: a.fps,
     );
     await _controller.connectToHost(config: cfg, pinCode: a.pin);
     if (mounted) {
@@ -295,6 +292,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _controller.reloadPersistedPrefs();
       unawaited(_controller.refreshMacPermissions());
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||

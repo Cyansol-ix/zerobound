@@ -95,8 +95,8 @@ final class MacLiveHost: NSObject {
             var one: Int32 = 1
             setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            // Keep send buffer compact (512 KB) + DSCP EF (0xB8) to prevent Wi-Fi TCP bufferbloat
-            var sndBuf: Int32 = 512 * 1024
+            // Generous 2 MB send buffer + DSCP EF (0xB8) prevents burst stalling at 2K@100fps High Profile
+            var sndBuf: Int32 = 2 * 1024 * 1024
             setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
             var tos: Int32 = 0xB8
             setsockopt(clientFd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
@@ -122,11 +122,218 @@ final class MacLiveHost: NSObject {
     }
 }
 
+/// Bit-exact H.264 Annex-E SPS VUI injector: VideoToolbox High/Main/Baseline SPS omits
+/// `bitstream_restriction_flag` (`vui = 0`), causing Windows MediaFoundation `CLSID_CMSH264DecoderMFT`
+/// to buffer 4+ frames in its DPB reorder queue (stutter + lag!). Injecting explicit BT.709 Studio
+/// Range VUI + `max_num_reorder_frames = 0` + `max_dec_frame_buffering = max(1, max_num_ref_frames)`
+/// unlocks razor-sharp High Profile (CABAC + 8x8 DCT) with true 0-frame decoder latency!
+private enum H264SpsLowLatencyPatcher {
+    private final class BitReader {
+        let bytes: [UInt8]
+        var bitOffset: Int = 0
+        var overflow: Bool = false
+
+        init(_ bytes: [UInt8]) { self.bytes = bytes }
+
+        func readBits(_ count: Int) -> UInt32 {
+            var val: UInt32 = 0
+            for _ in 0..<count {
+                let byteIdx = bitOffset >> 3
+                if byteIdx >= bytes.count {
+                    overflow = true
+                    return 0
+                }
+                let shift = 7 - (bitOffset & 7)
+                val = (val << 1) | UInt32((bytes[byteIdx] >> shift) & 1)
+                bitOffset += 1
+            }
+            return val
+        }
+
+        func readUE() -> UInt32 {
+            var zeros = 0
+            while !overflow && readBits(1) == 0 {
+                zeros += 1
+                if zeros > 31 { overflow = true; return 0 }
+            }
+            if overflow || zeros == 0 { return 0 }
+            return ((1 << zeros) - 1) + readBits(zeros)
+        }
+
+        func readSE() -> Int32 {
+            let v = readUE()
+            return (v & 1) != 0 ? Int32((v + 1) >> 1) : -Int32(v >> 1)
+        }
+    }
+
+    private final class BitWriter {
+        var bits: [UInt8] = []
+
+        func appendBit(_ b: UInt8) { bits.append(b & 1) }
+
+        func appendBits(_ val: UInt32, count: Int) {
+            for i in stride(from: count - 1, through: 0, by: -1) {
+                bits.append(UInt8((val >> i) & 1))
+            }
+        }
+
+        func appendUE(_ val: UInt32) {
+            let v = val &+ 1
+            let bitLen = 32 - v.leadingZeroBitCount
+            for _ in 0..<(bitLen - 1) { bits.append(0) }
+            appendBits(v, count: bitLen)
+        }
+
+        func finishRbsp() -> [UInt8] {
+            bits.append(1) // rbsp_stop_one_bit
+            while (bits.count & 7) != 0 { bits.append(0) }
+            var out = [UInt8](repeating: 0, count: bits.count >> 3)
+            for i in 0..<out.count {
+                var b: UInt8 = 0
+                for j in 0..<8 {
+                    b = (b << 1) | bits[(i << 3) + j]
+                }
+                out[i] = b
+            }
+            return out
+        }
+    }
+
+    static func patchSps(_ nal: Data) -> Data {
+        guard nal.count >= 5, (nal[0] & 0x1F) == 7 else { return nal }
+        // 1. Unescape emulation-prevention 0x00 0x00 0x03 bytes from RBSP
+        var rbsp: [UInt8] = []
+        rbsp.reserveCapacity(nal.count)
+        let raw = [UInt8](nal)
+        var i = 1
+        while i < raw.count {
+            if i + 2 < raw.count && raw[i] == 0 && raw[i + 1] == 0 && raw[i + 2] == 3 {
+                rbsp.append(0)
+                rbsp.append(0)
+                i += 3
+            } else {
+                rbsp.append(raw[i])
+                i += 1
+            }
+        }
+
+        // 2. Parse SPS fields up to `vui_parameters_present_flag`
+        let r = BitReader(rbsp)
+        let profileIdc = r.readBits(8)
+        _ = r.readBits(8) // constraint_set_flags
+        _ = r.readBits(8) // level_idc
+        _ = r.readUE()    // seq_parameter_set_id
+
+        let highProfiles: Set<UInt32> = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134]
+        if highProfiles.contains(profileIdc) {
+            let chromaFormatIdc = r.readUE()
+            if chromaFormatIdc == 3 { _ = r.readBits(1) }
+            _ = r.readUE() // bit_depth_luma_minus8
+            _ = r.readUE() // bit_depth_chroma_minus8
+            _ = r.readBits(1) // qpprime_y_zero_transform_bypass_flag
+            if r.readBits(1) == 1 { // seq_scaling_matrix_present_flag
+                let count = (chromaFormatIdc == 3) ? 12 : 8
+                for idx in 0..<count {
+                    if r.readBits(1) == 1 {
+                        let size = (idx < 6) ? 16 : 64
+                        var lastScale: Int32 = 8
+                        var nextScale: Int32 = 8
+                        for _ in 0..<size {
+                            if nextScale != 0 {
+                                nextScale = (lastScale + r.readSE() + 256) % 256
+                            }
+                            lastScale = (nextScale == 0) ? lastScale : nextScale
+                        }
+                    }
+                }
+            }
+        }
+
+        _ = r.readUE() // log2_max_frame_num_minus4
+        let pocType = r.readUE()
+        if pocType == 0 {
+            _ = r.readUE()
+        } else if pocType == 1 {
+            _ = r.readBits(1)
+            _ = r.readSE()
+            _ = r.readSE()
+            let cycleLen = r.readUE()
+            for _ in 0..<min(cycleLen, 256) { _ = r.readSE() }
+        }
+        let maxNumRefFrames = r.readUE()
+        _ = r.readBits(1) // gaps_in_frame_num_value_allowed_flag
+        _ = r.readUE()    // pic_width_in_mbs_minus1
+        _ = r.readUE()    // pic_height_in_map_units_minus1
+        if r.readBits(1) == 0 { // frame_mbs_only_flag
+            _ = r.readBits(1)   // mb_adaptive_frame_field_flag
+        }
+        _ = r.readBits(1) // direct_8x8_inference_flag
+        if r.readBits(1) == 1 { // frame_cropping_flag
+            _ = r.readUE(); _ = r.readUE(); _ = r.readUE(); _ = r.readUE()
+        }
+
+        let vuiBitPos = r.bitOffset
+        guard !r.overflow, vuiBitPos > 24, vuiBitPos <= rbsp.count * 8 else {
+            return nal
+        }
+
+        // 3. Copy exact pre-VUI bits verbatim and append low-latency BT.709 Studio VUI
+        let w = BitWriter()
+        w.bits.reserveCapacity(vuiBitPos + 128)
+        for bIdx in 0..<vuiBitPos {
+            let bit = (rbsp[bIdx >> 3] >> (7 - (bIdx & 7))) & 1
+            w.appendBit(bit)
+        }
+        w.appendBit(1)           // vui_parameters_present_flag = 1
+        w.appendBit(0)           // aspect_ratio_info_present_flag = 0
+        w.appendBit(0)           // overscan_info_present_flag = 0
+        w.appendBit(1)           // video_signal_type_present_flag = 1
+        w.appendBits(5, count: 3)// video_format = 5 (Unspecified)
+        w.appendBit(0)           // video_full_range_flag = 0 (Studio 16..235)
+        w.appendBit(1)           // colour_description_present_flag = 1
+        w.appendBits(1, count: 8)// colour_primaries = 1 (BT.709)
+        w.appendBits(1, count: 8)// transfer_characteristics = 1 (BT.709)
+        w.appendBits(1, count: 8)// matrix_coefficients = 1 (BT.709)
+        w.appendBit(0)           // chroma_loc_info_present_flag = 0
+        w.appendBit(0)           // timing_info_present_flag = 0
+        w.appendBit(0)           // nal_hrd_parameters_present_flag = 0
+        w.appendBit(0)           // vcl_hrd_parameters_present_flag = 0
+        w.appendBit(0)           // pic_struct_present_flag = 0
+        w.appendBit(1)           // bitstream_restriction_flag = 1
+        w.appendBit(1)           // motion_vectors_over_pic_boundaries_flag = 1
+        w.appendUE(0)            // max_bytes_per_pic_denom = 0
+        w.appendUE(0)            // max_bits_per_mb_denom = 0
+        w.appendUE(16)           // log2_max_mv_length_horizontal = 16
+        w.appendUE(16)           // log2_max_mv_length_vertical = 16
+        w.appendUE(0)            // max_num_reorder_frames = 0 (ZERO DPB reorder latency!)
+        w.appendUE(max(1, maxNumRefFrames)) // max_dec_frame_buffering >= max_num_ref_frames
+
+        let newRbsp = w.finishRbsp()
+        // 4. Re-apply emulation-prevention 0x00 0x00 0x03 escaping
+        var escaped: [UInt8] = [raw[0]]
+        escaped.reserveCapacity(newRbsp.count + 4)
+        var zeroRun = 0
+        for b in newRbsp {
+            if zeroRun >= 2 && b <= 3 {
+                escaped.append(3)
+                zeroRun = 0
+            }
+            escaped.append(b)
+            zeroRun = (b == 0) ? (zeroRun + 1) : 0
+        }
+        return Data(escaped)
+    }
+}
+
 @available(macOS 12.3, *)
 private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let fd: Int32
     private let onClosed: (MacLiveSession) -> Void
     private let sendLock = NSLock()
+    private let txQueueLock = NSLock()
+    private let netSendQueue = DispatchQueue(label: "com.zerobound.livehost.netsend", qos: .userInteractive)
+    private var pendingFrames: [(frameType: UInt8, payload: Data, isKey: Bool)] = []
+    private var netSendScheduled = false
     private let vtLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
@@ -161,7 +368,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayHeight: Int = 1080
     private var targetMaxWidth: Int = 1920
     private var targetFps: Int = 120
-    private var qualityPct: Int = 78
+    private var qualityPct: Int = 85
     private var closed = false
     private let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -169,6 +376,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastX: CGFloat = 0
     private var lastY: CGFloat = 0
     private var hasSentFirstMove = false
+    private var lastMoveEventTime: CFAbsoluteTime = 0
     private var leftDown = false
     private var rightDown = false
     private var middleDown = false
@@ -328,11 +536,18 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func targetBitrateBps() -> Int {
-        // Balanced low-latency LAN bitrates (6..32 Mbps) prevent Wi-Fi micro-burst bufferbloat.
-        if qualityPct >= 90 { return 32_000_000 }
-        if qualityPct >= 80 { return 20_000_000 }
-        if qualityPct >= 65 { return 12_000_000 }
-        return 6_000_000
+        // High-clarity LAN bitrates sized for 2K/4K @ 100-120fps High Profile text sharpness.
+        if qualityPct >= 90 { return 55_000_000 }
+        if qualityPct >= 80 { return 38_000_000 }
+        if qualityPct >= 65 { return 24_000_000 }
+        return 14_000_000
+    }
+
+    private func targetVtQuality() -> Double {
+        if qualityPct >= 90 { return 0.93 }
+        if qualityPct >= 80 { return 0.86 }
+        if qualityPct >= 65 { return 0.78 }
+        return 0.66
     }
 
     private func buildStreamConfig(display: SCDisplay, maxW: Int, fps: Int) -> SCStreamConfiguration {
@@ -344,8 +559,13 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.width = capW & ~1
         cfg.height = capH & ~1
         cfg.pixelFormat = useH264 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        if #available(macOS 14.0, *) {
+            cfg.captureResolution = .best
+        }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(fps, 144))))
-        cfg.queueDepth = 2
+        cfg.queueDepth = 4
         cfg.showsCursor = true
         return cfg
     }
@@ -434,7 +654,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         vtLock.lock()
         if let vt = vtSession {
             VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 10) as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 30) as CFNumber)
         }
         forceNextKeyFrame = true
         vtLock.unlock()
@@ -444,8 +664,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         vtLock.lock()
         defer { vtLock.unlock() }
         if let vt = vtSession {
-            let bps = targetBitrateBps() as CFNumber
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps)
+            let bps = targetBitrateBps()
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: targetVtQuality() as CFNumber)
+            let limitBytesPerSec = max(1_000_000, (bps / 8) * 5 / 2)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [limitBytesPerSec, 1] as CFArray)
             forceNextKeyFrame = true
         }
     }
@@ -483,21 +706,21 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
-        // CRITICAL: Baseline Profile emits `profile_idc=66, poc_type=2`, guaranteeing ZERO reorder
-        // frame buffering (0 ms decoder queue delay) in Windows MediaFoundation H.264 Decoder MFT!
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        // High Profile (CABAC + 8x8 DCT) keeps small macOS UI text razor-sharp; our SPS VUI
+        // patcher injects `max_num_reorder_frames = 0` so Windows D3D11VA has 0-frame delay!
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         streamLock.lock()
         let curFps = targetFps
         streamLock.unlock()
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 10) as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 30) as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         let bps = targetBitrateBps()
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: targetVtQuality() as CFNumber)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        let limitBytesPerSec = max(500_000, (bps / 8) * 3 / 2)
+        let limitBytesPerSec = max(1_000_000, (bps / 8) * 5 / 2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [limitBytesPerSec, 1] as CFArray)
         VTCompressionSessionPrepareToEncodeFrames(vt)
 
@@ -591,8 +814,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr,
                 parameterSetSizeOut: &spsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
             ) == noErr, let sps = spsPtr, spsSize > 0 {
+                let rawSps = Data(bytes: sps, count: spsSize)
+                let patchedSps = H264SpsLowLatencyPatcher.patchSps(rawSps)
                 annexB.append(contentsOf: startCode)
-                annexB.append(sps, count: spsSize)
+                annexB.append(patchedSps)
             }
             if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                 fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr,
@@ -622,27 +847,75 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         guard !annexB.isEmpty, annexB.count <= 8 * 1024 * 1024 else { return }
-        sendVideoFrame(frameType: 0x02, payload: annexB)
+        enqueueVideoFrame(frameType: 0x02, payload: annexB, isKey: isKeyFrame)
     }
 
     private func sendVideoFrame(frameType: UInt8, payload: Data) {
-        let tsUs = UInt64(max(0, (CFAbsoluteTimeGetCurrent() - startTime) * 1_000_000.0))
-        var lenLe = UInt32(payload.count).littleEndian
-        var tsLe = tsUs.littleEndian
-        var hdr = [UInt8](repeating: 0, count: 13)
-        hdr[0] = frameType
-        withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(1..<5, with: $0) }
-        withUnsafeBytes(of: &tsLe) { hdr.replaceSubrange(5..<13, with: $0) }
+        enqueueVideoFrame(frameType: frameType, payload: payload, isKey: true)
+    }
 
-        sendLock.lock()
-        let ok1 = writeAllRaw(&hdr, count: 13)
-        let ok2 = ok1 && payload.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return false }
-            return writeAllRaw(base, count: payload.count)
+    /// Decouples TCP socket writes from VideoToolbox / ScreenCaptureKit callback threads so
+    /// transient Wi-Fi jitter NEVER backpressures SCStream or stalls 100Hz capture!
+    private func enqueueVideoFrame(frameType: UInt8, payload: Data, isKey: Bool) {
+        txQueueLock.lock()
+        if isKey {
+            // Fresh IDR supersedes any stale queued frames immediately.
+            pendingFrames.removeAll(keepingCapacity: true)
+            pendingFrames.append((frameType, payload, true))
+        } else if pendingFrames.count >= 3 {
+            // Wi-Fi momentarily congested: drop stale P-frames and request immediate IDR instead
+            // of building rubber-band latency or corrupting DPB!
+            pendingFrames.removeAll(keepingCapacity: true)
+            vtLock.lock()
+            forceNextKeyFrame = true
+            vtLock.unlock()
+            txQueueLock.unlock()
+            return
+        } else {
+            pendingFrames.append((frameType, payload, false))
         }
-        sendLock.unlock()
-        if !ok2 {
-            closeSession()
+        let shouldSchedule = !netSendScheduled
+        if shouldSchedule { netSendScheduled = true }
+        txQueueLock.unlock()
+
+        if shouldSchedule {
+            netSendQueue.async { [weak self] in
+                self?.drainNetSendQueue()
+            }
+        }
+    }
+
+    private func drainNetSendQueue() {
+        while true {
+            txQueueLock.lock()
+            if pendingFrames.isEmpty || isSessionClosed() {
+                pendingFrames.removeAll(keepingCapacity: false)
+                netSendScheduled = false
+                txQueueLock.unlock()
+                return
+            }
+            let item = pendingFrames.removeFirst()
+            txQueueLock.unlock()
+
+            let tsUs = UInt64(max(0, (CFAbsoluteTimeGetCurrent() - startTime) * 1_000_000.0))
+            var lenLe = UInt32(item.payload.count).littleEndian
+            var tsLe = tsUs.littleEndian
+            var hdr = [UInt8](repeating: 0, count: 13)
+            hdr[0] = item.frameType
+            withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(1..<5, with: $0) }
+            withUnsafeBytes(of: &tsLe) { hdr.replaceSubrange(5..<13, with: $0) }
+
+            sendLock.lock()
+            let ok1 = writeAllRaw(&hdr, count: 13)
+            let ok2 = ok1 && item.payload.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return false }
+                return writeAllRaw(base, count: item.payload.count)
+            }
+            sendLock.unlock()
+            if !ok2 {
+                closeSession()
+                return
+            }
         }
     }
 
@@ -653,10 +926,18 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Wakes macOS HID & cursor presentation state (equivalent to physically touching the Mac
     /// mouse) so remote mouse clicks & movement work immediately upon connecting without ever
     /// calling CGWarpMouseCursorPosition (which triggers HID suppression & fails to unhide).
+    private func unhideMacCursorOnMain() {
+        DispatchQueue.main.async {
+            NSCursor.setHiddenUntilMouseMoves(false)
+            NSCursor.unhide()
+            NSCursor.arrow.set()
+        }
+    }
+
     private func wakeMacHidSystem(force: Bool) {
         let now = CFAbsoluteTimeGetCurrent()
         inputStateLock.lock()
-        if !force && (now - lastHidWakeTime) < 10.0 {
+        if !force && (now - lastHidWakeTime) < 8.0 {
             inputStateLock.unlock()
             return
         }
@@ -682,6 +963,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let lx = lastX
             let ly = lastY
             inputStateLock.unlock()
+            unhideMacCursorOnMain()
+            let localPt = CGPoint(x: lx - displayBounds.origin.x, y: ly - displayBounds.origin.y)
+            CGDisplayMoveCursorToPoint(CGMainDisplayID(), localPt)
             let pt1 = CGPoint(x: min(displayBounds.maxX - 1, lx + 1), y: ly)
             let pt0 = CGPoint(x: lx, y: ly)
             if let ev1 = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt1, mouseButton: .left) {
@@ -715,13 +999,25 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let y = displayBounds.origin.y + normY * displayBounds.height
             var dx = Int64((x - lastX).rounded())
             let dy = Int64((y - lastY).rounded())
-            if !hasSentFirstMove && dx == 0 && dy == 0 {
+            let firstMove = !hasSentFirstMove
+            if firstMove && dx == 0 && dy == 0 {
                 dx = 1
             }
             hasSentFirstMove = true
             lastX = x
             lastY = y
+            lastMoveEventTime = CFAbsoluteTimeGetCurrent()
             let pt = CGPoint(x: x, y: y)
+            if firstMove {
+                // Force Mac mini WindowServer hardware cursor sprite to appear on first remote move
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                CGDisplayShowCursor(CGMainDisplayID())
+                CGDisplayMoveCursorToPoint(
+                    CGMainDisplayID(),
+                    CGPoint(x: x - displayBounds.origin.x, y: y - displayBounds.origin.y)
+                )
+                unhideMacCursorOnMain()
+            }
             let evType: CGEventType
             let btn: CGMouseButton
             if leftDown {
@@ -748,6 +1044,20 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let pt = CGPoint(x: lastX, y: lastY)
             let pressed = (b != 0)
             let now = CFAbsoluteTimeGetCurrent()
+            // Always ensure WindowServer's hit-testing coordinate cache matches `pt` immediately
+            // before a click (fixes clicks ignored when no prior physical mouse move occurred!).
+            if pressed && (now - lastMoveEventTime) > 0.015 {
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                CGDisplayShowCursor(CGMainDisplayID())
+                unhideMacCursorOnMain()
+                if let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                    mv.setIntegerValueField(.mouseEventDeltaX, value: 0)
+                    mv.setIntegerValueField(.mouseEventDeltaY, value: 0)
+                    mv.flags = activeModifiers
+                    mv.post(tap: tap)
+                }
+                lastMoveEventTime = now
+            }
             if a == 0 && pressed {
                 if now - lastClickTime <= 0.45 {
                     clickCount = min(clickCount + 1, 3)
@@ -769,8 +1079,6 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             default:
                 (evType, btn) = (pressed ? .otherMouseDown : .otherMouseUp, .center)
             }
-            // Do NOT warp cursor immediately before posting mouseDown/mouseUp; `eventSource`
-            // already carries the exact target coordinates and zero suppression interval.
             if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(a))
@@ -963,6 +1271,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.unlock()
 
         releaseHeldInputs()
+        txQueueLock.lock()
+        pendingFrames.removeAll(keepingCapacity: false)
+        txQueueLock.unlock()
         scToStop?.stopCapture { _ in }
         vtLock.lock()
         if let vt = vtSession {
