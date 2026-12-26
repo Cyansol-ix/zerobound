@@ -35,6 +35,13 @@ final class MacLiveHost: NSObject {
     private var activeSessions: [ObjectIdentifier: MacLiveSession] = [:]
     private let displayLock = NSLock()
     private var cachedMainDisplay: SCDisplay?
+    private let workspaceLock = NSLock()
+    private var cachedFrontmostPid: pid_t = 0
+    private var cachedDockPid: pid_t = 0
+    private var cachedFinderPid: pid_t = 0
+    private var cachedVisibleRectCG: CGRect = .zero
+    private var workspaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var listenFd: Int32 = -1
     private var started = false
 
@@ -44,9 +51,73 @@ final class MacLiveHost: NSObject {
         }
         guard !started else { return }
         started = true
+        refreshWorkspaceMetadataOnMain()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                self?.setFrontmostPid(app.processIdentifier)
+            } else {
+                self?.refreshWorkspaceMetadataOnMain()
+            }
+        }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshWorkspaceMetadataOnMain()
+        }
         listenQueue.async { [weak self] in
             self?.runAcceptLoop(port: port)
         }
+    }
+
+    fileprivate func refreshWorkspaceMetadataOnMain() {
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let dockPid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier ?? 0
+        let finderPid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.processIdentifier ?? 0
+        var visCG = CGRect.zero
+        if let mainScr = NSScreen.screens.first {
+            let full = mainScr.frame
+            let vis = mainScr.visibleFrame
+            // Convert AppKit bottom-left visibleFrame to CoreGraphics top-left display coords
+            visCG = CGRect(
+                x: vis.origin.x - full.origin.x,
+                y: full.maxY - vis.maxY,
+                width: vis.width,
+                height: vis.height
+            )
+        }
+        workspaceLock.lock()
+        if frontPid > 0 { cachedFrontmostPid = frontPid }
+        if dockPid > 0 { cachedDockPid = dockPid }
+        if finderPid > 0 { cachedFinderPid = finderPid }
+        if visCG.width > 1 && visCG.height > 1 { cachedVisibleRectCG = visCG }
+        workspaceLock.unlock()
+    }
+
+    fileprivate func setFrontmostPid(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        workspaceLock.lock()
+        cachedFrontmostPid = pid
+        workspaceLock.unlock()
+    }
+
+    fileprivate func getFrontmostPid() -> pid_t {
+        workspaceLock.lock()
+        let v = cachedFrontmostPid
+        workspaceLock.unlock()
+        return v
+    }
+
+    fileprivate func getWorkspaceFallbackTargets() -> (dockPid: pid_t, finderPid: pid_t, visibleRectCG: CGRect) {
+        workspaceLock.lock()
+        let res = (cachedDockPid, cachedFinderPid, cachedVisibleRectCG)
+        workspaceLock.unlock()
+        return res
     }
 
     fileprivate func getCachedDisplay() -> SCDisplay? {
@@ -401,31 +472,57 @@ private enum MacInputBridge {
         return false
     }
 
-    /// Front-to-back window hit-test at global CG display coordinate `pt`.
-    static func hitTestWindow(at pt: CGPoint) -> HitWindow? {
-        guard let list = CGWindowListCopyWindowInfo(
+    /// Front-to-back window hit-test at global CG display coordinate `pt`, with Dock & Desktop fallbacks.
+    static func hitTestWindow(at pt: CGPoint, displayBounds: CGRect) -> HitWindow? {
+        let fb = MacLiveHost.shared.getWorkspaceFallbackTargets()
+        if let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return nil
-        }
-        for info in list {
-            let alpha = info[kCGWindowAlpha as String] as? Double ?? 0.0
-            if alpha <= 0.01 { continue }
-            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  rect.width > 1.0, rect.height > 1.0,
-                  rect.contains(pt) else {
-                continue
+        ) as? [[String: Any]] {
+            for info in list {
+                let alpha = info[kCGWindowAlpha as String] as? Double ?? 0.0
+                if alpha <= 0.01 { continue }
+                guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                      let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                      rect.width > 1.0, rect.height > 1.0,
+                      rect.contains(pt) else {
+                    continue
+                }
+                let pid = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
+                if pid <= 0 { continue }
+                let layer = info[kCGWindowLayer as String] as? Int ?? 0
+                let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+                let name = info[kCGWindowName as String] as? String ?? ""
+                // Ignore Window Server cursor/compositor overlays above popup menus (layer > 105)
+                if owner == "Window Server" && layer > 105 { continue }
+                // Ignore the Dock's full-screen transparent hit-pass layer (layer 20 covering entire display)
+                if layer == 20 &&
+                    ((fb.dockPid > 0 && pid == fb.dockPid) || name == "Dock") &&
+                    rect.width >= displayBounds.width - 2.0 &&
+                    rect.height >= displayBounds.height - 2.0 {
+                    continue
+                }
+                let wid = info[kCGWindowNumber as String] as? CGWindowID ?? 0
+                return HitWindow(pid: pid, windowId: wid, layer: layer)
             }
-            let pid = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
-            if pid <= 0 { continue }
-            let layer = info[kCGWindowLayer as String] as? Int ?? 0
-            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
-            // Ignore transparent/overlay cursor/screensaver windows above popup menus (layer > 105)
-            if owner == "Window Server" && layer > 105 { continue }
-            let wid = info[kCGWindowNumber as String] as? CGWindowID ?? 0
-            return HitWindow(pid: pid, windowId: wid, layer: layer)
+        }
+        // Pass 2: point is on the Dock strip or bare Finder desktop
+        let inDockStrip: Bool = {
+            if fb.visibleRectCG.width > 1 && fb.visibleRectCG.height > 1 {
+                let inMenuBar = pt.y < fb.visibleRectCG.minY
+                return !inMenuBar && !fb.visibleRectCG.contains(pt)
+            }
+            return pt.y >= (displayBounds.maxY - 76.0)
+        }()
+        if inDockStrip && fb.dockPid > 0 {
+            return HitWindow(pid: fb.dockPid, windowId: 0, layer: 20)
+        }
+        if fb.finderPid > 0 {
+            return HitWindow(pid: fb.finderPid, windowId: 0, layer: -1)
+        }
+        let frontPid = MacLiveHost.shared.getFrontmostPid()
+        if frontPid > 0 {
+            return HitWindow(pid: frontPid, windowId: 0, layer: 0)
         }
         return nil
     }
@@ -537,8 +634,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var hidConnect: io_connect_t = 0
 
     // Self-verifying event-tap resilience (detects active kCGSessionEventTap filters / auto-hidden
-    // cursor states that swallow .cghidEventTap events and switches to direct annotated delivery!)
-    private var directAnnotatedMode = false
+    // cursor states that swallow .cghidEventTap events and switches to direct CGEventPostToPid!)
+    private var directPidMode = false
+    private var directModeFromHiddenTap = false
     private var directModeEnteredTime: CFAbsoluteTime = 0
     private var pendingVerifyOrigin: CGPoint? = nil
     private var pendingVerifyTime: CFAbsoluteTime = 0
@@ -631,8 +729,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        // 2. Wake macOS HID/cursor session immediately so remote mouse works from frame 0
-        //    without needing to physically touch the Mac's mouse first!
+        // 2. Wake macOS HID/cursor session immediately and refresh Dock/Finder/frontmost PIDs
+        DispatchQueue.main.async {
+            MacLiveHost.shared.refreshWorkspaceMetadataOnMain()
+        }
         wakeMacHidSystem(force: true)
 
         // 3. Start GPU ScreenCaptureKit stream using cached SCDisplay whenever available.
@@ -1140,11 +1240,18 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let lx = lastX
             let ly = lastY
             let bounds = displayBounds
-            if hidConnect != 0 {
+            let cursorHidden = !MacInputBridge.isCursorVisible()
+            cachedHasSessionTap = MacInputBridge.hasActiveExternalSessionMouseTap()
+            lastTapListCheckTime = now
+            // Only nudge IOHIDSystem when cursor is actually hidden without an active session KVM tap,
+            // avoiding async HID cursor-offset races against the very first remote MOUSE_ABS packet.
+            if cursorHidden && !cachedHasSessionTap && hidConnect != 0 {
                 MacInputBridge.postHidRelativeWake(conn: hidConnect, at: CGPoint(x: lx, y: ly))
             }
             inputStateLock.unlock()
-            unhideMacCursorOnMain()
+            if cursorHidden {
+                unhideMacCursorOnMain()
+            }
             let localPt = CGPoint(x: lx - bounds.origin.x, y: ly - bounds.origin.y)
             CGDisplayMoveCursorToPoint(CGMainDisplayID(), localPt)
             let pt1 = CGPoint(x: min(bounds.maxX - 1, lx + 1), y: ly)
@@ -1195,7 +1302,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
            hypot(pt.x - cachedHitPos.x, pt.y - cachedHitPos.y) < 24.0 {
             return cached
         }
-        let hit = MacInputBridge.hitTestWindow(at: pt)
+        let hit = MacInputBridge.hitTestWindow(at: pt, displayBounds: displayBounds)
         cachedHitWindow = hit
         cachedHitTime = now
         cachedHitPos = pt
@@ -1206,15 +1313,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private func annotateEvent(_ ev: CGEvent, hit: MacInputBridge.HitWindow?) {
         guard let h = hit else { return }
         ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(h.pid))
-        ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(h.windowId))
-        ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(h.windowId))
+        if h.windowId != 0 {
+            ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(h.windowId))
+            ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(h.windowId))
+        }
     }
 
     /// Must be called with `inputStateLock` held.
     /// Continuously detects BOTH macOS cursor auto-hide (`CGCursorIsVisible() == 0`) AND active
     /// external `kCGSessionEventTap` mouse filters (e.g. software KVMs / cursor-hiders) that swallow
-    /// `.cghidEventTap` events mid-session, switching cleanly to direct annotated delivery so mouse
-    /// control NEVER stops working after cursor auto-hide!
+    /// `.cghidEventTap` events mid-session, switching cleanly to direct `CGEventPostToPid` delivery
+    /// (verified on macOS 27 to deliver directly past active `kCGSessionEventTap` filters)!
     private func evaluateTapAndCursorHealth(targetPt: CGPoint, now: CFAbsoluteTime, isPress: Bool) {
         if (now - lastTapListCheckTime) >= 1.0 {
             cachedHasSessionTap = MacInputBridge.hasActiveExternalSessionMouseTap()
@@ -1223,20 +1332,35 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let anyButtonDown = leftDown || rightDown || middleDown
         let cursorVisible = MacInputBridge.isCursorVisible()
-        if !cursorVisible && !anyButtonDown && (now - lastCursorWakeTime) >= 0.25 {
+        if !cursorVisible && !anyButtonDown && (now - lastCursorWakeTime) >= 0.50 {
             lastCursorWakeTime = now
             CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
             CGDisplayShowCursor(CGMainDisplayID())
             unhideMacCursorOnMain()
-            if hidConnect != 0 {
+            // Only send IOHIDSystem relative wake when no external session KVM tap is holding the cursor
+            if !cachedHasSessionTap && hidConnect != 0 {
                 MacInputBridge.postHidRelativeWake(conn: hidConnect, at: targetPt)
             }
         }
 
-        // Self-verifying check: did our previous `.cghidEventTap` moves actually progress the OS
-        // cursor away from `pendingVerifyOrigin`? Compares against origin (NOT a stale intermediate
-        // target) so fast healthy mouse sweeps never false-trigger direct mode!
-        if !directAnnotatedMode {
+        // Exact signature verified live on macOS 27: when an external kCGSessionEventTap filter
+        // (e.g. Oink KVM) hides the Mac cursor (`CGCursorIsVisible() == 0`), it swallows 100% of
+        // `.cghidEventTap` events even though `CGEventGetLocation` still advances. Switch to
+        // direct `CGEventPostToPid` immediately (0 ms) and stay in it while cursor remains hidden!
+        if !cursorVisible && cachedHasSessionTap {
+            if !directPidMode {
+                directPidMode = true
+                directModeFromHiddenTap = true
+                directModeEnteredTime = now
+                consecutiveSwallowedCount = 0
+                pendingVerifyOrigin = nil
+            }
+            return
+        }
+
+        // Secondary self-verifying check: if `.cghidEventTap` failed to move the OS cursor away
+        // from `pendingVerifyOrigin` after the 10ms settle window, escalate to `directPidMode`.
+        if !directPidMode {
             let canCheck = (now - pendingVerifyTime) >= 0.010
             if let origin = pendingVerifyOrigin, canCheck {
                 if let actual = CGEvent(source: nil)?.location {
@@ -1245,9 +1369,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     pendingVerifyOrigin = nil
                     if actualMoved < 4.0 && requestedMoved >= 18.0 {
                         consecutiveSwallowedCount += 1
-                        let fastSwitch = !cursorVisible || cachedHasSessionTap
-                        if isPress || fastSwitch || consecutiveSwallowedCount >= 2 {
-                            directAnnotatedMode = true
+                        if isPress || !cursorVisible || consecutiveSwallowedCount >= 2 {
+                            directPidMode = true
+                            directModeFromHiddenTap = false
                             directModeEnteredTime = now
                             consecutiveSwallowedCount = 0
                             return
@@ -1259,22 +1383,22 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     pendingVerifyOrigin = nil
                 }
             }
-            // On button press after the move settle window (or if an external session tap is
-            // active and cursor is hidden), verify actual cursor landed near the click target.
-            if isPress && ((now - lastMoveEventTime) >= 0.010 || (cachedHasSessionTap && !cursorVisible)) {
+            if isPress && (now - lastMoveEventTime) >= 0.010 {
                 if let actual = CGEvent(source: nil)?.location,
                    hypot(actual.x - targetPt.x, actual.y - targetPt.y) >= 18.0 {
-                    directAnnotatedMode = true
+                    directPidMode = true
+                    directModeFromHiddenTap = false
                     directModeEnteredTime = now
                     consecutiveSwallowedCount = 0
                     pendingVerifyOrigin = nil
                     return
                 }
             }
-        } else if !anyButtonDown && !isPress && (now - directModeEnteredTime) >= 3.0 &&
-                  (cursorVisible || !cachedHasSessionTap) {
-            // Periodically test whether `.cghidEventTap` is healthy again once no buttons are held.
-            directAnnotatedMode = false
+        } else if !anyButtonDown && !isPress && cursorVisible &&
+                  (directModeFromHiddenTap || (now - directModeEnteredTime) >= 3.0) {
+            // Cursor is visible again (and no buttons held): return cleanly to native `.cghidEventTap`!
+            directPidMode = false
+            directModeFromHiddenTap = false
             consecutiveSwallowedCount = 0
             pendingVerifyOrigin = nil
         }
@@ -1282,7 +1406,6 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func injectInput(kind: UInt8, a: Int32, b: Int32) {
         wakeMacHidSystem(force: false)
-        var pidToActivateOnMain: pid_t = 0
         inputStateLock.lock()
         let now = CFAbsoluteTimeGetCurrent()
         switch kind {
@@ -1307,14 +1430,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             evaluateTapAndCursorHealth(targetPt: pt, now: now, isPress: false)
 
             let anyButtonDown = leftDown || rightDown || middleDown
-            if (firstMove || idleWake) && !anyButtonDown && (now - lastCursorWakeTime) >= 0.25 {
+            if (firstMove || idleWake) && !anyButtonDown && !MacInputBridge.isCursorVisible() && (now - lastCursorWakeTime) >= 0.50 {
                 lastCursorWakeTime = now
                 CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
                 CGDisplayShowCursor(CGMainDisplayID())
                 unhideMacCursorOnMain()
-                if hidConnect != 0 {
-                    MacInputBridge.postHidRelativeWake(conn: hidConnect, at: pt)
-                }
             }
 
             let evType: CGEventType
@@ -1334,7 +1454,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             let dragNum: Int64? = anyButtonDown ? activeButtonEventNum : nil
 
-            if directAnnotatedMode {
+            if directPidMode {
                 CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
                 CGDisplayMoveCursorToPoint(
                     CGMainDisplayID(),
@@ -1347,7 +1467,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                     stampMouseEvent(ev, deltaX: dx, deltaY: dy, eventNum: dragNum)
                     annotateEvent(ev, hit: hit)
-                    ev.post(tap: .cgAnnotatedSessionEventTap)
+                    if let h = hit {
+                        ev.postToPid(h.pid)
+                    } else {
+                        ev.post(tap: .cghidEventTap)
+                    }
                 }
             } else {
                 let needOrigin = (pendingVerifyOrigin == nil)
@@ -1401,7 +1525,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 (evType, btn) = (pressed ? .otherMouseDown : .otherMouseUp, .center)
             }
 
-            if directAnnotatedMode {
+            if directPidMode {
                 CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
                 CGDisplayMoveCursorToPoint(
                     CGMainDisplayID(),
@@ -1420,14 +1544,44 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                         dragTargetWindow = nil
                     }
                 }
-                if pressed, let h = hit, h.layer == 0 {
-                    pidToActivateOnMain = h.pid
+                // Bring clicked background app to foreground BEFORE posting mouseDown so the
+                // target window is key/active when `CGEventPostToPid` delivers the click!
+                if pressed, let h = hit, h.layer == 0, h.pid != MacLiveHost.shared.getFrontmostPid() {
+                    let pid = h.pid
+                    inputStateLock.unlock()
+                    DispatchQueue.main.async {
+                        let activated: Bool
+                        if let app = NSRunningApplication(processIdentifier: pid) {
+                            if #available(macOS 14.0, *) {
+                                activated = app.activate(options: [])
+                            } else {
+                                activated = app.activate(options: [.activateIgnoringOtherApps])
+                            }
+                        } else {
+                            activated = false
+                        }
+                        if activated {
+                            MacLiveHost.shared.setFrontmostPid(pid)
+                        } else {
+                            MacLiveHost.shared.refreshWorkspaceMetadataOnMain()
+                        }
+                    }
+                    usleep(10_000)
+                    inputStateLock.lock()
+                    if isSessionClosed() {
+                        inputStateLock.unlock()
+                        return
+                    }
                 }
                 if pressed && (now - lastMoveEventTime) > 0.008 {
                     if let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                         stampMouseEvent(mv, deltaX: 0, deltaY: 0, eventNum: nil)
                         annotateEvent(mv, hit: hit)
-                        mv.post(tap: .cgAnnotatedSessionEventTap)
+                        if let h = hit {
+                            mv.postToPid(h.pid)
+                        } else {
+                            mv.post(tap: .cghidEventTap)
+                        }
                     }
                     lastMoveEventTime = now
                 }
@@ -1436,7 +1590,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     ev.setIntegerValueField(.mouseEventClickState, value: evClickCount)
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(a))
                     annotateEvent(ev, hit: hit)
-                    ev.post(tap: .cgAnnotatedSessionEventTap)
+                    if let h = hit {
+                        ev.postToPid(h.pid)
+                    } else {
+                        ev.post(tap: .cghidEventTap)
+                    }
                 }
             } else {
                 if !nowAnyButtonDown {
@@ -1471,7 +1629,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 ev.location = pt
                 ev.flags = activeModifiers
-                if directAnnotatedMode {
+                if directPidMode {
                     CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
                     CGDisplayMoveCursorToPoint(
                         CGMainDisplayID(),
@@ -1480,10 +1638,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     let hit = cachedOrFreshHitWindow(at: pt, now: now, force: false)
                     annotateEvent(ev, hit: hit)
                     if let h = hit {
-                        // Direct PID delivery cleanly passes both loc=1 and loc=2 scroll taps
                         ev.postToPid(h.pid)
                     } else {
-                        ev.post(tap: .cgAnnotatedSessionEventTap)
+                        ev.post(tap: .cghidEventTap)
                     }
                 } else {
                     ev.post(tap: .cghidEventTap)
@@ -1503,7 +1660,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: isDown) {
                     ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                     ev.flags = activeModifiers
-                    ev.post(tap: directAnnotatedMode ? .cgAnnotatedSessionEventTap : .cghidEventTap)
+                    if directPidMode {
+                        let frontPid = MacLiveHost.shared.getFrontmostPid()
+                        if frontPid > 0 {
+                            ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(frontPid))
+                            ev.postToPid(frontPid)
+                        } else {
+                            ev.post(tap: .cghidEventTap)
+                        }
+                    } else {
+                        ev.post(tap: .cghidEventTap)
+                    }
                 }
             }
 
@@ -1511,20 +1678,6 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             break
         }
         inputStateLock.unlock()
-
-        // Activate clicked background application cleanly on the main thread when in direct mode.
-        if pidToActivateOnMain > 0 {
-            let pid = pidToActivateOnMain
-            DispatchQueue.main.async {
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-                    if #available(macOS 14.0, *) {
-                        NSRunningApplication(processIdentifier: pid)?.activate(options: [])
-                    } else {
-                        NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
-                    }
-                }
-            }
-        }
     }
 
     private func updateModifierFlags(hid: UInt16, down: Bool) {
@@ -1545,9 +1698,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func releaseHeldInputs() {
         inputStateLock.lock()
-        let useDirect = directAnnotatedMode
-        let tap: CGEventTapLocation = useDirect ? .cgAnnotatedSessionEventTap : .cghidEventTap
+        let useDirect = directPidMode
         let pt = CGPoint(x: lastX, y: lastY)
+        let bounds = displayBounds
         let evNum = activeButtonEventNum
         let relLeft = leftDown
         let relRight = rightDown
@@ -1562,39 +1715,50 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         dragTargetWindow = nil
         inputStateLock.unlock()
 
-        let annotateIfDirect: (CGEvent) -> Void = { ev in
-            guard useDirect else { return }
-            let hit = relTarget ?? MacInputBridge.hitTestWindow(at: pt)
-            guard let h = hit else { return }
-            ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(h.pid))
-            ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(h.windowId))
-            ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(h.windowId))
+        let resolvedTarget: MacInputBridge.HitWindow? = useDirect
+            ? (relTarget ?? MacInputBridge.hitTestWindow(at: pt, displayBounds: bounds))
+            : nil
+
+        let postMouseRelease: (CGEvent) -> Void = { ev in
+            if useDirect, let h = resolvedTarget {
+                ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(h.pid))
+                if h.windowId != 0 {
+                    ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(h.windowId))
+                    ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(h.windowId))
+                }
+                ev.postToPid(h.pid)
+            } else {
+                ev.post(tap: .cghidEventTap)
+            }
         }
 
         if relLeft, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
             ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             ev.setIntegerValueField(.mouseEventNumber, value: evNum)
-            annotateIfDirect(ev)
-            ev.post(tap: tap)
+            postMouseRelease(ev)
         }
         if relRight, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
             ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             ev.setIntegerValueField(.mouseEventNumber, value: evNum)
-            annotateIfDirect(ev)
-            ev.post(tap: tap)
+            postMouseRelease(ev)
         }
         if relMiddle, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
             ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             ev.setIntegerValueField(.mouseEventNumber, value: evNum)
-            annotateIfDirect(ev)
-            ev.post(tap: tap)
+            postMouseRelease(ev)
         }
         // Release every held key/modifier cleanly on disconnect (AGENTS.md §4.5 anti-stuck-key rule)
+        let frontPid = useDirect ? MacLiveHost.shared.getFrontmostPid() : 0
         for vk in relKeys {
             if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: false) {
                 ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 ev.flags = []
-                ev.post(tap: tap)
+                if useDirect && frontPid > 0 {
+                    ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(frontPid))
+                    ev.postToPid(frontPid)
+                } else {
+                    ev.post(tap: .cghidEventTap)
+                }
             }
         }
     }
