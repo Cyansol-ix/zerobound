@@ -337,15 +337,15 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       case 100:
         ctrl.setFollowHostResolution(true);
       case 101:
-        ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720));
+        ctrl.updateStreamConfig(cfg.copyWith(width: 1280, height: 720, useVirtualMonitor: false), followHost: false);
       case 102:
-        ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900));
+        ctrl.updateStreamConfig(cfg.copyWith(width: 1600, height: 900, useVirtualMonitor: false), followHost: false);
       case 103:
-        ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080));
+        ctrl.updateStreamConfig(cfg.copyWith(width: 1920, height: 1080, useVirtualMonitor: false), followHost: false);
       case 104:
-        ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440));
+        ctrl.updateStreamConfig(cfg.copyWith(width: 2560, height: 1440, useVirtualMonitor: false), followHost: false);
       case 105:
-        ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160));
+        ctrl.updateStreamConfig(cfg.copyWith(width: 3840, height: 2160, useVirtualMonitor: false), followHost: false);
       case 201:
         ctrl.setJpegQuality(95);
       case 202:

@@ -826,7 +826,8 @@ struct ZbWinH264Enc {
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
 
         v.vt = VT_UI4;
-        v.ulVal = std::max<uint32_t>(bitrate_bps / 2u, 4000000u);
+        // CODECAPI_AVEncCommonBufferSize is in BYTES for H.264 MFTs (~0.5s CPB = bitrate_bps / 16).
+        v.ulVal = std::max<uint32_t>(bitrate_bps / 16u, 500000u);
         api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
         v.vt = VT_UI4;
@@ -1545,6 +1546,8 @@ struct ZbWinNativeViewer {
     bool dxva_active = false;
     uint32_t dec_w = 0;
     uint32_t dec_h = 0;
+    uint32_t dec_coded_w = 0;
+    uint32_t dec_coded_h = 0;
     uint32_t dec_stride = 0;
     uint32_t vp_src_w = 0;
     uint32_t vp_src_h = 0;
@@ -2372,6 +2375,8 @@ struct ZbWinNativeViewer {
             MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, init_w_hint, init_h_hint);
             dec_w = init_w_hint;
             dec_h = init_h_hint;
+            dec_coded_w = init_w_hint;
+            dec_coded_h = init_h_hint;
             dec_stride = init_w_hint;
         }
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, std::max(15u, init_fps_hint), 1);
@@ -2390,8 +2395,13 @@ struct ZbWinNativeViewer {
             GUID sub{};
             if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
                 if (SUCCEEDED(dec_mft->SetOutputType(0, mt.Get(), 0))) {
-                    UINT32 w = 0, h = 0;
-                    if (SUCCEEDED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                    UINT32 coded_w = 0, coded_h = 0;
+                    if (SUCCEEDED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &coded_w, &coded_h)) &&
+                        coded_w > 0 && coded_h > 0) {
+                        dec_coded_w = coded_w;
+                        dec_coded_h = coded_h;
+                        UINT32 disp_w = coded_w;
+                        UINT32 disp_h = coded_h;
                         MFVideoArea aperture{};
                         UINT32 ap_size = 0;
                         if (SUCCEEDED(mt->GetBlob(
@@ -2402,20 +2412,20 @@ struct ZbWinNativeViewer {
                             ap_size == sizeof(aperture) &&
                             aperture.Area.cx > 0 &&
                             aperture.Area.cy > 0) {
-                            w = static_cast<uint32_t>(aperture.Area.cx);
-                            h = static_cast<uint32_t>(aperture.Area.cy);
+                            disp_w = std::min<UINT32>(coded_w, static_cast<UINT32>(aperture.Area.cx));
+                            disp_h = std::min<UINT32>(coded_h, static_cast<UINT32>(aperture.Area.cy));
                         }
-                        dec_w = w;
-                        dec_h = h;
-                        remote_w.store(w, std::memory_order_relaxed);
-                        remote_h.store(h, std::memory_order_relaxed);
+                        dec_w = disp_w;
+                        dec_h = disp_h;
+                        remote_w.store(disp_w, std::memory_order_relaxed);
+                        remote_h.store(disp_h, std::memory_order_relaxed);
                     }
                     UINT32 st = 0;
                     if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st)) && st != 0) {
                         int32_t signed_st = static_cast<int32_t>(st);
                         dec_stride = static_cast<uint32_t>(signed_st < 0 ? -signed_st : signed_st);
                     } else {
-                        dec_stride = dec_w;
+                        dec_stride = dec_coded_w > 0 ? dec_coded_w : dec_w;
                     }
                     return true;
                 }
@@ -2540,9 +2550,13 @@ struct ZbWinNativeViewer {
         DWORD nv12_len = 0;
         if (FAILED(flat->Lock(&nv12_ptr, nullptr, &nv12_len)) || !nv12_ptr) return;
 
-        const uint32_t row_stride = std::max(dec_stride, dec_w);
-        if (nv12_len >= row_stride * dec_h + row_stride * (dec_h / 2)) {
-            EnsureUploadNv12Texture(dec_w, dec_h);
+        // Fallback GPU-upload path (zero CPU RGB math!): allocate NV12 texture at full coded
+        // dimensions (MF places UV plane at `row_stride * dec_coded_h`), then crop to `(dec_w, dec_h)`.
+        const uint32_t coded_w = std::max(dec_coded_w, dec_w);
+        const uint32_t coded_h = std::max(dec_coded_h, dec_h);
+        const uint32_t row_stride = std::max(dec_stride, coded_w);
+        if (nv12_len >= row_stride * coded_h + row_stride * (coded_h / 2)) {
+            EnsureUploadNv12Texture(coded_w, coded_h);
             if (upload_nv12) {
                 ctx->UpdateSubresource(upload_nv12.Get(), 0, nullptr, nv12_ptr, row_stride, 0);
                 if (PresentNv12Texture(upload_nv12.Get(), 0, dec_w, dec_h)) {
@@ -2795,40 +2809,42 @@ struct ZbWinNativeViewer {
 
         // Decouple Winsock TCP recv onto its own high-priority thread so network I/O and
         // D3D11VA hardware decode/present overlap in parallel with zero mutual blocking!
-        {
-            std::lock_guard<std::mutex> lk(rx_mu);
-            rx_queue.clear();
-            rx_eof = false;
-        }
-        recv_worker = std::thread([this, s]() {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-            uint8_t hdr[13]{};
-            while (!stop_flag.load(std::memory_order_acquire)) {
-                if (!RecvExact(s, hdr, 13)) break;
-                const uint8_t ftype = hdr[0];
-                uint32_t flen = 0;
-                std::memcpy(&flen, hdr + 1, 4);
-                if (flen == 0 || flen > 16 * 1024 * 1024) break;
-                RxFrame frame;
-                frame.ftype = ftype;
-                frame.data.resize(flen);
-                if (!RecvExact(s, frame.data.data(), static_cast<int>(flen))) break;
-                {
-                    std::unique_lock<std::mutex> lk(rx_mu);
-                    rx_space_cv.wait(lk, [this]() {
-                        return stop_flag.load(std::memory_order_acquire) || rx_queue.size() < 6;
-                    });
-                    if (stop_flag.load(std::memory_order_acquire)) break;
-                    rx_queue.push_back(std::move(frame));
-                }
-                rx_cv.notify_one();
-            }
+        if (!stop_flag.load(std::memory_order_acquire)) {
             {
                 std::lock_guard<std::mutex> lk(rx_mu);
-                rx_eof = true;
+                rx_queue.clear();
+                rx_eof = false;
             }
-            rx_cv.notify_all();
-        });
+            recv_worker = std::thread([this, s]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                uint8_t hdr[13]{};
+                while (!stop_flag.load(std::memory_order_acquire)) {
+                    if (!RecvExact(s, hdr, 13)) break;
+                    const uint8_t ftype = hdr[0];
+                    uint32_t flen = 0;
+                    std::memcpy(&flen, hdr + 1, 4);
+                    if (flen == 0 || flen > 16 * 1024 * 1024) break;
+                    RxFrame frame;
+                    frame.ftype = ftype;
+                    frame.data.resize(flen);
+                    if (!RecvExact(s, frame.data.data(), static_cast<int>(flen))) break;
+                    {
+                        std::unique_lock<std::mutex> lk(rx_mu);
+                        rx_space_cv.wait(lk, [this]() {
+                            return stop_flag.load(std::memory_order_acquire) || rx_eof || rx_queue.size() < 6;
+                        });
+                        if (stop_flag.load(std::memory_order_acquire) || rx_eof) break;
+                        rx_queue.push_back(std::move(frame));
+                    }
+                    rx_cv.notify_one();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(rx_mu);
+                    rx_eof = true;
+                }
+                rx_cv.notify_all();
+            });
+        }
 
         auto win_start = std::chrono::steady_clock::now();
         uint32_t frames_in_win = 0;
@@ -2877,17 +2893,28 @@ struct ZbWinNativeViewer {
         if (!stop_flag.load(std::memory_order_acquire)) {
             SetError("远端连接已断开");
         }
+        // Unblock recv_worker cleanly under rx_mu + shutdown() BEFORE joining, and only call
+        // closesocket() AFTER recv_worker has exited (eliminates lost-wakeup deadlock & FD reuse!).
+        {
+            std::lock_guard<std::mutex> lk(rx_mu);
+            rx_eof = true;
+        }
+        rx_space_cv.notify_all();
         {
             std::lock_guard<std::mutex> lk(send_mu);
             if (sock != INVALID_SOCKET) {
                 shutdown(sock, SD_BOTH);
+            }
+        }
+        if (recv_worker.joinable()) {
+            recv_worker.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            if (sock != INVALID_SOCKET) {
                 closesocket(sock);
                 sock = INVALID_SOCKET;
             }
-        }
-        rx_space_cv.notify_all();
-        if (recv_worker.joinable()) {
-            recv_worker.join();
         }
         dec_mft.Reset();
         sc_out_view.Reset();
@@ -2904,7 +2931,12 @@ struct ZbWinNativeViewer {
     }
 
     void Shutdown() {
-        stop_flag.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk1(input_q_mu);
+            std::lock_guard<std::mutex> lk2(rx_mu);
+            stop_flag.store(true, std::memory_order_release);
+            rx_eof = true;
+        }
         input_q_cv.notify_all();
         rx_cv.notify_all();
         rx_space_cv.notify_all();
@@ -2912,12 +2944,11 @@ struct ZbWinNativeViewer {
             input_worker.join();
         }
         ReleaseAllHeld();
+        // Only shutdown() here so worker joins recv_worker cleanly before closesocket()!
         {
             std::lock_guard<std::mutex> lk(send_mu);
             if (sock != INVALID_SOCKET) {
                 shutdown(sock, SD_BOTH);
-                closesocket(sock);
-                sock = INVALID_SOCKET;
             }
         }
         if (worker.joinable()) {
@@ -2925,6 +2956,13 @@ struct ZbWinNativeViewer {
         }
         if (recv_worker.joinable()) {
             recv_worker.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
+            if (sock != INVALID_SOCKET) {
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+            }
         }
         DetachFromParentWindow();
     }
@@ -2992,7 +3030,7 @@ __declspec(dllexport) void zb_win_h264_enc_set_bitrate(ZbWinH264Enc* enc, uint32
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
         v.ulVal = std::min<uint32_t>(enc->bitrate_bps * 2u, 100000000u);
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
-        v.ulVal = std::max<uint32_t>(enc->bitrate_bps / 2u, 4000000u);
+        v.ulVal = std::max<uint32_t>(enc->bitrate_bps / 16u, 500000u);
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
         v.ulVal = (enc->bitrate_bps >= 30000000u) ? 26u : 28u;
         enc->codec_api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);

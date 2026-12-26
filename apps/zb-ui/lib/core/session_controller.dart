@@ -873,15 +873,26 @@ class SessionController extends ChangeNotifier {
 
   void updateStreamConfig(ZbStreamConfig next, {bool? followHost}) {
     final resChanged = next.width != _streamConfig.width || next.height != _streamConfig.height;
+    final wasSuperScreen = _superScreenEnabled;
     if (followHost != null) {
       _followHostResolution = followHost;
     } else if (resChanged) {
       _followHostResolution = false;
     }
-    _streamConfig = next;
+    var updated = next;
+    // Explicitly picking a normal resolution preset exits Super Screen cleanly so
+    // menu checkmarks and persisted prefs stay 100% consistent!
+    if (followHost == false && _superScreenEnabled) {
+      _superScreenEnabled = false;
+      updated = next.copyWith(useVirtualMonitor: false);
+    }
+    _streamConfig = updated;
     _persistViewerPrefs();
     if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
-      _sendLiveInput(5, next.width, next.fps);
+      if (wasSuperScreen && !_superScreenEnabled) {
+        _sendLiveInput(8, 0, updated.fps);
+      }
+      _sendLiveInput(5, updated.width, updated.fps);
     }
     notifyListeners();
   }

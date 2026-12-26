@@ -200,11 +200,11 @@ private enum H264SpsLowLatencyPatcher {
     }
 
     static func patchSps(_ nal: Data) -> Data {
-        guard nal.count >= 5, (nal[0] & 0x1F) == 7 else { return nal }
+        let raw = [UInt8](nal)
+        guard raw.count >= 5, (raw[0] & 0x1F) == 7 else { return nal }
         // 1. Unescape emulation-prevention 0x00 0x00 0x03 bytes from RBSP
         var rbsp: [UInt8] = []
-        rbsp.reserveCapacity(nal.count)
-        let raw = [UInt8](nal)
+        rbsp.reserveCapacity(raw.count)
         var i = 1
         while i < raw.count {
             if i + 2 < raw.count && raw[i] == 0 && raw[i + 1] == 0 && raw[i + 2] == 3 {
@@ -334,6 +334,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let netSendQueue = DispatchQueue(label: "com.zerobound.livehost.netsend", qos: .userInteractive)
     private var pendingFrames: [(frameType: UInt8, payload: Data, isKey: Bool)] = []
     private var netSendScheduled = false
+    private var waitingForKeyFrame = false
     private let vtLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
@@ -857,15 +858,21 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Decouples TCP socket writes from VideoToolbox / ScreenCaptureKit callback threads so
     /// transient Wi-Fi jitter NEVER backpressures SCStream or stalls 100Hz capture!
     private func enqueueVideoFrame(frameType: UInt8, payload: Data, isKey: Bool) {
+        if isSessionClosed() { return }
         txQueueLock.lock()
         if isKey {
-            // Fresh IDR supersedes any stale queued frames immediately.
+            // Fresh IDR clears any waiting-for-IDR gate and supersedes stale queued frames.
+            waitingForKeyFrame = false
             pendingFrames.removeAll(keepingCapacity: true)
             pendingFrames.append((frameType, payload, true))
+        } else if waitingForKeyFrame {
+            // Discard orphaned in-flight P-frames until the requested IDR arrives (zero DPB corruption!).
+            txQueueLock.unlock()
+            return
         } else if pendingFrames.count >= 3 {
-            // Wi-Fi momentarily congested: drop stale P-frames and request immediate IDR instead
-            // of building rubber-band latency or corrupting DPB!
+            // Wi-Fi momentarily congested: drop stale P-frames, gate further P-frames, and request IDR!
             pendingFrames.removeAll(keepingCapacity: true)
+            waitingForKeyFrame = true
             vtLock.lock()
             forceNextKeyFrame = true
             vtLock.unlock()
@@ -906,13 +913,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             withUnsafeBytes(of: &tsLe) { hdr.replaceSubrange(5..<13, with: $0) }
 
             sendLock.lock()
-            let ok1 = writeAllRaw(&hdr, count: 13)
+            let ok1 = !isSessionClosed() && writeAllRaw(&hdr, count: 13)
             let ok2 = ok1 && item.payload.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return false }
                 return writeAllRaw(base, count: item.payload.count)
             }
             sendLock.unlock()
             if !ok2 {
+                txQueueLock.lock()
+                pendingFrames.removeAll(keepingCapacity: false)
+                netSendScheduled = false
+                txQueueLock.unlock()
                 closeSession()
                 return
             }
@@ -1288,9 +1299,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if aid != 0 {
             IOPMAssertionRelease(aid)
         }
+        // Only shutdown() here to unblock any concurrent recv()/send(); defer Darwin.close(fd)
+        // to deinit after inputQueue & netSendQueue have released `self` (eliminates FD reuse race!).
         Darwin.shutdown(fd, SHUT_RDWR)
-        Darwin.close(fd)
         onClosed(self)
+    }
+
+    deinit {
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
     }
 }
 

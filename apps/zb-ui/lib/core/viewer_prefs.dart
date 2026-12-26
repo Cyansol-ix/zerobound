@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:io' show Directory, File, Platform, pid;
 
 import 'package:path/path.dart' as p;
 
@@ -139,16 +139,19 @@ class ViewerPrefs {
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
       }
-      final tmp = File('${file.path}.tmp.${DateTime.now().microsecondsSinceEpoch}');
-      tmp.writeAsStringSync(jsonEncode(toJson()), flush: true);
-      if (file.existsSync()) {
+      final tmp = File('${file.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}');
+      try {
+        tmp.writeAsStringSync(jsonEncode(toJson()), flush: true);
+        // Atomic replace on both POSIX (rename(2)) and Windows (MoveFileExW MOVEFILE_REPLACE_EXISTING).
+        tmp.renameSync(file.path);
+      } on Object {
         try {
-          file.deleteSync();
+          if (tmp.existsSync()) tmp.deleteSync();
         } on Object {
-          // On POSIX rename atomically replaces; Windows benefits from deleting target first.
+          // Best-effort cleanup of temp file.
         }
+        rethrow;
       }
-      tmp.renameSync(file.path);
     } on Object {
       // Non-fatal in read-only sandboxes or widget tests.
     }

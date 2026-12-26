@@ -15,22 +15,12 @@ class _ViewerLaunchArgs {
     required this.port,
     required this.displayName,
     this.pin,
-    required this.width,
-    required this.height,
-    required this.fps,
-    required this.quality,
-    required this.fillViewport,
   });
 
   final String host;
   final int port;
   final String displayName;
   final String? pin;
-  final int width;
-  final int height;
-  final int fps;
-  final int quality;
-  final bool fillViewport;
 
   static _ViewerLaunchArgs? parse(List<String> args) {
     final env = Platform.environment;
@@ -40,11 +30,6 @@ class _ViewerLaunchArgs {
         port: int.tryParse(env['ZB_VIEWER_PORT'] ?? '') ?? 47990,
         displayName: env['ZB_VIEWER_NAME'] ?? '远程桌面',
         pin: env['ZB_VIEWER_PIN'],
-        width: int.tryParse(env['ZB_VIEWER_WIDTH'] ?? '') ?? 1920,
-        height: int.tryParse(env['ZB_VIEWER_HEIGHT'] ?? '') ?? 1080,
-        fps: int.tryParse(env['ZB_VIEWER_FPS'] ?? '') ?? 120,
-        quality: int.tryParse(env['ZB_VIEWER_QUALITY'] ?? '') ?? 85,
-        fillViewport: env['ZB_VIEWER_FILL'] == '1',
       );
     }
     if (!args.contains('--viewer')) return null;
@@ -52,11 +37,6 @@ class _ViewerLaunchArgs {
     int port = 47990;
     String name = '远程桌面';
     String? pin;
-    int width = 1920;
-    int height = 1080;
-    int fps = 120;
-    int quality = 78;
-    bool fill = false;
     for (final arg in args) {
       if (arg.startsWith('--host=')) {
         host = arg.substring('--host='.length);
@@ -66,16 +46,6 @@ class _ViewerLaunchArgs {
         name = arg.substring('--name='.length);
       } else if (arg.startsWith('--pin=')) {
         pin = arg.substring('--pin='.length);
-      } else if (arg.startsWith('--width=')) {
-        width = int.tryParse(arg.substring('--width='.length)) ?? 1920;
-      } else if (arg.startsWith('--height=')) {
-        height = int.tryParse(arg.substring('--height='.length)) ?? 1080;
-      } else if (arg.startsWith('--fps=')) {
-        fps = int.tryParse(arg.substring('--fps='.length)) ?? 120;
-      } else if (arg.startsWith('--quality=')) {
-        quality = int.tryParse(arg.substring('--quality='.length)) ?? 78;
-      } else if (arg == '--fill=1') {
-        fill = true;
       }
     }
     return _ViewerLaunchArgs(
@@ -83,11 +53,6 @@ class _ViewerLaunchArgs {
       port: port,
       displayName: name,
       pin: pin,
-      width: width,
-      height: height,
-      fps: fps,
-      quality: quality,
-      fillViewport: fill,
     );
   }
 }
