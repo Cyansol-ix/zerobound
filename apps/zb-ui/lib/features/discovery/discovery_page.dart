@@ -19,12 +19,14 @@ class DiscoveryPage extends StatefulWidget {
     required this.onEnterStream,
     this.onOpenAllDevices,
     this.onOpenSettings,
+    this.onOpenAccount,
   });
 
   final SessionController controller;
   final VoidCallback onEnterStream;
   final VoidCallback? onOpenAllDevices;
   final VoidCallback? onOpenSettings;
+  final VoidCallback? onOpenAccount;
 
   @override
   State<DiscoveryPage> createState() => _DiscoveryPageState();
@@ -53,17 +55,37 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
   Future<void> _connectDirect() async {
     final addr = _addrCtrl.text.trim();
     if (addr.isEmpty) {
-      setState(() => _formError = '请输入目标设备的局域网 IP 地址');
-      return;
-    }
-    final port = int.tryParse(_portCtrl.text.trim()) ?? 47990;
-    if (port < 1024 || port > 65535) {
-      setState(() => _formError = '端口需在 1024 - 65535 之间（默认 47990）');
+      setState(() => _formError = '请输入目标设备的 9 位设备码（跨网 P2P）或局域网 IP');
       return;
     }
     final pin = _pinCtrl.text.trim();
     if (pin.isNotEmpty && !SessionController.isValidPin6(pin)) {
-      setState(() => _formError = '连接密码需为 6 位数字（无人值守设备可留空）');
+      setState(() => _formError = '连接密码需为 6 位数字（同账号或无人值守设备可留空）');
+      return;
+    }
+
+    // Smart detection: 9-digit device code -> Cloudflare SignalHub + 6-tier P2P punch!
+    final code9 = SessionController.parseDeviceCode9(addr);
+    if (code9 != null) {
+      if (!widget.controller.cloudSignal.account.hasSignalUrl) {
+        setState(() => _formError = '使用 9 位设备码跨网打洞前，请先配置 Cloudflare 信令服务地址');
+        widget.onOpenAccount?.call();
+        return;
+      }
+      setState(() => _formError = null);
+      if (Platform.isMacOS || Platform.isWindows) {
+        await widget.controller.launchP2pViewerWindow(
+          targetCode9: code9,
+          displayName: '设备 $addr',
+          pinCode: pin.isEmpty ? null : pin,
+        );
+      }
+      return;
+    }
+
+    final port = int.tryParse(_portCtrl.text.trim()) ?? 47990;
+    if (port < 1024 || port > 65535) {
+      setState(() => _formError = '端口需在 1024 - 65535 之间（默认 47990）');
       return;
     }
 
@@ -576,7 +598,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
           ),
           const SizedBox(height: 4),
           const Text(
-            '输入对方局域网 IP 即可直连（已默认开启无人值守，密码可留空）',
+            '输入 9 位设备码可跨网 P2P 打洞直连，或输入局域网 IP 秒连（无人值守密码可留空）',
             style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
           ),
           const SizedBox(height: 16),
@@ -587,8 +609,8 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                 child: TextField(
                   controller: _addrCtrl,
                   decoration: const InputDecoration(
-                    labelText: '目标 IP 地址',
-                    hintText: '例如 192.168.1.100',
+                    labelText: '9 位设备码 或 目标 IP 地址',
+                    hintText: '如 285 469 831 或 10.104.43.176',
                     isDense: true,
                   ),
                   onSubmitted: (_) => unawaited(_connectDirect()),

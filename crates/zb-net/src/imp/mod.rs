@@ -28,6 +28,7 @@ pub mod congestion;
 pub mod discovery;
 pub mod migration;
 pub mod mux;
+pub mod p2p_tunnel;
 pub mod pacer;
 pub mod pmtud;
 pub mod port_map;
@@ -69,6 +70,12 @@ pub use discovery::{
     format_codec_mask, interface_penalty_us, is_excluded_virtual_interface, parse_codec_mask,
 };
 pub use mux::{DscpClass, MuxCryptoSession, MuxError, MuxEvent, SinglePortMux};
+pub use p2p_tunnel::{
+    P2pSessionLaunchConfig, P2pSessionStatus, PreparedP2pSocket, TunnelCandidate,
+    build_stun_binding_request, local_identity_json, nat_type_from_wire, nat_type_to_wire,
+    parse_stun_binding_response, poll_p2p_session_json, prepare_p2p_socket,
+    prepared_socket_to_json, start_p2p_session, start_p2p_session_from_json, stop_p2p_session,
+};
 pub use pacer::{
     DEFAULT_MIN_PACE_INTERVAL_US, DEFAULT_PACING_GAIN_DEN, DEFAULT_PACING_GAIN_NUM,
     FRAME_PACE_BUDGET_PCT, MIN_ESTIMATED_BPS, MicrosecondPacer, PACER_SPIN_THRESHOLD_US,

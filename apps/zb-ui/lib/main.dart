@@ -3,6 +3,8 @@ import 'dart:io' show Platform, exit;
 
 import 'package:flutter/material.dart';
 
+import 'core/cloud_signal_client.dart';
+import 'core/p2p_ffi.dart';
 import 'core/session_controller.dart';
 import 'core/win_native_viewer.dart';
 import 'features/discovery/all_devices_page.dart';
@@ -16,12 +18,22 @@ class _ViewerLaunchArgs {
     required this.port,
     required this.displayName,
     this.pin,
+    this.isP2p = false,
+    this.signalUrl = '',
+    this.accountToken = '',
+    this.targetDeviceId = '',
+    this.targetCode9 = 0,
   });
 
   final String host;
   final int port;
   final String displayName;
   final String? pin;
+  final bool isP2p;
+  final String signalUrl;
+  final String accountToken;
+  final String targetDeviceId;
+  final int targetCode9;
 
   static _ViewerLaunchArgs? parse(List<String> args) {
     final env = Platform.environment;
@@ -31,6 +43,11 @@ class _ViewerLaunchArgs {
         port: int.tryParse(env['ZB_VIEWER_PORT'] ?? '') ?? 47990,
         displayName: env['ZB_VIEWER_NAME'] ?? '远程桌面',
         pin: env['ZB_VIEWER_PIN'],
+        isP2p: env['ZB_VIEWER_P2P'] == '1',
+        signalUrl: env['ZB_VIEWER_SIGNAL_URL'] ?? '',
+        accountToken: env['ZB_VIEWER_ACCOUNT_TOKEN'] ?? '',
+        targetDeviceId: env['ZB_VIEWER_TARGET_DEVICE_ID'] ?? '',
+        targetCode9: int.tryParse(env['ZB_VIEWER_TARGET_CODE9'] ?? '') ?? 0,
       );
     }
     if (!args.contains('--viewer')) return null;
@@ -94,11 +111,17 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
   late final SessionController _controller;
   bool _connectFinished = false;
   bool _restoreWinFullscreen = false;
+  String _connectStatusText = '';
+  String? _p2pError;
+  ClientP2pTunnel? _p2pTunnel;
+  Timer? _p2pPollTimer;
+  String _resolvedPeerName = '';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _resolvedPeerName = widget.launchArgs.displayName;
     // Restore Windows viewer window geometry independently BEFORE native video child attaches!
     _restoreWinFullscreen = WinNativeViewer.initWindowState(isViewer: true);
     // SessionController automatically loads persisted ViewerPrefs from disk so every new
@@ -109,12 +132,76 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
 
   Future<void> _startSession() async {
     final a = widget.launchArgs;
-    final cfg = _controller.streamConfig.copyWith(
-      hostId: 'viewer-${a.host}',
-      targetAddr: a.host,
-      port: a.port,
-    );
-    await _controller.connectToHost(config: cfg, pinCode: a.pin);
+    _p2pError = null;
+    _p2pPollTimer?.cancel();
+    _p2pPollTimer = null;
+    if (_p2pTunnel != null) {
+      await _p2pTunnel!.close();
+      _p2pTunnel = null;
+    }
+    if (a.isP2p) {
+      if (mounted) {
+        setState(() => _connectStatusText = '正在初始化跨网 P2P 打洞引擎...');
+      }
+      try {
+        final tunnel = await CloudSignalClient.connectClientP2p(
+          signalUrl: a.signalUrl,
+          accountToken: a.accountToken,
+          targetDeviceId: a.targetDeviceId,
+          targetCode9: a.targetCode9,
+          pinCode: a.pin ?? '',
+          fallbackDisplayName: a.displayName,
+          onProgress: (String txt) {
+            if (mounted) setState(() => _connectStatusText = txt);
+          },
+        );
+        _p2pTunnel = tunnel;
+        _resolvedPeerName = tunnel.peerDisplayName;
+        if (mounted) {
+          setState(() => _connectStatusText = '加密通道已就绪，正在拉起零拷贝硬件画面...');
+        }
+        final cfg = _controller.streamConfig.copyWith(
+          hostId: 'p2p-${a.targetDeviceId.isNotEmpty ? a.targetDeviceId : a.targetCode9}',
+          targetAddr: '127.0.0.1',
+          port: tunnel.localTunnelPort,
+        );
+        final ok = await _controller.connectToHost(
+          config: cfg,
+          pinCode: a.pin,
+          linkBadgeOverride: tunnel.linkBadge,
+        );
+        if (!ok) {
+          await tunnel.close();
+          _p2pTunnel = null;
+        } else {
+          _controller.updateExternalP2pTelemetry(tunnel.linkBadge, tunnel.rttMs);
+
+          // Poll P2P link status every 1s to surface live RTT & 30s Relay -> P2P 0-RTT upgrades
+          _p2pPollTimer?.cancel();
+          _p2pPollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+            final active = _p2pTunnel;
+            if (active == null) return;
+            final st = P2pFfi.pollStatus(active.sessionHandle);
+            if (st.ok) {
+              _controller.updateExternalP2pTelemetry(st.linkBadge, st.rttMs);
+              if (st.upgradedToP2p && active.relayBridge != null) {
+                unawaited(active.relayBridge!.close());
+                active.relayBridge = null;
+              }
+            }
+          });
+        }
+      } on Object catch (err) {
+        _p2pError = err.toString().replaceFirst('Bad state: ', '');
+      }
+    } else {
+      final cfg = _controller.streamConfig.copyWith(
+        hostId: 'viewer-${a.host}',
+        targetAddr: a.host,
+        port: a.port,
+      );
+      await _controller.connectToHost(config: cfg, pinCode: a.pin);
+    }
     if (_restoreWinFullscreen && _controller.isStreaming && mounted) {
       _restoreWinFullscreen = false;
       await _controller.setFullscreen(true);
@@ -137,13 +224,18 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
 
   Future<void> _closeViewerWindow() async {
     WinNativeViewer.saveWindowState();
+    _p2pPollTimer?.cancel();
     await _controller.disconnect();
+    await _p2pTunnel?.close();
+    _p2pTunnel = null;
     exit(0);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _p2pPollTimer?.cancel();
+    unawaited(_p2pTunnel?.close());
     _controller.dispose();
     super.dispose();
   }
@@ -156,7 +248,7 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
         final a = widget.launchArgs;
         final streaming = _controller.isStreaming;
         return MaterialApp(
-          title: 'ZeroBound · ${a.displayName}',
+          title: 'ZeroBound · $_resolvedPeerName',
           debugShowCheckedModeBanner: false,
           theme: ThemeData(
             useMaterial3: true,
@@ -168,7 +260,7 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
           home: _controller.isStreaming
               ? ViewerOverlayPage(
                   controller: _controller,
-                  remoteHostName: a.displayName,
+                  remoteHostName: _resolvedPeerName,
                   onOpenHudEditor: () {},
                   onOpenTransferPanel: () {},
                   onOpenSettings: () {},
@@ -178,7 +270,7 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
                   backgroundColor: const Color(0xFF0F172A),
                   body: Center(
                     child: Container(
-                      width: 380,
+                      width: 400,
                       padding: const EdgeInsets.all(24),
                       decoration: BoxDecoration(
                         color: Colors.white,
@@ -203,7 +295,9 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
                             const CircularProgressIndicator(strokeWidth: 2.5),
                             const SizedBox(height: 16),
                             Text(
-                              '正在连接 ${a.displayName} (${a.host}:${a.port})...',
+                              a.isP2p && _connectStatusText.isNotEmpty
+                                  ? _connectStatusText
+                                  : '正在连接 $_resolvedPeerName (${a.host}:${a.port})...',
                               textAlign: TextAlign.center,
                               style: const TextStyle(
                                 fontSize: 14,
@@ -219,7 +313,9 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
                             ),
                             const SizedBox(height: 12),
                             Text(
-                              _controller.lastError ?? '连接已断开或无法访问目标主机',
+                              _p2pError ??
+                                  _controller.lastError ??
+                                  '连接已断开或无法访问目标主机',
                               textAlign: TextAlign.center,
                               style: const TextStyle(fontSize: 13.5, color: Color(0xFF334155)),
                             ),
@@ -389,7 +485,44 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
     );
   }
 
+  void _openAccountModal() {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black26,
+      builder: (BuildContext ctx) => _CloudAccountDialog(controller: widget.controller),
+    );
+  }
+
   Future<void> _connectSelectedHost(DiscoveredHost host) async {
+    if (!host.isOnline) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${host.displayName} 当前处于离线状态')),
+        );
+      }
+      return;
+    }
+    if (host.isCloudPeer) {
+      if (Platform.isMacOS || Platform.isWindows) {
+        final launched = await widget.controller.launchP2pViewerWindow(
+          targetDeviceId: host.cloudDeviceId ?? '',
+          targetCode9: host.deviceCode9,
+          displayName: host.displayName,
+        );
+        if (!launched && mounted && widget.controller.lastError != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(widget.controller.lastError!)),
+          );
+        }
+        return;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请在桌面端通过独立窗口发起跨网 P2P 远控')),
+        );
+      }
+      return;
+    }
     if (Platform.isMacOS || Platform.isWindows) {
       final launched = await widget.controller.launchViewerWindow(
         hostAddr: host.address,
@@ -483,6 +616,14 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                         )
                       else
                         const SizedBox(height: 14),
+                      // UU Remote-style Same-Account Cloud Login / Presence Pill
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+                        child: _SidebarAccountBanner(
+                          cloud: ctrl.cloudSignal,
+                          onTap: _openAccountModal,
+                        ),
+                      ),
                       Expanded(
                         child: ListView(
                           padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -672,6 +813,15 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
             title: const Text('ZeroBound'),
             actions: <Widget>[
               IconButton(
+                tooltip: '跨网账号与信令',
+                icon: Icon(
+                  ctrl.cloudSignal.account.isSignedIn
+                      ? Icons.cloud_done_rounded
+                      : Icons.person_outline_rounded,
+                ),
+                onPressed: _openAccountModal,
+              ),
+              IconButton(
                 icon: const Icon(Icons.settings_outlined),
                 onPressed: _openSettingsModal,
               ),
@@ -729,6 +879,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           },
           onOpenRemoteAssist: () => setState(() => _section = _MainSection.remoteAssist),
           onOpenSettings: _openSettingsModal,
+          onOpenAccount: _openAccountModal,
         );
       case _MainSection.allDevices:
         return AllDevicesPage(
@@ -742,6 +893,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           },
           onOpenRemoteAssist: () => setState(() => _section = _MainSection.remoteAssist),
           onOpenSettings: _openSettingsModal,
+          onOpenAccount: _openAccountModal,
         );
       case _MainSection.remoteAssist:
         return DiscoveryPage(
@@ -749,6 +901,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           onEnterStream: _openViewerOverlay,
           onOpenAllDevices: () => setState(() => _section = _MainSection.allDevices),
           onOpenSettings: _openSettingsModal,
+          onOpenAccount: _openAccountModal,
         );
     }
   }
@@ -853,8 +1006,12 @@ class _SidebarDeviceTile extends StatelessWidget {
                 Container(
                   width: 6,
                   height: 6,
-                  decoration: const BoxDecoration(
-                    color: Color(0xFF22C55E),
+                  decoration: BoxDecoration(
+                    color: !host.isOnline
+                        ? const Color(0xFF94A3B8)
+                        : (host.isCloudPeer
+                            ? const Color(0xFF0EA5E9)
+                            : const Color(0xFF22C55E)),
                     shape: BoxShape.circle,
                   ),
                 ),
@@ -982,14 +1139,24 @@ class _UuDeviceDetailPane extends StatelessWidget {
                   color: const Color(0xFF111827),
                   borderRadius: BorderRadius.circular(20),
                 ),
-                child: const Row(
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    Icon(Icons.circle, size: 7, color: Color(0xFF22C55E)),
-                    SizedBox(width: 5),
+                    Icon(
+                      Icons.circle,
+                      size: 7,
+                      color: !host.isOnline
+                          ? const Color(0xFF94A3B8)
+                          : (host.isCloudPeer
+                              ? const Color(0xFF38BDF8)
+                              : const Color(0xFF22C55E)),
+                    ),
+                    const SizedBox(width: 5),
                     Text(
-                      '在线',
-                      style: TextStyle(
+                      !host.isOnline
+                          ? '离线'
+                          : (host.isCloudPeer ? '跨网 P2P' : 'LAN 在线'),
+                      style: const TextStyle(
                         color: Colors.white,
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
@@ -1009,7 +1176,9 @@ class _UuDeviceDetailPane extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               Text(
-                '${host.address}:${host.port} · ${host.osTag}',
+                host.isCloudPeer
+                    ? '${host.isOnline ? '同账号跨网 P2P' : '离线'} · ${host.osTag}'
+                    : '${host.address}:${host.port} · ${host.osTag}',
                 style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
               ),
               Expanded(
@@ -1223,13 +1392,15 @@ class _UuDeviceDetailPane extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            const Text(
-                              '直连地址',
-                              style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                            Text(
+                              host.isCloudPeer ? '连接方式' : '直连地址',
+                              style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                             ),
                             const SizedBox(height: 4),
                             SelectableText(
-                              '${host.address}:${host.port}',
+                              host.isCloudPeer
+                                  ? (host.isOnline ? '同账号跨网 P2P 打洞' : '设备当前离线')
+                                  : '${host.address}:${host.port}',
                               style: const TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w700,
@@ -1503,6 +1674,406 @@ class _SettingsTopTab extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Sidebar account banner showing either a 1-click "登录跨网账号" button or the active
+/// signed-in username + Cloudflare signaling live presence dot.
+class _SidebarAccountBanner extends StatelessWidget {
+  const _SidebarAccountBanner({
+    required this.cloud,
+    required this.onTap,
+  });
+
+  final CloudSignalClient cloud;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final acc = cloud.account;
+    final signedIn = acc.isSignedIn;
+    final online = cloud.connected;
+    final initial = signedIn && acc.username.isNotEmpty
+        ? acc.username.substring(0, 1).toUpperCase()
+        : 'Z';
+
+    return Material(
+      color: signedIn ? Colors.white : const Color(0xFFEFF6FF),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: signedIn ? const Color(0xFFE2E8F0) : const Color(0xFFBFDBFE),
+            ),
+          ),
+          child: Row(
+            children: <Widget>[
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: signedIn ? const Color(0xFF1677FF) : const Color(0xFFDBEAFE),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Center(
+                  child: signedIn
+                      ? Text(
+                          initial,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.cloud_outlined,
+                          size: 16,
+                          color: Color(0xFF1677FF),
+                        ),
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      signedIn ? acc.username : '登录同账号 · 跨网直连',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: signedIn ? const Color(0xFF0F172A) : const Color(0xFF1D4ED8),
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Row(
+                      children: <Widget>[
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: online
+                                ? const Color(0xFF22C55E)
+                                : (acc.hasSignalUrl
+                                    ? const Color(0xFFF59E0B)
+                                    : const Color(0xFF94A3B8)),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 4.5),
+                        Expanded(
+                          child: Text(
+                            online
+                                ? (signedIn ? '云端已连 · P2P 就绪' : '信令已连 · 仅设备码')
+                                : (acc.hasSignalUrl ? '正在连接信令...' : '点击配置 Cloudflare 信令'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded, size: 16, color: Color(0xFF94A3B8)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Clean modal dialog for Same-Account Login/Registration & Cloudflare Signaling URL config.
+class _CloudAccountDialog extends StatefulWidget {
+  const _CloudAccountDialog({required this.controller});
+
+  final SessionController controller;
+
+  @override
+  State<_CloudAccountDialog> createState() => _CloudAccountDialogState();
+}
+
+class _CloudAccountDialogState extends State<_CloudAccountDialog> {
+  late final TextEditingController _urlCtrl;
+  late final TextEditingController _userCtrl;
+  final TextEditingController _passCtrl = TextEditingController();
+  bool _isRegister = false;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final acc = widget.controller.cloudSignal.account;
+    _urlCtrl = TextEditingController(text: acc.signalUrl);
+    _userCtrl = TextEditingController(text: acc.username);
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitAuth() async {
+    final url = _urlCtrl.text.trim();
+    final user = _userCtrl.text.trim();
+    final pass = _passCtrl.text;
+    if (url.isEmpty) {
+      setState(() => _error = '请输入 Cloudflare Worker 信令地址');
+      return;
+    }
+    if (user.length < 3) {
+      setState(() => _error = '账号需至少 3 位字符（邮箱或用户名）');
+      return;
+    }
+    if (pass.length < 6) {
+      setState(() => _error = '密码需至少 6 位');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final cloud = widget.controller.cloudSignal;
+    final err = _isRegister
+        ? await cloud.registerAccount(signalUrl: url, username: user, password: pass)
+        : await cloud.loginAccount(signalUrl: url, username: user, password: pass);
+    if (!mounted) return;
+    if (err != null) {
+      setState(() {
+        _busy = false;
+        _error = err;
+      });
+    } else {
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _saveSignalOnly() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    await widget.controller.cloudSignal.updateSignalUrl(_urlCtrl.text.trim());
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cloud = widget.controller.cloudSignal;
+    final acc = cloud.account;
+
+    return Dialog(
+      backgroundColor: Colors.white,
+      surfaceTintColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: SizedBox(
+        width: 440,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 18, 24, 22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(7),
+                    child: Image.asset(
+                      'assets/images/zerobound_icon.png',
+                      width: 26,
+                      height: 26,
+                      fit: BoxFit.cover,
+                      errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
+                          const Icon(Icons.cloud_outlined, color: Color(0xFF1677FF)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    acc.isSignedIn ? '跨网同账号管理' : '登录同账号 · 跨网 P2P 打洞',
+                    style: const TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '在多台电脑登录同一账号后，跨网设备将自动出现在「全部设备」中并支持免密一键 P2P 打洞直连。',
+                style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _urlCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Cloudflare 信令服务地址 (Workers URL)',
+                  hintText: 'https://zerobound-signal.<你的子域>.workers.dev',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (acc.isSignedIn) ...<Widget>[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          const Text('当前账号：', style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B))),
+                          Text(
+                            acc.username,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                          const Spacer(),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: cloud.connected
+                                  ? const Color(0xFFDCFCE7)
+                                  : const Color(0xFFFEF3C7),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              cloud.connected ? '云端在线' : '重连中',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: cloud.connected
+                                    ? const Color(0xFF15803D)
+                                    : const Color(0xFFB45309),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '已同步同账号其他设备：${cloud.accountDevices.length} 台',
+                        style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: <Widget>[
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFDC2626)),
+                      onPressed: _busy
+                          ? null
+                          : () async {
+                              await cloud.logout();
+                              if (context.mounted) Navigator.of(context).pop();
+                            },
+                      child: const Text('退出登录'),
+                    ),
+                    const Spacer(),
+                    FilledButton(
+                      style: FilledButton.styleFrom(backgroundColor: const Color(0xFF1677FF)),
+                      onPressed: _busy ? null : _saveSignalOnly,
+                      child: const Text('保存地址并重连'),
+                    ),
+                  ],
+                ),
+              ] else ...<Widget>[
+                Row(
+                  children: <Widget>[
+                    ChoiceChip(
+                      label: const Text('登录账号'),
+                      selected: !_isRegister,
+                      onSelected: (_) => setState(() => _isRegister = false),
+                    ),
+                    const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: const Text('注册新账号'),
+                      selected: _isRegister,
+                      onSelected: (_) => setState(() => _isRegister = true),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _userCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '账号（用户名或邮箱）',
+                    hintText: '例如 jshan@example.com',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: '密码（至少 6 位）',
+                    isDense: true,
+                  ),
+                  onSubmitted: (_) => unawaited(_submitAuth()),
+                ),
+                if (_error != null) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Text(_error!, style: const TextStyle(fontSize: 12, color: Color(0xFFDC2626))),
+                ],
+                const SizedBox(height: 16),
+                Row(
+                  children: <Widget>[
+                    TextButton(
+                      onPressed: _busy ? null : _saveSignalOnly,
+                      child: const Text('仅保存信令地址（9位码）'),
+                    ),
+                    const Spacer(),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF1677FF),
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
+                      ),
+                      onPressed: _busy ? null : _submitAuth,
+                      child: Text(
+                        _busy ? '连接中...' : (_isRegister ? '注册并登录' : '登录并同步设备'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );

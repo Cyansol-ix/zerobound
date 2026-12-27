@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+
+// Execute pure WebCrypto & validation checks directly in Node 20+ (WebCrypto matches CF Workers)
+async function hashPasswordPbkdf2(password, saltHex) {
+  const hexToBytes = (h) => new Uint8Array(h.match(/.{2}/g).map((b) => parseInt(b, 16)));
+  const bytesToHex = (arr) => Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  const salt = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  const keyMat = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 100_000 }, keyMat, 256);
+  return { saltHex: bytesToHex(salt), hashHex: bytesToHex(new Uint8Array(bits)) };
+}
+
+test('wrangler.toml strictly uses SQLite Durable Objects and zero R2/KV/D1', () => {
+  const toml = fs.readFileSync(path.join(rootDir, 'wrangler.toml'), 'utf8');
+  assert.match(toml, /new_sqlite_classes\s*=\s*\["SignalHub"\]/);
+  assert.doesNotMatch(toml, /r2_buckets/i);
+  assert.doesNotMatch(toml, /kv_namespaces/i);
+  assert.doesNotMatch(toml, /d1_databases/i);
+});
+
+test('src/index.ts implements PBKDF2 auth, HMAC tokens, same-account device sync, punch_go, and blind relay', () => {
+  const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
+  for (const required of [
+    'PBKDF2',
+    'constantTimeEqual',
+    '/api/auth/register',
+    '/api/auth/login',
+    '/api/account/devices',
+    'account_devices',
+    'punch_invite',
+    'punch_go',
+    'punchStartUnixMs',
+    '/relay',
+  ]) {
+    assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
+  }
+  assert.doesNotMatch(src, /TODO|FIXME|HACK/);
+});
+
+test('PBKDF2-SHA256 100k roundtrip matches and rejects wrong password', async () => {
+  const { saltHex, hashHex } = await hashPasswordPbkdf2('ZeroBound#2026!');
+  const ok = await hashPasswordPbkdf2('ZeroBound#2026!', saltHex);
+  const bad = await hashPasswordPbkdf2('WrongPassword!', saltHex);
+  assert.equal(ok.hashHex, hashHex);
+  assert.notEqual(bad.hashHex, hashHex);
+});

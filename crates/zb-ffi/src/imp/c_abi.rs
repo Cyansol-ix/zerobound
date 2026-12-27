@@ -8,7 +8,7 @@
 //! - Every `extern "C"` entry point validates pointers against null and catches Rust panics via
 //!   `std::panic::catch_unwind` to guarantee UB-free FFI boundaries.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
@@ -363,4 +363,103 @@ pub unsafe extern "C" fn zb_ffi_disconnect_host(
         Ok(Err(err)) => map_ffi_error(&err),
         Err(_) => ZB_FFI_ERR_PANIC,
     }
+}
+
+fn string_to_c_ptr(s: String) -> *mut c_char {
+    match CString::new(s) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => match CString::new("{\"ok\":false,\"error\":\"nul_in_string\"}") {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => core::ptr::null_mut(),
+        },
+    }
+}
+
+/// Returns this process's stable P2P cryptographic identity JSON (`deviceId`, `ed25519PubHex`,
+/// `x25519PubHex`). Caller must release the returned pointer with `zb_p2p_free_string`.
+#[no_mangle]
+pub extern "C" fn zb_p2p_identity_json() -> *mut c_char {
+    match catch_unwind(zb_net::local_identity_json) {
+        Ok(json) => string_to_c_ptr(json),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Prepares a warm tuned UDP socket (`4 MiB` buffers), probes dual STUN servers (default
+/// Cloudflare STUN + secondary STUN) + global IPv6 + primary LAN IPv4, and returns candidate JSON.
+///
+/// # Safety
+/// `stun_csv` may be null (uses defaults) or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn zb_p2p_prepare_json(stun_csv: *const c_char) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let csv = if stun_csv.is_null() {
+            ""
+        } else {
+            // SAFETY: Caller guarantees `stun_csv` is a valid NUL-terminated C string when non-null.
+            unsafe { CStr::from_ptr(stun_csv) }.to_str().unwrap_or("")
+        };
+        match zb_net::prepare_p2p_socket(csv) {
+            Ok(prep) => zb_net::prepared_socket_to_json(&prep),
+            Err(err) => format!("{{\"ok\":false,\"error\":\"{}\"}}", err.replace('"', "'")),
+        }
+    }));
+    match result {
+        Ok(json) => string_to_c_ptr(json),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Starts a background Host or Client 6-tier P2P punch + 1-RTT `Noise_IK` + in-place AEAD
+/// encrypted tunnel session from JSON config. Returns `{ok, sessionHandle, localTunnelPort,
+/// relayBridgePort}`.
+///
+/// # Safety
+/// `config_json` must be a non-null, valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn zb_p2p_start_session_json(config_json: *const c_char) -> *mut c_char {
+    if config_json.is_null() {
+        return string_to_c_ptr("{\"ok\":false,\"error\":\"null_config\"}".to_owned());
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `config_json` was checked non-null and caller guarantees valid NUL termination.
+        let raw = unsafe { CStr::from_ptr(config_json) }.to_str().unwrap_or("");
+        zb_net::start_p2p_session_from_json(raw)
+    }));
+    match result {
+        Ok(json) => string_to_c_ptr(json),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Polls the live status JSON of an active P2P session (`state`, `linkBadge`, `rttMs`,
+/// `peerAddr`, `localTunnelPort`, `relayBridgePort`, `needRelay`, `upgradedToP2p`, `error`).
+#[no_mangle]
+pub extern "C" fn zb_p2p_poll_status_json(session_handle: u64) -> *mut c_char {
+    match catch_unwind(|| zb_net::poll_p2p_session_json(session_handle)) {
+        Ok(json) => string_to_c_ptr(json),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Gracefully shuts down an active P2P session and releases all sockets and buffers.
+#[no_mangle]
+pub extern "C" fn zb_p2p_stop_session(session_handle: u64) {
+    let _ = catch_unwind(|| zb_net::stop_p2p_session(session_handle));
+}
+
+/// Frees a C string previously returned by `zb_p2p_*_json`. Safely ignores null pointers.
+///
+/// # Safety
+/// `ptr` must either be null or a pointer previously returned by `zb_p2p_*_json` that has not yet
+/// been freed.
+#[no_mangle]
+pub unsafe extern "C" fn zb_p2p_free_string(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller contract guarantees `ptr` came from `CString::into_raw` in this module.
+        let _ = unsafe { CString::from_raw(ptr) };
+    }));
 }

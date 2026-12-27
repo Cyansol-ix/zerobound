@@ -1,0 +1,2271 @@
+//! End-to-end cross-network P2P engine bridging ZeroBound's 6-tier NAT traversal waterfall,
+//! RFC 5389 dual-STUN probing, 1-RTT `Noise_IK` handshake, in-place `ZbAeadCipher` encryption,
+//! 128-bit `AntiReplayTracker`, 4B `SessionID` 0-RTT migration, and Tier 5 encrypted Relay
+//! fallback with a 30-second silent P2P upgrader.
+//!
+//! Designed so both macOS and Windows zero-copy hardware H.264 engines (`MacLiveHost` /
+//! `MainFlutterWindowLive` / `zb_live_h264_win`) stream seamlessly across arbitrary NATs without
+//! modifying any Milestone 0 locked contract files.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rand::RngCore;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
+use zb_crypto::{
+    AntiReplayTracker, CipherSuite, InMemoryTrustStore, LocalDeviceKeypair, NoiseHandshakeSession,
+    NoiseIkSession, SessionAead, TrustStore, TrustedPeerRecord, ZbAeadCipher, expand_seq_64,
+};
+use zb_proto::wire::write_punch_probe;
+use zb_proto::{
+    AEAD_TAG_BYTES, ChannelId, DeviceId, PACKET_HEADROOM_BYTES, PacketSlot, PunchProbePacket,
+    WAN_RELAY_FALLBACK_TIMEOUT_MS,
+};
+
+use crate::contract::{
+    MAX_SYMMETRIC_DURATION_MS, MAX_SYMMETRIC_PROBE_BYTES, MAX_SYMMETRIC_SOCKETS,
+    MAX_SYMMETRIC_TARGET_PORTS, NatBehaviorType, SOCKET_RECV_SEND_BUF_BYTES,
+};
+use crate::imp::punch_cone::{
+    PUNCH_FLAG_IS_HOST_SENDER, PUNCH_MSG_ACK, PUNCH_MSG_PROBE, PUNCH_MSG_RELAY_UPGRADE,
+    PUNCH_TIER_IPV6, PUNCH_TIER_LAN, PUNCH_TIER_PORTMAP, PUNCH_TIER_STUN_CONE,
+    PUNCH_TIER_SYMMETRIC, build_signed_punch_probe, verify_incoming_punch_probe,
+};
+use crate::imp::symmetric_punch::{build_linear_delta_ports, sample_unique_target_ports};
+use crate::imp::waterfall::is_global_unicast_ipv6;
+
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_BINDING_REQUEST: u16 = 0x0001;
+const STUN_BINDING_SUCCESS: u16 = 0x0101;
+const STUN_ATTR_MAPPED_ADDR: u16 = 0x0001;
+const STUN_ATTR_XOR_MAPPED_ADDR: u16 = 0x0020;
+
+const OUTER_HDR_BYTES: usize = 12;
+const MAX_TUNNEL_PLAINTEXT_BYTES: usize = 1140; // 12 + 1140 + 16 = 1168B <= 1200B MTU
+const INNER_DATA_HDR_BYTES: usize = 4; // [stream_seq: u32]
+const INNER_ACK_BYTES: usize = 12; // [ack_seq: u32][sack_bits: u64]
+const MAX_INFLIGHT_PACKETS: usize = 256;
+const CGNAT_KEEPALIVE_SECS: u64 = 15;
+const RELAY_UPGRADE_INTERVAL_SECS: u64 = 30;
+const HANDSHAKE_TIMEOUT_MS: u64 = 3_500;
+
+const TUNNEL_CH_DATA: u8 = ChannelId::ReliableControl as u8; // 0x04
+const TUNNEL_CH_ACK: u8 = ChannelId::ProbeHeartbeat as u8; // 0x05
+const TUNNEL_CH_NOISE: u8 = ChannelId::Handshake as u8; // 0xF0
+const TUNNEL_CH_PUNCH: u8 = ChannelId::PunchProbe as u8; // 0xF1
+
+const PUNCH_WIRE_BYTES: usize = core::mem::size_of::<PunchProbePacket>();
+
+#[inline]
+fn encode_punch_bytes(pkt: &PunchProbePacket) -> [u8; PUNCH_WIRE_BYTES] {
+    let mut out = [0u8; PUNCH_WIRE_BYTES];
+    let _ = write_punch_probe(pkt, &mut out);
+    out
+}
+
+const DATA_FLAG_FIN: u8 = 0x01;
+const ACK_FLAG_KEEPALIVE: u8 = 0x01;
+
+/// Wire candidate exchanged over signaling (`services/zb-signal-cf`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelCandidate {
+    pub kind: String, // "lan" | "ipv6" | "port_mapped" | "stun" | "relay"
+    pub addr: SocketAddr,
+    pub priority: u32,
+}
+
+/// Prepared warm UDP socket + dual-STUN NAT classification result.
+#[derive(Debug, Clone)]
+pub struct PreparedP2pSocket {
+    pub handle: u64,
+    pub local_port: u16,
+    pub nat_type: NatBehaviorType,
+    pub nat_port_delta: i16,
+    pub candidates: Vec<TunnelCandidate>,
+}
+
+/// Parameters required to launch a Host or Client P2P punch + encrypted tunnel session.
+#[derive(Debug, Clone)]
+pub struct P2pSessionLaunchConfig {
+    pub prepared_handle: u64,
+    pub is_host: bool,
+    pub session_id: u32,
+    pub session_token: u32,
+    pub punch_key: [u8; 32],
+    pub punch_start_unix_ms: u64,
+    pub server_unix_ms: u64,
+    pub punch_delay_ms: Option<u64>,
+    pub peer_x25519_pub: [u8; 32],
+    pub peer_ed25519_pub: [u8; 32],
+    pub peer_nat_type: NatBehaviorType,
+    pub peer_nat_delta: i16,
+    pub peer_candidates: Vec<TunnelCandidate>,
+    pub host_target_port: u16,
+}
+
+/// Live observable state for UI / FFI status polling.
+#[derive(Debug, Clone)]
+pub struct P2pSessionStatus {
+    pub state: String, // "punching" | "handshaking" | "connected" | "need_relay" | "failed" | "closed"
+    pub link_badge: u8, // 0=LAN, 1=IPv6 P2P, 2=NAT Punch P2P, 3=Relay
+    pub rtt_ms: f32,
+    pub peer_addr: String,
+    pub local_tunnel_port: u16,
+    pub relay_bridge_port: u16,
+    pub need_relay: bool,
+    pub upgraded_to_p2p: bool,
+    pub error: String,
+}
+
+struct WarmSocketEntry {
+    v4_socket: std::net::UdpSocket,
+    v6_socket: Option<std::net::UdpSocket>,
+    nat_type: NatBehaviorType,
+    created_at: Instant,
+}
+
+struct ActiveSessionEntry {
+    shutdown_tx: watch::Sender<bool>,
+    state: Arc<Mutex<P2pSessionStatus>>,
+}
+
+struct BridgeContext {
+    transport_sid: u32,
+    cfg: P2pSessionLaunchConfig,
+    upgrade_udp: Option<Arc<UdpSocket>>,
+    status_state: Arc<Mutex<P2pSessionStatus>>,
+    link_badge_atomic: Arc<AtomicU8>,
+    rtt_us_atomic: Arc<AtomicU32>,
+    upgraded_atomic: Arc<AtomicBool>,
+}
+
+struct P2pRegistry {
+    runtime: tokio::runtime::Runtime,
+    identity: LocalDeviceKeypair,
+    next_handle: AtomicU64,
+    warm_sockets: Mutex<HashMap<u64, WarmSocketEntry>>,
+    sessions: Mutex<HashMap<u64, ActiveSessionEntry>>,
+}
+
+static REGISTRY: OnceLock<P2pRegistry> = OnceLock::new();
+
+fn registry() -> &'static P2pRegistry {
+    REGISTRY.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("zb-p2p")
+            .enable_all()
+            .build()
+            .expect("failed to initialize zb-p2p tokio runtime");
+        P2pRegistry {
+            runtime,
+            identity: LocalDeviceKeypair::generate(),
+            next_handle: AtomicU64::new(1),
+            warm_sockets: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    })
+}
+
+/// Returns this process's stable identity (Ed25519 + X25519 public keys & derived DeviceId).
+pub fn local_identity_json() -> String {
+    let reg = registry();
+    let dev_id = reg.identity.device_id();
+    format!(
+        "{{\"deviceId\":\"{}\",\"ed25519PubHex\":\"{}\",\"x25519PubHex\":\"{}\"}}",
+        bytes_to_hex(&dev_id.0),
+        bytes_to_hex(&reg.identity.ed25519_public_bytes()),
+        bytes_to_hex(&reg.identity.x25519_public_bytes()),
+    )
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let raw = trimmed.as_bytes();
+    for i in (0..raw.len()).step_by(2) {
+        let hi = hex_nibble(raw[i])?;
+        let lo = hex_nibble(raw[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn nat_type_to_wire(nat: NatBehaviorType) -> &'static str {
+    match nat {
+        NatBehaviorType::OpenInternet => "open",
+        NatBehaviorType::FullConeNat1 => "full_cone",
+        NatBehaviorType::AddressRestrictedNat2 => "restricted_cone",
+        NatBehaviorType::PortRestrictedNat3 => "port_restricted_cone",
+        NatBehaviorType::SymmetricLinearDeltaNat4 => "symmetric_linear",
+        NatBehaviorType::SymmetricRandomNat4 => "symmetric_random",
+        NatBehaviorType::Unknown => "unknown",
+    }
+}
+
+pub fn nat_type_from_wire(s: &str) -> NatBehaviorType {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "open" | "open_internet" => NatBehaviorType::OpenInternet,
+        "full_cone" | "nat1" => NatBehaviorType::FullConeNat1,
+        "restricted_cone" | "nat2" => NatBehaviorType::AddressRestrictedNat2,
+        "port_restricted_cone" | "cone" | "nat3" => NatBehaviorType::PortRestrictedNat3,
+        "symmetric_linear" | "symmetric_delta" => NatBehaviorType::SymmetricLinearDeltaNat4,
+        "symmetric_random" | "symmetric" | "nat4" => NatBehaviorType::SymmetricRandomNat4,
+        _ => NatBehaviorType::Unknown,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5389 STUN Binding Request / XOR-MAPPED-ADDRESS Parser (zero deps)
+// ---------------------------------------------------------------------------
+
+/// Builds a 20-byte RFC 5389 STUN Binding Request with a random 12-byte transaction ID.
+pub fn build_stun_binding_request(tx_id: &[u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+    pkt[2..4].copy_from_slice(&0u16.to_be_bytes());
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt[8..20].copy_from_slice(tx_id);
+    pkt
+}
+
+/// Parses an RFC 5389 STUN Binding Response, verifying `tx_id` and extracting
+/// `XOR-MAPPED-ADDRESS` (preferred) or `MAPPED-ADDRESS`.
+pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Option<SocketAddr> {
+    if buf.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if msg_type != STUN_BINDING_SUCCESS || cookie != STUN_MAGIC_COOKIE {
+        return None;
+    }
+    if &buf[8..20] != expected_tx_id {
+        return None;
+    }
+    let end = (20 + msg_len).min(buf.len());
+    let mut offset = 20;
+    let mut mapped_fallback: Option<SocketAddr> = None;
+
+    while offset + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+        let attr_len = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
+        offset += 4;
+        if offset + attr_len > end {
+            break;
+        }
+        let val = &buf[offset..offset + attr_len];
+        if attr_type == STUN_ATTR_XOR_MAPPED_ADDR && attr_len >= 8 {
+            let family = val[1];
+            let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+            if family == 0x01 && attr_len >= 8 {
+                let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
+                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport));
+            } else if family == 0x02 && attr_len >= 20 {
+                let mut mask = [0u8; 16];
+                mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                mask[4..16].copy_from_slice(expected_tx_id);
+                let mut octets = [0u8; 16];
+                for i in 0..16 {
+                    octets[i] = val[4 + i] ^ mask[i];
+                }
+                return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), xport));
+            }
+        } else if attr_type == STUN_ATTR_MAPPED_ADDR && attr_len >= 8 {
+            let family = val[1];
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            if family == 0x01 {
+                mapped_fallback = Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(val[4], val[5], val[6], val[7])),
+                    port,
+                ));
+            }
+        }
+        // STUN attributes are padded to 4-byte boundaries.
+        let padded = (attr_len + 3) & !3;
+        offset += padded;
+    }
+    mapped_fallback
+}
+
+fn bind_tuned_udp_v4(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    sock.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port).into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    std_sock.set_nonblocking(true)?;
+    Ok(std_sock)
+}
+
+fn bind_tuned_udp_v6(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_only_v6(true);
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    sock.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    std_sock.set_nonblocking(true)?;
+    Ok(std_sock)
+}
+
+fn probe_single_stun_sync(
+    sock: &std::net::UdpSocket,
+    server: SocketAddr,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    let mut tx_id = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut tx_id);
+    let req = build_stun_binding_request(&tx_id);
+    let deadline = Instant::now() + timeout;
+    let mut last_send = Instant::now() - Duration::from_secs(1);
+    let mut buf = [0u8; 512];
+
+    while Instant::now() < deadline {
+        if last_send.elapsed() >= Duration::from_millis(120) {
+            let _ = sock.send_to(&req, server);
+            last_send = Instant::now();
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, _src)) => {
+                if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                    return Some(mapped);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+fn detect_local_ipv4_route() -> Option<Ipv4Addr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("1.1.1.1:80").ok()?;
+    match probe.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(v4),
+        _ => None,
+    }
+}
+
+fn detect_local_global_ipv6() -> Option<Ipv6Addr> {
+    let probe = std::net::UdpSocket::bind("[::]:0").ok()?;
+    probe.connect("[2606:4700:4700::1111]:80").ok()?;
+    match probe.local_addr().ok()?.ip() {
+        IpAddr::V6(v6) if is_global_unicast_ipv6(v6) => Some(v6),
+        _ => None,
+    }
+}
+
+/// Allocates a warm UDP socket (kept alive for subsequent synchronized punching), runs dual-STUN
+/// against Cloudflare STUN + secondary STUN to determine NAT behavior and port stride, detects
+/// global IPv6 and primary LAN IPv4, and returns a JSON summary.
+pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, String> {
+    let reg = registry();
+
+    // Evict stale unused warm sockets (> 60s old) so standby footprint stays bounded.
+    if let Ok(mut map) = reg.warm_sockets.lock() {
+        map.retain(|_, entry| entry.created_at.elapsed() < Duration::from_secs(60));
+    }
+
+    let v4_sock = bind_tuned_udp_v4(0).map_err(|e| format!("udp v4 bind: {e}"))?;
+    let local_port = v4_sock
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?
+        .port();
+
+    let mut candidates = Vec::new();
+
+    if let Some(lan_v4) = detect_local_ipv4_route() {
+        candidates.push(TunnelCandidate {
+            kind: "lan".to_owned(),
+            addr: SocketAddr::new(IpAddr::V4(lan_v4), local_port),
+            priority: 1000,
+        });
+    }
+
+    let v6_sock = if let Some(global_v6) = detect_local_global_ipv6() {
+        match bind_tuned_udp_v6(0) {
+            Ok(s6) => {
+                if let Ok(a6) = s6.local_addr() {
+                    candidates.push(TunnelCandidate {
+                        kind: "ipv6".to_owned(),
+                        addr: SocketAddr::new(IpAddr::V6(global_v6), a6.port()),
+                        priority: 900,
+                    });
+                }
+                Some(s6)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    // Resolve STUN server list (default: Cloudflare STUN + secondary STUN for Cone vs Symmetric check)
+    let raw_list = if stun_servers_csv.trim().is_empty() {
+        "stun.cloudflare.com:3478,stun.miwifi.com:3478,stun.l.google.com:19302"
+    } else {
+        stun_servers_csv
+    };
+
+    let mut resolved_stuns: Vec<SocketAddr> = Vec::new();
+    for entry in raw_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(addrs) = entry.to_socket_addrs() {
+            if let Some(v4_addr) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                if !resolved_stuns.iter().any(|x| x.ip() == v4_addr.ip()) {
+                    resolved_stuns.push(v4_addr);
+                }
+            }
+        }
+        if resolved_stuns.len() >= 3 {
+            break;
+        }
+    }
+
+    let mut stun_results: Vec<SocketAddr> = Vec::new();
+    for srv in resolved_stuns.iter().take(2) {
+        if let Some(mapped) = probe_single_stun_sync(&v4_sock, *srv, Duration::from_millis(380)) {
+            stun_results.push(mapped);
+        }
+    }
+    // If one of the first two timed out and a third fallback exists, probe it for dual-STUN comparison.
+    if stun_results.len() < 2 && resolved_stuns.len() >= 3 {
+        if let Some(mapped) =
+            probe_single_stun_sync(&v4_sock, resolved_stuns[2], Duration::from_millis(380))
+        {
+            stun_results.push(mapped);
+        }
+    }
+
+    let (nat_type, nat_port_delta) = match stun_results.as_slice() {
+        [a, b, ..] if a == b => {
+            if let Some(lan_v4) = detect_local_ipv4_route() {
+                if IpAddr::V4(lan_v4) == a.ip() && local_port == a.port() {
+                    (NatBehaviorType::OpenInternet, 0)
+                } else {
+                    (NatBehaviorType::PortRestrictedNat3, 0)
+                }
+            } else {
+                (NatBehaviorType::PortRestrictedNat3, 0)
+            }
+        }
+        [a, b, ..] if a.ip() == b.ip() => {
+            let delta = i32::from(b.port()) - i32::from(a.port());
+            if delta != 0 && delta.abs() <= 64 {
+                (NatBehaviorType::SymmetricLinearDeltaNat4, delta as i16)
+            } else {
+                (NatBehaviorType::SymmetricRandomNat4, 0)
+            }
+        }
+        [_only] => (NatBehaviorType::PortRestrictedNat3, 0),
+        _ => (NatBehaviorType::Unknown, 0),
+    };
+
+    let mut seen_stun = HashSet::new();
+    for (idx, mapped) in stun_results.into_iter().enumerate() {
+        if seen_stun.insert(mapped) {
+            candidates.push(TunnelCandidate {
+                kind: "stun".to_owned(),
+                addr: mapped,
+                priority: 700u32.saturating_sub(idx as u32 * 10),
+            });
+        }
+    }
+
+    let handle = reg.next_handle.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = reg.warm_sockets.lock() {
+        map.insert(
+            handle,
+            WarmSocketEntry {
+                v4_socket: v4_sock,
+                v6_socket: v6_sock,
+                nat_type,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    Ok(PreparedP2pSocket {
+        handle,
+        local_port,
+        nat_type,
+        nat_port_delta,
+        candidates,
+    })
+}
+
+pub fn prepared_socket_to_json(prep: &PreparedP2pSocket) -> String {
+    let mut cands = String::from("[");
+    for (i, c) in prep.candidates.iter().enumerate() {
+        if i > 0 {
+            cands.push(',');
+        }
+        cands.push_str(&format!(
+            "{{\"kind\":\"{}\",\"addr\":\"{}\",\"priority\":{}}}",
+            json_escape(&c.kind),
+            json_escape(&c.addr.to_string()),
+            c.priority
+        ));
+    }
+    cands.push(']');
+    format!(
+        "{{\"ok\":true,\"handle\":{},\"localPort\":{},\"natType\":\"{}\",\"natPortDelta\":{},\"candidates\":{}}}",
+        prep.handle,
+        prep.local_port,
+        nat_type_to_wire(prep.nat_type),
+        prep.nat_port_delta,
+        cands
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 6-Tier P2P Punch (0xF1 HMAC-BLAKE2s-128) + Tier 4 Bounded Symmetric Burst
+// ---------------------------------------------------------------------------
+
+enum PunchHit {
+    Direct {
+        socket: Arc<UdpSocket>,
+        peer_addr: SocketAddr,
+        link_badge: u8, // 0=LAN, 1=IPv6, 2=NAT Punch
+        rtt_us: u32,
+    },
+    NeedRelay {
+        v4_socket: Arc<UdpSocket>,
+    },
+}
+
+fn badge_for_candidate_kind(kind: &str, addr: SocketAddr) -> (u8, u8) {
+    match kind {
+        "lan" => (0, PUNCH_TIER_LAN),
+        "ipv6" => (1, PUNCH_TIER_IPV6),
+        "port_mapped" => (2, PUNCH_TIER_PORTMAP),
+        _ => {
+            if addr.is_ipv6() {
+                (1, PUNCH_TIER_IPV6)
+            } else {
+                (2, PUNCH_TIER_STUN_CONE)
+            }
+        }
+    }
+}
+
+async fn execute_p2p_waterfall(
+    v4_std: std::net::UdpSocket,
+    v6_std: Option<std::net::UdpSocket>,
+    local_nat: NatBehaviorType,
+    cfg: &P2pSessionLaunchConfig,
+) -> PunchHit {
+    let v4 = match UdpSocket::from_std(v4_std) {
+        Ok(s) => Arc::new(s),
+        Err(_) => {
+            let fallback = UdpSocket::bind("0.0.0.0:0").await.expect("fallback udp bind");
+            return PunchHit::NeedRelay {
+                v4_socket: Arc::new(fallback),
+            };
+        }
+    };
+    let v6 = v6_std.and_then(|s| UdpSocket::from_std(s).ok()).map(Arc::new);
+
+    // Synchronized countdown alignment (<10ms window, OWD-compensated, safely clamped to <= 250ms)
+    let align_delay_ms = if let Some(d) = cfg.punch_delay_ms {
+        d.min(250)
+    } else if cfg.punch_start_unix_ms > cfg.server_unix_ms {
+        (cfg.punch_start_unix_ms - cfg.server_unix_ms).min(250)
+    } else {
+        0
+    };
+    if align_delay_ms > 5 {
+        tokio::time::sleep(Duration::from_millis(align_delay_ms)).await;
+    }
+
+    let start_instant = Instant::now();
+    let total_deadline = start_instant + Duration::from_millis(WAN_RELAY_FALLBACK_TIMEOUT_MS);
+    let sender_flags = if cfg.is_host { PUNCH_FLAG_IS_HOST_SENDER } else { 0 };
+
+    // Partition candidates by address family, ordered by priority descending
+    let mut v4_targets: Vec<(SocketAddr, u8, u8)> = Vec::new();
+    let mut v6_targets: Vec<(SocketAddr, u8, u8)> = Vec::new();
+    let mut sorted_cands = cfg.peer_candidates.clone();
+    sorted_cands.sort_by_key(|a| std::cmp::Reverse(a.priority));
+
+    for c in &sorted_cands {
+        let (badge, tier_id) = badge_for_candidate_kind(&c.kind, c.addr);
+        if c.addr.is_ipv4() && !v4_targets.iter().any(|(a, _, _)| *a == c.addr) {
+            v4_targets.push((c.addr, badge, tier_id));
+        } else if c.addr.is_ipv6() && !v6_targets.iter().any(|(a, _, _)| *a == c.addr) {
+            v6_targets.push((c.addr, badge, tier_id));
+        }
+    }
+
+    let need_symmetric = matches!(
+        local_nat,
+        NatBehaviorType::SymmetricLinearDeltaNat4 | NatBehaviorType::SymmetricRandomNat4
+    ) || matches!(
+        cfg.peer_nat_type,
+        NatBehaviorType::SymmetricLinearDeltaNat4 | NatBehaviorType::SymmetricRandomNat4
+    );
+
+    // Tier 4 bounded temporary sockets (allocated ONLY on demand, strictly <= 64, dropped immediately!)
+    let mut sym_sockets: Vec<Arc<UdpSocket>> = Vec::new();
+    let mut sym_started = false;
+    let mut sym_wire_bytes: usize = 0;
+    let mut sym_start_instant: Option<Instant> = None;
+
+    let mut seq: u32 = 1;
+    let mut buf_v4 = [0u8; 256];
+    let mut buf_v6 = [0u8; 256];
+    let mut ack_received_from: Option<(Arc<UdpSocket>, SocketAddr, u8, u32)> = None;
+    let mut peer_probed_from: Option<(Arc<UdpSocket>, SocketAddr, u8)> = None;
+
+    while Instant::now() < total_deadline {
+        let send_ts_us32 = (unix_now_ms().saturating_mul(1000)) as u32;
+
+        // Fire Tier 0 (LAN), Tier 2 (PortMap), Tier 3 (STUN Cone) on warm IPv4 socket
+        for &(target, _badge, tier_id) in &v4_targets {
+            let probe = build_signed_punch_probe(
+                &cfg.punch_key,
+                PUNCH_MSG_PROBE,
+                tier_id,
+                sender_flags,
+                seq,
+                send_ts_us32,
+                cfg.session_token,
+            );
+            let _ = v4.send_to(&encode_punch_bytes(&probe), target).await;
+            seq = seq.wrapping_add(1);
+        }
+
+        // Fire Tier 1 (Global IPv6 SPI pinhole punch) concurrently
+        if let Some(ref s6) = v6 {
+            for &(target, _badge, tier_id) in &v6_targets {
+                let probe = build_signed_punch_probe(
+                    &cfg.punch_key,
+                    PUNCH_MSG_PROBE,
+                    tier_id,
+                    sender_flags,
+                    seq,
+                    send_ts_us32,
+                    cfg.session_token,
+                );
+                let _ = s6.send_to(&encode_punch_bytes(&probe), target).await;
+                seq = seq.wrapping_add(1);
+            }
+        }
+
+        // Trigger Tier 4 Symmetric NAT punch after 180ms if direct candidates haven't connected
+        if need_symmetric && !sym_started && start_instant.elapsed() >= Duration::from_millis(180) {
+            sym_started = true;
+            sym_start_instant = Some(Instant::now());
+
+            // Pick peer's STUN IPv4 base address for port-stride + birthday paradox burst
+            if let Some(&(base_addr, _, _)) = v4_targets
+                .iter()
+                .find(|(_, badge, _)| *badge == 2)
+                .or_else(|| v4_targets.first())
+            {
+                let mut target_ports: Vec<u16> = Vec::new();
+                if cfg.peer_nat_delta != 0 {
+                    target_ports.extend(build_linear_delta_ports(
+                        base_addr.port(),
+                        cfg.peer_nat_delta,
+                        32,
+                    ));
+                }
+                let remaining = MAX_SYMMETRIC_TARGET_PORTS.saturating_sub(target_ports.len());
+                if remaining > 0 {
+                    target_ports.extend(sample_unique_target_ports(1024, 65535, remaining));
+                }
+                target_ports.truncate(MAX_SYMMETRIC_TARGET_PORTS);
+
+                // Spawn bounded extra sockets strictly <= MAX_SYMMETRIC_SOCKETS - 1 (63 + warm = 64)
+                let extra_count = (MAX_SYMMETRIC_SOCKETS - 1).min(target_ports.len());
+                for _ in 0..extra_count {
+                    if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+                        sym_sockets.push(Arc::new(s));
+                    }
+                }
+
+                // Distribute probes strictly within < 25 KB budget (AGENTS.md §1.4 & §4.4)
+                let est_wire_len = PUNCH_WIRE_BYTES + 28; // IP+UDP overhead
+                for (i, &port) in target_ports.iter().enumerate() {
+                    if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
+                        break;
+                    }
+                    let sock = if sym_sockets.is_empty() {
+                        &v4
+                    } else {
+                        &sym_sockets[i % sym_sockets.len()]
+                    };
+                    let probe = build_signed_punch_probe(
+                        &cfg.punch_key,
+                        PUNCH_MSG_PROBE,
+                        PUNCH_TIER_SYMMETRIC,
+                        sender_flags,
+                        seq,
+                        send_ts_us32,
+                        cfg.session_token,
+                    );
+                    let dst = SocketAddr::new(base_addr.ip(), port);
+                    if sock.send_to(&encode_punch_bytes(&probe), dst).await.is_ok() {
+                        sym_wire_bytes += est_wire_len;
+                    }
+                    seq = seq.wrapping_add(1);
+                }
+            }
+        }
+
+        // Enforce Tier 4 hard 1.2s duration cap & immediate socket cleanup
+        if let Some(sym_t0) = sym_start_instant {
+            if sym_t0.elapsed() >= Duration::from_millis(MAX_SYMMETRIC_DURATION_MS)
+                && !sym_sockets.is_empty()
+            {
+                sym_sockets.clear();
+            }
+        }
+
+        // Poll incoming replies for 40ms across v4, v6, and any active Tier 4 sockets
+        let round_end = (Instant::now() + Duration::from_millis(40)).min(total_deadline);
+        while Instant::now() < round_end {
+            let mut got_any = false;
+
+            if let Ok((n, src)) = v4.try_recv_from(&mut buf_v4) {
+                got_any = true;
+                if let Some(pkt) =
+                    verify_incoming_punch_probe(&buf_v4[..n], &cfg.punch_key, cfg.session_token)
+                {
+                    let badge = classify_hit_badge(src, &v4_targets);
+                    let ack = build_signed_punch_probe(
+                        &cfg.punch_key,
+                        PUNCH_MSG_ACK,
+                        pkt.tier_hint,
+                        sender_flags,
+                        pkt.candidate_id,
+                        pkt.tx_ts_us32,
+                        cfg.session_token,
+                    );
+                    let _ = v4.send_to(&encode_punch_bytes(&ack), src).await;
+                    peer_probed_from = Some((Arc::clone(&v4), src, badge));
+                    if pkt.msg_kind == PUNCH_MSG_ACK {
+                        let now_us32 = (unix_now_ms().saturating_mul(1000)) as u32;
+                        let rtt = now_us32.wrapping_sub(pkt.tx_ts_us32).clamp(500, 500_000);
+                        ack_received_from = Some((Arc::clone(&v4), src, badge, rtt));
+                    }
+                }
+            }
+
+            if let Some(ref s6) = v6 {
+                if let Ok((n, src)) = s6.try_recv_from(&mut buf_v6) {
+                    got_any = true;
+                    if let Some(pkt) = verify_incoming_punch_probe(
+                        &buf_v6[..n],
+                        &cfg.punch_key,
+                        cfg.session_token,
+                    ) {
+                        let ack = build_signed_punch_probe(
+                            &cfg.punch_key,
+                            PUNCH_MSG_ACK,
+                            PUNCH_TIER_IPV6,
+                            sender_flags,
+                            pkt.candidate_id,
+                            pkt.tx_ts_us32,
+                            cfg.session_token,
+                        );
+                        let _ = s6.send_to(&encode_punch_bytes(&ack), src).await;
+                        peer_probed_from = Some((Arc::clone(s6), src, 1));
+                        if pkt.msg_kind == PUNCH_MSG_ACK {
+                            let now_us32 = (unix_now_ms().saturating_mul(1000)) as u32;
+                            let rtt = now_us32.wrapping_sub(pkt.tx_ts_us32).clamp(500, 500_000);
+                            ack_received_from = Some((Arc::clone(s6), src, 1, rtt));
+                        }
+                    }
+                }
+            }
+
+            for sym_sock in &sym_sockets {
+                if let Ok((n, src)) = sym_sock.try_recv_from(&mut buf_v4) {
+                    got_any = true;
+                    if let Some(pkt) = verify_incoming_punch_probe(
+                        &buf_v4[..n],
+                        &cfg.punch_key,
+                        cfg.session_token,
+                    ) {
+                        let ack = build_signed_punch_probe(
+                            &cfg.punch_key,
+                            PUNCH_MSG_ACK,
+                            PUNCH_TIER_SYMMETRIC,
+                            sender_flags,
+                            pkt.candidate_id,
+                            pkt.tx_ts_us32,
+                            cfg.session_token,
+                        );
+                        let _ = sym_sock.send_to(&encode_punch_bytes(&ack), src).await;
+                        peer_probed_from = Some((Arc::clone(sym_sock), src, 2));
+                        if pkt.msg_kind == PUNCH_MSG_ACK {
+                            let now_us32 = (unix_now_ms().saturating_mul(1000)) as u32;
+                            let rtt = now_us32.wrapping_sub(pkt.tx_ts_us32).clamp(500, 500_000);
+                            ack_received_from = Some((Arc::clone(sym_sock), src, 2, rtt));
+                        }
+                    }
+                }
+            }
+
+            if let Some((sock, peer_addr, badge, rtt_us)) = ack_received_from.take() {
+                // Send 2 redundant ACKs so the peer is guaranteed to complete punch too,
+                // then immediately drop all unused Tier 4 sockets.
+                let ack = build_signed_punch_probe(
+                    &cfg.punch_key,
+                    PUNCH_MSG_ACK,
+                    PUNCH_TIER_STUN_CONE,
+                    sender_flags,
+                    seq,
+                    (unix_now_ms().saturating_mul(1000)) as u32,
+                    cfg.session_token,
+                );
+                let ack_bytes = encode_punch_bytes(&ack);
+                let _ = sock.send_to(&ack_bytes, peer_addr).await;
+                let _ = sock.send_to(&ack_bytes, peer_addr).await;
+                sym_sockets.clear();
+                return PunchHit::Direct {
+                    socket: sock,
+                    peer_addr,
+                    link_badge: badge,
+                    rtt_us,
+                };
+            }
+
+            if !got_any {
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+        }
+    }
+
+    // Drop all temporary Tier 4 sockets immediately upon leaving waterfall.
+    sym_sockets.clear();
+
+    // If we received a verified probe from peer right before timeout, promote it to direct.
+    if let Some((sock, peer_addr, badge)) = peer_probed_from {
+        return PunchHit::Direct {
+            socket: sock,
+            peer_addr,
+            link_badge: badge,
+            rtt_us: 25_000,
+        };
+    }
+
+    PunchHit::NeedRelay { v4_socket: v4 }
+}
+
+fn classify_hit_badge(src: SocketAddr, v4_targets: &[(SocketAddr, u8, u8)]) -> u8 {
+    if src.is_ipv6() {
+        return 1;
+    }
+    if let Some((_, badge, _)) = v4_targets.iter().find(|(a, _, _)| *a == src) {
+        return *badge;
+    }
+    if let IpAddr::V4(v4) = src.ip() {
+        if v4.is_private() || v4.is_loopback() {
+            return 0;
+        }
+    }
+    2
+}
+
+// ---------------------------------------------------------------------------
+// Packet-Level Noise_IK Handshake + In-Place AEAD + Sliding-Window Reliable Tunnel
+// ---------------------------------------------------------------------------
+
+enum ActiveTransport {
+    Udp {
+        socket: Arc<UdpSocket>,
+        peer_addr: SocketAddr,
+    },
+    Relay {
+        tcp: TcpStream,
+    },
+}
+
+impl ActiveTransport {
+    async fn send_packet(&mut self, pkt: &[u8]) -> std::io::Result<()> {
+        match self {
+            ActiveTransport::Udp { socket, peer_addr } => {
+                socket.send_to(pkt, *peer_addr).await?;
+                Ok(())
+            }
+            ActiveTransport::Relay { tcp } => {
+                let len = u16::try_from(pkt.len())
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pkt too big"))?;
+                let mut frame = Vec::with_capacity(2 + pkt.len());
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(pkt);
+                tcp.write_all(&frame).await
+            }
+        }
+    }
+
+    async fn recv_packet(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, Option<SocketAddr>)> {
+        match self {
+            ActiveTransport::Udp { socket, .. } => {
+                let (n, addr) = socket.recv_from(buf).await?;
+                Ok((n, Some(addr)))
+            }
+            ActiveTransport::Relay { tcp } => {
+                let mut len_buf = [0u8; 2];
+                tcp.read_exact(&mut len_buf).await?;
+                let n = u16::from_be_bytes(len_buf) as usize;
+                if n > buf.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "relay frame exceeds MTU",
+                    ));
+                }
+                tcp.read_exact(&mut buf[..n]).await?;
+                Ok((n, None))
+            }
+        }
+    }
+}
+
+fn build_nonce(session_id: u32, seq64: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0..4].copy_from_slice(&session_id.to_le_bytes());
+    nonce[4..12].copy_from_slice(&seq64.to_le_bytes());
+    nonce
+}
+
+fn encrypt_tunnel_packet(
+    cipher: &ZbAeadCipher,
+    slot: &mut PacketSlot,
+    channel: u8,
+    flags: u8,
+    session_id: u32,
+    seq64: u64,
+    plaintext: &[u8],
+) -> Result<usize, String> {
+    let offset = PACKET_HEADROOM_BYTES;
+    slot.payload_offset = offset as u16;
+    let aad_start = offset - OUTER_HDR_BYTES;
+    slot.buf[aad_start] = channel;
+    slot.buf[aad_start + 1] = flags;
+    slot.buf[aad_start + 2] = 0;
+    slot.buf[aad_start + 3] = 0;
+    slot.buf[aad_start + 4..aad_start + 8].copy_from_slice(&session_id.to_le_bytes());
+    slot.buf[aad_start + 8..aad_start + 12].copy_from_slice(&(seq64 as u32).to_le_bytes());
+    slot.buf[offset..offset + plaintext.len()].copy_from_slice(plaintext);
+
+    let nonce = build_nonce(session_id, seq64);
+    let ct_len = cipher
+        .encrypt_in_place(slot, OUTER_HDR_BYTES, plaintext.len(), &nonce)
+        .map_err(|e| format!("aead encrypt: {e}"))?;
+    Ok(OUTER_HDR_BYTES + ct_len)
+}
+
+fn decrypt_tunnel_packet(
+    cipher: &ZbAeadCipher,
+    replay: &mut AntiReplayTracker,
+    slot: &mut PacketSlot,
+    raw: &[u8],
+    expected_session_id: u32,
+) -> Result<(u8, u8, usize), String> {
+    if raw.len() < OUTER_HDR_BYTES + AEAD_TAG_BYTES {
+        return Err("short packet".to_owned());
+    }
+    let sid = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if sid != expected_session_id {
+        return Err("session_id mismatch".to_owned());
+    }
+    let seq32 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let seq64 = expand_seq_64(replay.highest_seq(), seq32);
+    if !replay.pre_check(seq64) {
+        return Err("replay rejected".to_owned());
+    }
+
+    let offset = PACKET_HEADROOM_BYTES;
+    slot.payload_offset = offset as u16;
+    let aad_start = offset - OUTER_HDR_BYTES;
+    if raw.len() > slot.buf.len().saturating_sub(aad_start) {
+        return Err("oversized packet".to_owned());
+    }
+    slot.buf[aad_start..aad_start + raw.len()].copy_from_slice(raw);
+
+    let nonce = build_nonce(expected_session_id, seq64);
+    let ct_with_tag_len = raw.len() - OUTER_HDR_BYTES;
+    let pt_len = cipher
+        .decrypt_in_place(slot, OUTER_HDR_BYTES, ct_with_tag_len, &nonce)
+        .map_err(|e| format!("aead decrypt: {e}"))?;
+    replay.commit(seq64);
+
+    Ok((raw[0], raw[1], pt_len))
+}
+
+async fn run_noise_ik_handshake(
+    transport: &mut ActiveTransport,
+    cfg: &P2pSessionLaunchConfig,
+    local_keypair: &LocalDeviceKeypair,
+) -> Result<(ZbAeadCipher, ZbAeadCipher, u32), String> {
+    let suite = CipherSuite::ChaCha20Poly1305;
+    let deadline = Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
+    let mut rx_buf = [0u8; 1400];
+
+    if !cfg.is_host {
+        // Client = Noise_IK Initiator
+        let mut noise = NoiseIkSession::new_initiator(local_keypair, &cfg.peer_x25519_pub, suite)
+            .map_err(|e| format!("noise init: {e}"))?;
+        let mut msg1 = [0u8; 512];
+        let m1_len = noise
+            .write_message(&cfg.session_id.to_le_bytes(), &mut msg1)
+            .map_err(|e| format!("noise write msg1: {e}"))?;
+        let mut wire1 = Vec::with_capacity(6 + m1_len);
+        wire1.push(TUNNEL_CH_NOISE);
+        wire1.push(1); // Msg1
+        wire1.extend_from_slice(&cfg.session_id.to_le_bytes());
+        wire1.extend_from_slice(&msg1[..m1_len]);
+
+        let mut last_send = Instant::now() - Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if last_send.elapsed() >= Duration::from_millis(80) {
+                let _ = transport.send_packet(&wire1).await;
+                last_send = Instant::now();
+            }
+            match tokio::time::timeout(Duration::from_millis(60), transport.recv_packet(&mut rx_buf))
+                .await
+            {
+                Ok(Ok((n, _)))
+                    if n > 6
+                        && rx_buf[0] == TUNNEL_CH_NOISE
+                        && rx_buf[1] == 2
+                        && u32::from_le_bytes([rx_buf[2], rx_buf[3], rx_buf[4], rx_buf[5]])
+                            == cfg.session_id =>
+                {
+                    let mut payload_out = [0u8; 128];
+                    noise
+                        .read_message(&rx_buf[6..n], &mut payload_out)
+                        .map_err(|e| format!("noise read msg2: {e}"))?;
+                    let keys = noise
+                        .into_transport_keys()
+                        .map_err(|e| format!("noise keys: {e}"))?;
+                    let (h2c, c2h) = keys
+                        .build_ciphers()
+                        .map_err(|e| format!("noise ciphers: {e}"))?;
+                    // Client encrypts with c2h, decrypts with h2c
+                    return Ok((c2h, h2c, keys.session_id));
+                }
+                Ok(Err(e)) => return Err(format!("handshake recv: {e}")),
+                _ => {}
+            }
+        }
+        Err("Noise_IK initiator handshake timed out".to_owned())
+    } else {
+        // Host = Noise_IK Responder (strictly authorizes peer's X25519 key in TrustStore)
+        let mut trust = InMemoryTrustStore::new();
+        let mut peer_dev_id = [0u8; 16];
+        peer_dev_id.copy_from_slice(&cfg.peer_ed25519_pub[..16]);
+        let _ = trust.upsert_peer(TrustedPeerRecord {
+            device_id: DeviceId(peer_dev_id),
+            ed25519_public: cfg.peer_ed25519_pub,
+            x25519_public: cfg.peer_x25519_pub,
+            alias: "p2p-peer".to_owned(),
+            paired_at_unix_secs: unix_now_ms() / 1000,
+            unattended_allowed: true,
+        });
+
+        let mut noise = NoiseIkSession::new_responder(local_keypair, suite, &trust)
+            .map_err(|e| format!("noise resp: {e}"))?;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(80), transport.recv_packet(&mut rx_buf))
+                .await
+            {
+                Ok(Ok((n, maybe_addr)))
+                    if n > 6
+                        && rx_buf[0] == TUNNEL_CH_NOISE
+                        && rx_buf[1] == 1
+                        && u32::from_le_bytes([rx_buf[2], rx_buf[3], rx_buf[4], rx_buf[5]])
+                            == cfg.session_id =>
+                {
+                    if let (ActiveTransport::Udp { peer_addr, .. }, Some(src)) =
+                        (&mut *transport, maybe_addr)
+                    {
+                        *peer_addr = src;
+                    }
+                    let mut payload_out = [0u8; 128];
+                    noise
+                        .read_message(&rx_buf[6..n], &mut payload_out)
+                        .map_err(|e| format!("noise read msg1: {e}"))?;
+                    let mut msg2 = [0u8; 512];
+                    let m2_len = noise
+                        .write_message(&cfg.session_id.to_le_bytes(), &mut msg2)
+                        .map_err(|e| format!("noise write msg2: {e}"))?;
+                    let mut wire2 = Vec::with_capacity(6 + m2_len);
+                    wire2.push(TUNNEL_CH_NOISE);
+                    wire2.push(2); // Msg2
+                    wire2.extend_from_slice(&cfg.session_id.to_le_bytes());
+                    wire2.extend_from_slice(&msg2[..m2_len]);
+                    // Send Msg2 twice for UDP loss resilience
+                    let _ = transport.send_packet(&wire2).await;
+                    let _ = transport.send_packet(&wire2).await;
+
+                    let keys = noise
+                        .into_transport_keys()
+                        .map_err(|e| format!("noise keys: {e}"))?;
+                    let (h2c, c2h) = keys
+                        .build_ciphers()
+                        .map_err(|e| format!("noise ciphers: {e}"))?;
+                    // Host encrypts with h2c, decrypts with c2h
+                    return Ok((h2c, c2h, keys.session_id));
+                }
+                Ok(Err(e)) => return Err(format!("handshake recv: {e}")),
+                _ => {}
+            }
+        }
+        Err("Noise_IK responder handshake timed out".to_owned())
+    }
+}
+
+struct SentChunk {
+    stream_seq: u32,
+    flags: u8,
+    payload: Vec<u8>,
+    last_sent: Instant,
+    retransmits: u32,
+}
+
+async fn run_encrypted_stream_bridge(
+    mut transport: ActiveTransport,
+    tx_cipher: ZbAeadCipher,
+    rx_cipher: ZbAeadCipher,
+    mut local_stream: TcpStream,
+    ctx: BridgeContext,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let BridgeContext {
+        transport_sid,
+        cfg,
+        upgrade_udp,
+        status_state,
+        link_badge_atomic,
+        rtt_us_atomic,
+        upgraded_atomic,
+    } = ctx;
+    let _ = local_stream.set_nodelay(true);
+    let mut tx_slot = Box::new(PacketSlot::default());
+    let mut rx_slot = Box::new(PacketSlot::default());
+    let mut replay = AntiReplayTracker::new();
+
+    let mut tx_pkt_seq: u64 = 1;
+    let mut next_stream_seq: u32 = 1;
+    let mut rx_expected_seq: u32 = 1;
+    let mut inflight: BTreeMap<u32, SentChunk> = BTreeMap::new();
+    let mut rx_reorder: BTreeMap<u32, (u8, Vec<u8>)> = BTreeMap::new();
+
+    let mut tcp_read_buf = vec![0u8; MAX_TUNNEL_PLAINTEXT_BYTES - INNER_DATA_HDR_BYTES];
+    let mut wire_rx_buf = [0u8; 1500];
+    let mut ack_dirty = false;
+    let mut last_tx_activity = Instant::now();
+    let mut last_upgrade_try = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(8));
+    let mut upgrade_buf = [0u8; 256];
+    let sender_flags = if cfg.is_host { PUNCH_FLAG_IS_HOST_SENDER } else { 0 };
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let can_read_tcp = inflight.len() < MAX_INFLIGHT_PACKETS;
+
+        tokio::select! {
+            biased;
+
+            _ = shutdown_rx.changed() => {
+                break;
+            }
+
+            // 1. Incoming encrypted packet from UDP P2P or Tier 5 Cloudflare Relay
+            pkt_res = transport.recv_packet(&mut wire_rx_buf) => {
+                match pkt_res {
+                    Ok((n, maybe_src)) => {
+                        if n == 0 {
+                            continue;
+                        }
+                        // Ignore lingering 0xF1 punch probes after connected
+                        if wire_rx_buf[0] == TUNNEL_CH_PUNCH {
+                            if let (ActiveTransport::Udp { socket, .. }, Some(src)) = (&transport, maybe_src) {
+                                if let Some(p) = verify_incoming_punch_probe(
+                                    &wire_rx_buf[..n],
+                                    &cfg.punch_key,
+                                    cfg.session_token,
+                                ) {
+                                    let ack = build_signed_punch_probe(
+                                        &cfg.punch_key,
+                                        PUNCH_MSG_ACK,
+                                        p.tier_hint,
+                                        sender_flags,
+                                        p.candidate_id,
+                                        p.tx_ts_us32,
+                                        cfg.session_token,
+                                    );
+                                    let _ = socket.send_to(&encode_punch_bytes(&ack), src).await;
+                                }
+                            }
+                            continue;
+                        }
+
+                        if let Ok((ch, flags, pt_len)) = decrypt_tunnel_packet(
+                            &rx_cipher,
+                            &mut replay,
+                            &mut rx_slot,
+                            &wire_rx_buf[..n],
+                            transport_sid,
+                        ) {
+                            // 0-RTT Address Migration: authenticated AEAD packet from a new source
+                            // atomically migrates UDP peer_addr without re-handshaking!
+                            if let (ActiveTransport::Udp { peer_addr, .. }, Some(src)) =
+                                (&mut transport, maybe_src)
+                            {
+                                if *peer_addr != src {
+                                    *peer_addr = src;
+                                    if let Ok(mut st) = status_state.lock() {
+                                        st.peer_addr = src.to_string();
+                                    }
+                                }
+                            }
+
+                            let pt = &rx_slot.buf[PACKET_HEADROOM_BYTES..PACKET_HEADROOM_BYTES + pt_len];
+                            if ch == TUNNEL_CH_DATA && pt.len() >= INNER_DATA_HDR_BYTES {
+                                let sseq = u32::from_le_bytes([pt[0], pt[1], pt[2], pt[3]]);
+                                let data = &pt[INNER_DATA_HDR_BYTES..];
+                                if sseq >= rx_expected_seq && !rx_reorder.contains_key(&sseq) {
+                                    rx_reorder.insert(sseq, (flags, data.to_vec()));
+                                }
+                                ack_dirty = true;
+
+                                // Deliver all contiguous in-order chunks to local TCP stream
+                                while let Some((f, chunk)) = rx_reorder.remove(&rx_expected_seq) {
+                                    rx_expected_seq = rx_expected_seq.wrapping_add(1);
+                                    if !chunk.is_empty() && local_stream.write_all(&chunk).await.is_err() {
+                                        return;
+                                    }
+                                    if (f & DATA_FLAG_FIN) != 0 {
+                                        let _ = local_stream.shutdown().await;
+                                        return;
+                                    }
+                                }
+                            } else if ch == TUNNEL_CH_ACK && pt.len() >= INNER_ACK_BYTES {
+                                let cum_ack = u32::from_le_bytes([pt[0], pt[1], pt[2], pt[3]]);
+                                let sack_bits = u64::from_le_bytes([
+                                    pt[4], pt[5], pt[6], pt[7], pt[8], pt[9], pt[10], pt[11],
+                                ]);
+                                let now = Instant::now();
+                                let mut sample_rtt_us: Option<u32> = None;
+
+                                // Remove cumulatively acknowledged packets
+                                let done_keys: Vec<u32> = inflight
+                                    .keys()
+                                    .copied()
+                                    .take_while(|&k| k < cum_ack)
+                                    .collect();
+                                for k in done_keys {
+                                    if let Some(sent) = inflight.remove(&k) {
+                                        if sent.retransmits == 0 {
+                                            sample_rtt_us =
+                                                Some(now.duration_since(sent.last_sent).as_micros().min(500_000) as u32);
+                                        }
+                                    }
+                                }
+                                // Remove selectively acknowledged packets
+                                for bit in 0..64u32 {
+                                    if (sack_bits & (1u64 << bit)) != 0 {
+                                        let sacked_seq = cum_ack.wrapping_add(bit + 1);
+                                        inflight.remove(&sacked_seq);
+                                    }
+                                }
+                                if let Some(rtt) = sample_rtt_us {
+                                    let prev = rtt_us_atomic.load(Ordering::Relaxed);
+                                    let smooth = if prev == 0 { rtt } else { (prev * 7 + rtt) / 8 };
+                                    rtt_us_atomic.store(smooth, Ordering::Relaxed);
+                                    if let Ok(mut st) = status_state.lock() {
+                                        st.rtt_ms = (smooth as f32) / 1000.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            // 2. Outgoing plaintext bytes from local H.264 Host or Viewer TCP loopback
+            read_res = local_stream.read(&mut tcp_read_buf), if can_read_tcp => {
+                match read_res {
+                    Ok(0) => {
+                        let sseq = next_stream_seq;
+                        let mut pt = Vec::with_capacity(INNER_DATA_HDR_BYTES);
+                        pt.extend_from_slice(&sseq.to_le_bytes());
+                        if let Ok(wire_len) = encrypt_tunnel_packet(
+                            &tx_cipher,
+                            &mut tx_slot,
+                            TUNNEL_CH_DATA,
+                            DATA_FLAG_FIN,
+                            transport_sid,
+                            tx_pkt_seq,
+                            &pt,
+                        ) {
+                            let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
+                            let _ = transport.send_packet(&tx_slot.buf[aad_start..aad_start + wire_len]).await;
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let sseq = next_stream_seq;
+                        next_stream_seq = next_stream_seq.wrapping_add(1);
+                        let mut pt = Vec::with_capacity(INNER_DATA_HDR_BYTES + n);
+                        pt.extend_from_slice(&sseq.to_le_bytes());
+                        pt.extend_from_slice(&tcp_read_buf[..n]);
+
+                        if let Ok(wire_len) = encrypt_tunnel_packet(
+                            &tx_cipher,
+                            &mut tx_slot,
+                            TUNNEL_CH_DATA,
+                            0,
+                            transport_sid,
+                            tx_pkt_seq,
+                            &pt,
+                        ) {
+                            tx_pkt_seq += 1;
+                            let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
+                            if transport.send_packet(&tx_slot.buf[aad_start..aad_start + wire_len]).await.is_err() {
+                                break;
+                            }
+                            last_tx_activity = Instant::now();
+                            inflight.insert(
+                                sseq,
+                                SentChunk {
+                                    stream_seq: sseq,
+                                    flags: 0,
+                                    payload: tcp_read_buf[..n].to_vec(),
+                                    last_sent: Instant::now(),
+                                    retransmits: 0,
+                                },
+                            );
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            // 3. Periodic SACK flush, fast RTO retransmit, 15s CGNAT keepalive & 30s Relay->P2P upgrader
+            _ = tick.tick() => {
+                let now = Instant::now();
+
+                // Immediate SACK flush
+                if ack_dirty || last_tx_activity.elapsed() >= Duration::from_secs(CGNAT_KEEPALIVE_SECS) {
+                    let mut sack_bits: u64 = 0;
+                    for &seq_k in rx_reorder.keys() {
+                        if seq_k > rx_expected_seq {
+                            let diff = seq_k - rx_expected_seq;
+                            if diff <= 64 {
+                                sack_bits |= 1u64 << (diff - 1);
+                            }
+                        }
+                    }
+                    let mut ack_pt = [0u8; INNER_ACK_BYTES];
+                    ack_pt[0..4].copy_from_slice(&rx_expected_seq.to_le_bytes());
+                    ack_pt[4..12].copy_from_slice(&sack_bits.to_le_bytes());
+                    let flags = if ack_dirty { 0 } else { ACK_FLAG_KEEPALIVE };
+                    if let Ok(wire_len) = encrypt_tunnel_packet(
+                        &tx_cipher,
+                        &mut tx_slot,
+                        TUNNEL_CH_ACK,
+                        flags,
+                        transport_sid,
+                        tx_pkt_seq,
+                        &ack_pt,
+                    ) {
+                        tx_pkt_seq += 1;
+                        let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
+                        let _ = transport.send_packet(&tx_slot.buf[aad_start..aad_start + wire_len]).await;
+                        ack_dirty = false;
+                        last_tx_activity = now;
+                    }
+                }
+
+                // Selective RTO retransmit (fast WAN recovery without TCP head-of-line stalls)
+                let cur_rtt_ms = (rtt_us_atomic.load(Ordering::Relaxed) / 1000).max(16) as u64;
+                let rto = Duration::from_millis((cur_rtt_ms * 2).clamp(24, 250));
+                let mut resend_count = 0usize;
+                for chunk in inflight.values_mut() {
+                    if resend_count >= 12 {
+                        break;
+                    }
+                    if now.duration_since(chunk.last_sent) >= rto {
+                        let mut pt = Vec::with_capacity(INNER_DATA_HDR_BYTES + chunk.payload.len());
+                        pt.extend_from_slice(&chunk.stream_seq.to_le_bytes());
+                        pt.extend_from_slice(&chunk.payload);
+                        if let Ok(wire_len) = encrypt_tunnel_packet(
+                            &tx_cipher,
+                            &mut tx_slot,
+                            TUNNEL_CH_DATA,
+                            chunk.flags,
+                            transport_sid,
+                            tx_pkt_seq,
+                            &pt,
+                        ) {
+                            tx_pkt_seq += 1;
+                            let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
+                            let _ = transport.send_packet(&tx_slot.buf[aad_start..aad_start + wire_len]).await;
+                            chunk.last_sent = now;
+                            chunk.retransmits = chunk.retransmits.saturating_add(1);
+                            resend_count += 1;
+                        }
+                    }
+                }
+
+                // Tier 5 -> Direct P2P 30-second silent background upgrader (0-RTT SessionID switchover)
+                if matches!(transport, ActiveTransport::Relay { .. }) {
+                    if let Some(ref udp_sock) = upgrade_udp {
+                        if last_upgrade_try.elapsed() >= Duration::from_secs(RELAY_UPGRADE_INTERVAL_SECS) {
+                            last_upgrade_try = now;
+                            let ts_us32 = (unix_now_ms().saturating_mul(1000)) as u32;
+                            for c in &cfg.peer_candidates {
+                                if c.addr.is_ipv4() {
+                                    let probe = build_signed_punch_probe(
+                                        &cfg.punch_key,
+                                        PUNCH_MSG_RELAY_UPGRADE,
+                                        PUNCH_TIER_STUN_CONE,
+                                        sender_flags,
+                                        tx_pkt_seq as u32,
+                                        ts_us32,
+                                        cfg.session_token,
+                                    );
+                                    let _ = udp_sock.send_to(&encode_punch_bytes(&probe), c.addr).await;
+                                }
+                            }
+                        }
+                        if let Ok((n, src)) = udp_sock.try_recv_from(&mut upgrade_buf) {
+                            if let Some(pkt) = verify_incoming_punch_probe(
+                                &upgrade_buf[..n],
+                                &cfg.punch_key,
+                                cfg.session_token,
+                            ) {
+                                // Always answer with redundant ACKs so peer can confirm bidirectionality.
+                                let ack = build_signed_punch_probe(
+                                    &cfg.punch_key,
+                                    PUNCH_MSG_ACK,
+                                    PUNCH_TIER_STUN_CONE,
+                                    sender_flags,
+                                    pkt.candidate_id,
+                                    pkt.tx_ts_us32,
+                                    cfg.session_token,
+                                );
+                                let ack_bytes = encode_punch_bytes(&ack);
+                                let _ = udp_sock.send_to(&ack_bytes, src).await;
+                                let _ = udp_sock.send_to(&ack_bytes, src).await;
+                                // Only drop Cloudflare Relay and perform 0-RTT cutover after
+                                // receiving bidirectional PUNCH_MSG_ACK confirmation!
+                                if pkt.msg_kind == PUNCH_MSG_ACK {
+                                    transport = ActiveTransport::Udp {
+                                        socket: Arc::clone(udp_sock),
+                                        peer_addr: src,
+                                    };
+                                    link_badge_atomic.store(2, Ordering::Release);
+                                    upgraded_atomic.store(true, Ordering::Release);
+                                    if let Ok(mut st) = status_state.lock() {
+                                        st.link_badge = 2;
+                                        st.need_relay = false;
+                                        st.upgraded_to_p2p = true;
+                                        st.peer_addr = src.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Starts a background Host or Client P2P session using a previously prepared warm socket.
+/// Immediately returns `(session_handle, local_tunnel_port, relay_bridge_port)`.
+pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16), String> {
+    let reg = registry();
+
+    let (v4_std, v6_std, local_nat) = {
+        let mut map = reg
+            .warm_sockets
+            .lock()
+            .map_err(|_| "warm socket lock poisoned".to_owned())?;
+        if let Some(entry) = map.remove(&cfg.prepared_handle) {
+            (entry.v4_socket, entry.v6_socket, entry.nat_type)
+        } else {
+            (
+                bind_tuned_udp_v4(0).map_err(|e| format!("udp fallback bind: {e}"))?,
+                None,
+                NatBehaviorType::Unknown,
+            )
+        }
+    };
+
+    // Bind local loopback TCP bridge(s) synchronously so caller gets exact ports immediately
+    let client_listener = if !cfg.is_host {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("local tunnel bind: {e}"))?;
+        l.set_nonblocking(true)
+            .map_err(|e| format!("local tunnel nonblocking: {e}"))?;
+        Some(l)
+    } else {
+        None
+    };
+    let local_tunnel_port = client_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(0);
+
+    let relay_listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("relay bridge bind: {e}"))?;
+    relay_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("relay bridge nonblocking: {e}"))?;
+    let relay_bridge_port = relay_listener
+        .local_addr()
+        .map_err(|e| format!("relay bridge addr: {e}"))?
+        .port();
+
+    let session_handle = reg.next_handle.fetch_add(1, Ordering::Relaxed);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let status = Arc::new(Mutex::new(P2pSessionStatus {
+        state: "punching".to_owned(),
+        link_badge: 2,
+        rtt_ms: 0.0,
+        peer_addr: String::new(),
+        local_tunnel_port,
+        relay_bridge_port,
+        need_relay: false,
+        upgraded_to_p2p: false,
+        error: String::new(),
+    }));
+    let need_relay = Arc::new(AtomicBool::new(false));
+    let link_badge = Arc::new(AtomicU8::new(2));
+    let rtt_us = Arc::new(AtomicU32::new(0));
+    let upgraded_to_p2p = Arc::new(AtomicBool::new(false));
+
+    if let Ok(mut map) = reg.sessions.lock() {
+        map.insert(
+            session_handle,
+            ActiveSessionEntry {
+                shutdown_tx,
+                state: Arc::clone(&status),
+            },
+        );
+    }
+
+    let status_bg = Arc::clone(&status);
+    let need_relay_bg = Arc::clone(&need_relay);
+    let link_badge_bg = Arc::clone(&link_badge);
+    let rtt_us_bg = Arc::clone(&rtt_us);
+    let upgraded_bg = Arc::clone(&upgraded_to_p2p);
+
+    reg.runtime.spawn(async move {
+        let hit = execute_p2p_waterfall(v4_std, v6_std, local_nat, &cfg).await;
+
+        let (mut transport, upgrade_udp) = match hit {
+            PunchHit::Direct {
+                socket,
+                peer_addr,
+                link_badge: badge,
+                rtt_us: init_rtt,
+            } => {
+                // Immediately close unused local loopback relay listener on Direct P2P success.
+                drop(relay_listener);
+                link_badge_bg.store(badge, Ordering::Release);
+                rtt_us_bg.store(init_rtt, Ordering::Release);
+                if let Ok(mut st) = status_bg.lock() {
+                    st.state = "handshaking".to_owned();
+                    st.link_badge = badge;
+                    st.rtt_ms = (init_rtt as f32) / 1000.0;
+                    st.peer_addr = peer_addr.to_string();
+                }
+                (ActiveTransport::Udp { socket, peer_addr }, None)
+            }
+            PunchHit::NeedRelay { v4_socket } => {
+                need_relay_bg.store(true, Ordering::Release);
+                link_badge_bg.store(3, Ordering::Release);
+                if let Ok(mut st) = status_bg.lock() {
+                    st.state = "need_relay".to_owned();
+                    st.link_badge = 3;
+                    st.need_relay = true;
+                    st.peer_addr = "cloudflare-relay".to_owned();
+                }
+                // Wait up to 8 seconds for Dart Cloudflare `/relay` WebSocket bridge to connect
+                let tokio_rl = match TcpListener::from_std(relay_listener) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        if let Ok(mut st) = status_bg.lock() {
+                            st.state = "failed".to_owned();
+                            st.error = format!("relay listener: {e}");
+                        }
+                        return;
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(8), tokio_rl.accept()).await {
+                    Ok(Ok((tcp, _))) => {
+                        let _ = tcp.set_nodelay(true);
+                        if let Ok(mut st) = status_bg.lock() {
+                            st.state = "handshaking".to_owned();
+                        }
+                        (ActiveTransport::Relay { tcp }, Some(v4_socket))
+                    }
+                    _ => {
+                        if let Ok(mut st) = status_bg.lock() {
+                            st.state = "failed".to_owned();
+                            st.error = "P2P 打洞超时且未建立加密中继连接".to_owned();
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+
+        // 1-RTT Noise_IK Handshake (derives ChaCha20-Poly1305 directional keys)
+        let (tx_cipher, rx_cipher, transport_sid) =
+            match run_noise_ik_handshake(&mut transport, &cfg, &registry().identity).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Ok(mut st) = status_bg.lock() {
+                        st.state = "failed".to_owned();
+                        st.error = e;
+                    }
+                    return;
+                }
+            };
+
+        if let Ok(mut st) = status_bg.lock() {
+            st.state = "connected".to_owned();
+        }
+
+        // Attach local loopback H.264 stream (Host -> connect 127.0.0.1:47990; Client -> accept local viewer)
+        let local_stream = if cfg.is_host {
+            let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cfg.host_target_port);
+            match TcpStream::connect(target).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Ok(mut st) = status_bg.lock() {
+                        st.state = "failed".to_owned();
+                        st.error = format!("local host 127.0.0.1:{}: {e}", cfg.host_target_port);
+                    }
+                    return;
+                }
+            }
+        } else {
+            let Some(std_l) = client_listener else {
+                return;
+            };
+            let tokio_l = match TcpListener::from_std(std_l) {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+            match tokio::time::timeout(Duration::from_secs(10), tokio_l.accept()).await {
+                Ok(Ok((s, _))) => s,
+                _ => {
+                    if let Ok(mut st) = status_bg.lock() {
+                        st.state = "failed".to_owned();
+                        st.error = "local viewer did not attach to P2P tunnel".to_owned();
+                    }
+                    return;
+                }
+            }
+        };
+
+        run_encrypted_stream_bridge(
+            transport,
+            tx_cipher,
+            rx_cipher,
+            local_stream,
+            BridgeContext {
+                transport_sid,
+                cfg,
+                upgrade_udp,
+                status_state: Arc::clone(&status_bg),
+                link_badge_atomic: link_badge_bg,
+                rtt_us_atomic: rtt_us_bg,
+                upgraded_atomic: upgraded_bg,
+            },
+            shutdown_rx,
+        )
+        .await;
+
+        if let Ok(mut st) = status_bg.lock() {
+            if st.state != "failed" {
+                st.state = "closed".to_owned();
+            }
+        }
+    });
+
+    Ok((session_handle, local_tunnel_port, relay_bridge_port))
+}
+
+pub fn poll_p2p_session_json(session_handle: u64) -> String {
+    let reg = registry();
+    let snapshot = reg
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&session_handle).map(|e| Arc::clone(&e.state)))
+        .and_then(|arc| arc.lock().ok().map(|s| s.clone()));
+
+    match snapshot {
+        Some(st) => format!(
+            "{{\"ok\":true,\"state\":\"{}\",\"linkBadge\":{},\"rttMs\":{:.2},\"peerAddr\":\"{}\",\"localTunnelPort\":{},\"relayBridgePort\":{},\"needRelay\":{},\"upgradedToP2p\":{},\"error\":\"{}\"}}",
+            json_escape(&st.state),
+            st.link_badge,
+            st.rtt_ms,
+            json_escape(&st.peer_addr),
+            st.local_tunnel_port,
+            st.relay_bridge_port,
+            st.need_relay,
+            st.upgraded_to_p2p,
+            json_escape(&st.error),
+        ),
+        None => "{\"ok\":false,\"state\":\"closed\",\"error\":\"session_not_found\"}".to_owned(),
+    }
+}
+
+pub fn stop_p2p_session(session_handle: u64) {
+    let reg = registry();
+    if let Ok(mut map) = reg.sessions.lock() {
+        if let Some(entry) = map.remove(&session_handle) {
+            let _ = entry.shutdown_tx.send(true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Zero-Dependency JSON Parser for `zb_p2p_start_session_json`
+// ---------------------------------------------------------------------------
+
+fn json_extract_str(src: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = src.find(&needle)?;
+    let rest = &src[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_extract_i64(src: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\"");
+    let pos = src.find(&needle)?;
+    let rest = &src[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let end = after
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .unwrap_or(after.len());
+    after[..end].parse::<i64>().ok()
+}
+
+fn json_extract_bool(src: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = src.find(&needle)?;
+    let rest = &src[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_extract_candidates(src: &str) -> Vec<TunnelCandidate> {
+    let mut out = Vec::new();
+    let Some(pos) = src.find("\"peerCandidates\"") else {
+        return out;
+    };
+    let rest = &src[pos..];
+    let Some(arr_start) = rest.find('[') else {
+        return out;
+    };
+
+    // Scan to the matching array-closing `]` respecting JSON string quotes & escapes so
+    // bracketed IPv6 literals like `"[2001:db8::1]:54322"` never prematurely terminate the array!
+    let bytes = rest.as_bytes();
+    let mut idx = arr_start + 1;
+    let mut depth = 1usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut arr_end_abs: Option<usize> = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        arr_end_abs = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    let Some(arr_end) = arr_end_abs else {
+        return out;
+    };
+
+    // Extract each `{...}` candidate object cleanly (also quote-aware).
+    let arr_bytes = &bytes[arr_start + 1..arr_end];
+    let mut i = 0usize;
+    while i < arr_bytes.len() {
+        if arr_bytes[i] == b'{' {
+            let obj_start = i;
+            let mut obj_depth = 1usize;
+            let mut obj_in_str = false;
+            let mut obj_esc = false;
+            i += 1;
+            while i < arr_bytes.len() && obj_depth > 0 {
+                let b = arr_bytes[i];
+                if obj_in_str {
+                    if obj_esc {
+                        obj_esc = false;
+                    } else if b == b'\\' {
+                        obj_esc = true;
+                    } else if b == b'"' {
+                        obj_in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => obj_in_str = true,
+                        b'{' => obj_depth += 1,
+                        b'}' => obj_depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if obj_depth == 0 {
+                if let Ok(obj) = std::str::from_utf8(&arr_bytes[obj_start..i]) {
+                    if let (Some(kind), Some(addr_str)) =
+                        (json_extract_str(obj, "kind"), json_extract_str(obj, "addr"))
+                    {
+                        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                            let priority =
+                                json_extract_i64(obj, "priority").unwrap_or(100).max(0) as u32;
+                            out.push(TunnelCandidate {
+                                kind,
+                                addr,
+                                priority,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parses a JSON launch request from Dart/FFI and starts the P2P session.
+pub fn start_p2p_session_from_json(raw_json: &str) -> String {
+    let prepared_handle = json_extract_i64(raw_json, "preparedHandle").unwrap_or(0) as u64;
+    let is_host = json_extract_bool(raw_json, "isHost").unwrap_or(false);
+    let session_id = json_extract_i64(raw_json, "sessionId").unwrap_or(1) as u32;
+    let session_token = json_extract_i64(raw_json, "sessionToken").unwrap_or(1) as u32;
+    let punch_start_unix_ms = json_extract_i64(raw_json, "punchStartUnixMs").unwrap_or(0) as u64;
+    let server_unix_ms = json_extract_i64(raw_json, "serverUnixMs").unwrap_or(0) as u64;
+    let punch_delay_ms = json_extract_i64(raw_json, "punchDelayMs")
+        .and_then(|v| if v >= 0 { Some(v as u64) } else { None });
+    let host_target_port = json_extract_i64(raw_json, "hostTargetPort").unwrap_or(47990) as u16;
+    let peer_nat_type = json_extract_str(raw_json, "peerNatType")
+        .map(|s| nat_type_from_wire(&s))
+        .unwrap_or(NatBehaviorType::Unknown);
+    let peer_nat_delta = json_extract_i64(raw_json, "peerNatPortDelta").unwrap_or(0) as i16;
+
+    let Some(punch_key_vec) = json_extract_str(raw_json, "punchKeyHex").and_then(|s| hex_to_bytes(&s))
+    else {
+        return "{\"ok\":false,\"error\":\"invalid_punch_key\"}".to_owned();
+    };
+    let Some(peer_x_vec) = json_extract_str(raw_json, "peerX25519PubHex").and_then(|s| hex_to_bytes(&s))
+    else {
+        return "{\"ok\":false,\"error\":\"invalid_peer_x25519_pub\"}".to_owned();
+    };
+    let Some(peer_ed_vec) =
+        json_extract_str(raw_json, "peerEd25519PubHex").and_then(|s| hex_to_bytes(&s))
+    else {
+        return "{\"ok\":false,\"error\":\"invalid_peer_ed25519_pub\"}".to_owned();
+    };
+
+    if punch_key_vec.len() != 32 || peer_x_vec.len() != 32 || peer_ed_vec.len() != 32 {
+        return "{\"ok\":false,\"error\":\"key_length_must_be_32\"}".to_owned();
+    }
+
+    let mut punch_key = [0u8; 32];
+    let mut peer_x25519_pub = [0u8; 32];
+    let mut peer_ed25519_pub = [0u8; 32];
+    punch_key.copy_from_slice(&punch_key_vec);
+    peer_x25519_pub.copy_from_slice(&peer_x_vec);
+    peer_ed25519_pub.copy_from_slice(&peer_ed_vec);
+
+    let cfg = P2pSessionLaunchConfig {
+        prepared_handle,
+        is_host,
+        session_id,
+        session_token,
+        punch_key,
+        punch_start_unix_ms,
+        server_unix_ms,
+        punch_delay_ms,
+        peer_x25519_pub,
+        peer_ed25519_pub,
+        peer_nat_type,
+        peer_nat_delta,
+        peer_candidates: json_extract_candidates(raw_json),
+        host_target_port,
+    };
+
+    match start_p2p_session(cfg) {
+        Ok((session_handle, local_tunnel_port, relay_bridge_port)) => format!(
+            "{{\"ok\":true,\"sessionHandle\":{},\"localTunnelPort\":{},\"relayBridgePort\":{}}}",
+            session_handle, local_tunnel_port, relay_bridge_port
+        ),
+        Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn stun_binding_request_and_xor_mapped_ipv4_roundtrip() {
+        let tx_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
+        let req = build_stun_binding_request(&tx_id);
+        assert_eq!(req.len(), 20);
+        assert_eq!(&req[4..8], &STUN_MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&req[8..20], &tx_id);
+
+        // Synthesize RFC 5389 Binding Success Response with XOR-MAPPED-ADDRESS 203.0.113.42:54321
+        let target_ip = Ipv4Addr::new(203, 0, 113, 42);
+        let target_port: u16 = 54321;
+        let xport = target_port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+        let xip = u32::from(target_ip) ^ STUN_MAGIC_COOKIE;
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+        resp.extend_from_slice(&12u16.to_be_bytes()); // attr hdr(4) + val(8)
+        resp.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        resp.extend_from_slice(&tx_id);
+        resp.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDR.to_be_bytes());
+        resp.extend_from_slice(&8u16.to_be_bytes());
+        resp.push(0);
+        resp.push(0x01); // IPv4
+        resp.extend_from_slice(&xport.to_be_bytes());
+        resp.extend_from_slice(&xip.to_be_bytes());
+
+        let parsed = parse_stun_binding_response(&resp, &tx_id).expect("valid STUN response");
+        assert_eq!(parsed, SocketAddr::new(IpAddr::V4(target_ip), target_port));
+
+        // Mismatched transaction ID must be rejected
+        let wrong_tx = [0u8; 12];
+        assert!(parse_stun_binding_response(&resp, &wrong_tx).is_none());
+    }
+
+    #[test]
+    fn end_to_end_udp_punch_noise_ik_aead_stream_roundtrip() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Mock local H.264 host echoing bytes back over TCP loopback
+            let mock_host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_host_port = mock_host.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = mock_host.accept().await {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                }
+            });
+
+            // Bind two local UDP sockets simulating Host & Client behind NAT
+            let host_udp = bind_tuned_udp_v4(0).unwrap();
+            let client_udp = bind_tuned_udp_v4(0).unwrap();
+            let host_port = host_udp.local_addr().unwrap().port();
+            let client_port = client_udp.local_addr().unwrap().port();
+
+            let host_kp = LocalDeviceKeypair::generate();
+            let client_kp = LocalDeviceKeypair::generate();
+            let punch_key = [0xAB; 32];
+            let now_ms = unix_now_ms();
+
+            let host_cfg = P2pSessionLaunchConfig {
+                prepared_handle: 0,
+                is_host: true,
+                session_id: 777,
+                session_token: 888,
+                punch_key,
+                punch_start_unix_ms: now_ms + 30,
+                server_unix_ms: now_ms,
+                punch_delay_ms: Some(30),
+                peer_x25519_pub: client_kp.x25519_public_bytes(),
+                peer_ed25519_pub: client_kp.ed25519_public_bytes(),
+                peer_nat_type: NatBehaviorType::PortRestrictedNat3,
+                peer_nat_delta: 0,
+                peer_candidates: vec![TunnelCandidate {
+                    kind: "stun".to_owned(),
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), client_port),
+                    priority: 700,
+                }],
+                host_target_port: mock_host_port,
+            };
+            let client_cfg = P2pSessionLaunchConfig {
+                prepared_handle: 0,
+                is_host: false,
+                session_id: 777,
+                session_token: 888,
+                punch_key,
+                punch_start_unix_ms: now_ms + 30,
+                server_unix_ms: now_ms,
+                punch_delay_ms: Some(30),
+                peer_x25519_pub: host_kp.x25519_public_bytes(),
+                peer_ed25519_pub: host_kp.ed25519_public_bytes(),
+                peer_nat_type: NatBehaviorType::PortRestrictedNat3,
+                peer_nat_delta: 0,
+                peer_candidates: vec![TunnelCandidate {
+                    kind: "stun".to_owned(),
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host_port),
+                    priority: 700,
+                }],
+                host_target_port: 0,
+            };
+
+            let (h_hit, c_hit) = tokio::join!(
+                execute_p2p_waterfall(host_udp, None, NatBehaviorType::PortRestrictedNat3, &host_cfg),
+                execute_p2p_waterfall(client_udp, None, NatBehaviorType::PortRestrictedNat3, &client_cfg),
+            );
+
+            let (mut h_tr, mut c_tr) = match (h_hit, c_hit) {
+                (
+                    PunchHit::Direct {
+                        socket: hs,
+                        peer_addr: hp,
+                        ..
+                    },
+                    PunchHit::Direct {
+                        socket: cs,
+                        peer_addr: cp,
+                        ..
+                    },
+                ) => (
+                    ActiveTransport::Udp {
+                        socket: hs,
+                        peer_addr: hp,
+                    },
+                    ActiveTransport::Udp {
+                        socket: cs,
+                        peer_addr: cp,
+                    },
+                ),
+                _ => panic!("expected direct UDP punch hit on both peers"),
+            };
+
+            let (h_res, c_res) = tokio::join!(
+                run_noise_ik_handshake(&mut h_tr, &host_cfg, &host_kp),
+                run_noise_ik_handshake(&mut c_tr, &client_cfg, &client_kp),
+            );
+            let (h_tx, h_rx, h_sid) = h_res.expect("host Noise_IK");
+            let (c_tx, c_rx, c_sid) = c_res.expect("client Noise_IK");
+            assert_eq!(h_sid, c_sid);
+
+            // Pipe 64 KB through encrypted UDP tunnel -> mock_host -> back to client
+            let client_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_l_port = client_l.local_addr().unwrap().port();
+            let (sh_tx, sh_rx1) = watch::channel(false);
+            let sh_rx2 = sh_tx.subscribe();
+
+            let host_tcp = TcpStream::connect(("127.0.0.1", mock_host_port)).await.unwrap();
+            let dummy_status = Arc::new(Mutex::new(P2pSessionStatus {
+                state: "connected".to_owned(),
+                link_badge: 2,
+                rtt_ms: 1.0,
+                peer_addr: String::new(),
+                local_tunnel_port: 0,
+                relay_bridge_port: 0,
+                need_relay: false,
+                upgraded_to_p2p: false,
+                error: String::new(),
+            }));
+
+            let h_task = tokio::spawn(run_encrypted_stream_bridge(
+                h_tr,
+                h_tx,
+                h_rx,
+                host_tcp,
+                BridgeContext {
+                    transport_sid: h_sid,
+                    cfg: host_cfg,
+                    upgrade_udp: None,
+                    status_state: Arc::clone(&dummy_status),
+                    link_badge_atomic: Arc::new(AtomicU8::new(2)),
+                    rtt_us_atomic: Arc::new(AtomicU32::new(1000)),
+                    upgraded_atomic: Arc::new(AtomicBool::new(false)),
+                },
+                sh_rx1,
+            ));
+
+            let c_accept = tokio::spawn(async move {
+                let (s, _) = client_l.accept().await.unwrap();
+                run_encrypted_stream_bridge(
+                    c_tr,
+                    c_tx,
+                    c_rx,
+                    s,
+                    BridgeContext {
+                        transport_sid: c_sid,
+                        cfg: client_cfg,
+                        upgrade_udp: None,
+                        status_state: dummy_status,
+                        link_badge_atomic: Arc::new(AtomicU8::new(2)),
+                        rtt_us_atomic: Arc::new(AtomicU32::new(1000)),
+                        upgraded_atomic: Arc::new(AtomicBool::new(false)),
+                    },
+                    sh_rx2,
+                )
+                .await;
+            });
+
+            let mut viewer = TcpStream::connect(("127.0.0.1", client_l_port)).await.unwrap();
+            let payload: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+            viewer.write_all(&payload).await.unwrap();
+            let mut echoed = vec![0u8; payload.len()];
+            viewer.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, payload);
+
+            let _ = sh_tx.send(true);
+            let _ = h_task.await;
+            let _ = c_accept.await;
+        });
+    }
+
+    #[test]
+    fn json_extract_candidates_handles_ipv6_brackets_and_subsequent_stun() {
+        let sample = r#"{"peerCandidates":[{"kind":"lan","addr":"10.104.43.58:54321","priority":1000},{"kind":"ipv6","addr":"[2001:db8::1]:54322","priority":900},{"kind":"stun","addr":"203.0.113.42:54321","priority":700}]}"#;
+        let parsed = json_extract_candidates(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].kind, "lan");
+        assert_eq!(parsed[1].kind, "ipv6");
+        assert_eq!(parsed[1].addr, "[2001:db8::1]:54322".parse::<SocketAddr>().unwrap());
+        assert_eq!(parsed[2].kind, "stun");
+        assert_eq!(parsed[2].addr, "203.0.113.42:54321".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn decrypt_tunnel_packet_rejects_oversized_datagram_without_panic() {
+        let cipher = ZbAeadCipher::from_key32(CipherSuite::ChaCha20Poly1305, &[0x42; 32]).unwrap();
+        let mut replay = AntiReplayTracker::new();
+        let mut slot = Box::new(PacketSlot::default());
+        let mut oversized = vec![0u8; 1500];
+        oversized[4..8].copy_from_slice(&99u32.to_le_bytes());
+        oversized[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let err = decrypt_tunnel_packet(&cipher, &mut replay, &mut slot, &oversized, 99)
+            .expect_err("oversized packet must error safely instead of panicking");
+        assert!(err.contains("oversized"));
+    }
+}

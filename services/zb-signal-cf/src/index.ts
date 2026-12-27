@@ -1,0 +1,1122 @@
+/**
+ * ZeroBound Cloudflare Workers + SQLite Durable Object Signaling & Account Hub (ZERO R2).
+ *
+ * Security & Architecture Guarantees (aligned with AGENTS.md):
+ * - Zero R2, zero KV, zero external DB: uses SQLite-backed Durable Objects (Cloudflare Free tier).
+ * - Password storage uses WebCrypto PBKDF2-SHA256 (100,000 iterations) + random 16-byte salt
+ *   with constant-time digest comparison; plaintext passwords are never persisted.
+ * - Auth tokens are HMAC-SHA256 signed (using `env.ZB_AUTH_SECRET` or a per-DO random 32B secret
+ *   auto-generated once inside SQLite).
+ * - Tier 5 WebSocket blind relay (`/relay`) forwards raw E2E-encrypted AEAD ciphertext frames
+ *   strictly in memory and NEVER possesses decryption keys or decrypts media/input payloads.
+ */
+
+export interface Env {
+  SIGNAL_HUB: DurableObjectNamespace;
+  ZB_AUTH_SECRET?: string;
+  STUN_SERVERS?: string;
+}
+
+export interface NetCandidateWire {
+  kind: 'lan' | 'ipv6' | 'port_mapped' | 'stun' | 'relay';
+  addr: string; // "ip:port" or "[ipv6]:port"
+  priority: number;
+}
+
+export interface DeviceSessionMeta {
+  deviceId: string;
+  deviceCode9: number;
+  hostname: string;
+  osTag: string;
+  accountId: string | null;
+  accountUsername: string | null;
+  ed25519PubHex: string;
+  x25519PubHex: string;
+  lanIps: string[];
+  natType: string;
+  natPortDelta: number;
+  candidates: NetCandidateWire[];
+  allowUnattended: boolean;
+  lastHeartbeatMs: number;
+}
+
+interface PendingPunch {
+  sessionId: number;
+  sessionToken: number;
+  punchKeyHex: string;
+  relayToken: string;
+  requesterDeviceId: string;
+  targetDeviceId: string;
+  sameAccount: boolean;
+  createdAtMs: number;
+  requesterCandidates: NetCandidateWire[];
+  requesterNatType: string;
+  requesterNatPortDelta: number;
+  requesterEd25519PubHex: string;
+  requesterX25519PubHex: string;
+  requesterRttMs: number;
+}
+
+interface RelayAttachment {
+  sessionId: number;
+  role: 'host' | 'client';
+}
+
+const MAX_USERNAME_LEN = 64;
+const MAX_PASSWORD_LEN = 128;
+const MAX_HOSTNAME_LEN = 64;
+const MAX_CANDIDATES = 16;
+const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // 30 days
+const STALE_DEVICE_MS = 115_000; // > 2 missed 45s heartbeats + leeway
+const RELAY_ROOM_TTL_MS = 120_000; // unclaimed room expiry
+
+// ---------------------------------------------------------------------------
+// Pure WebCrypto helpers (exported for local Node unit tests too)
+// ---------------------------------------------------------------------------
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  if (hex.length % 2 !== 0) return new Uint8Array(0);
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const v = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (Number.isNaN(v)) return new Uint8Array(0);
+    out[i] = v;
+  }
+  return out;
+}
+
+export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export async function hashPasswordPbkdf2(password: string, saltHex?: string): Promise<{
+  saltHex: string;
+  hashHex: string;
+}> {
+  const salt = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  const keyMat = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt,
+      iterations: 100_000,
+    },
+    keyMat,
+    256,
+  );
+  return {
+    saltHex: bytesToHex(salt),
+    hashHex: bytesToHex(new Uint8Array(bits)),
+  };
+}
+
+export async function verifyPasswordPbkdf2(
+  password: string,
+  saltHex: string,
+  expectedHashHex: string,
+): Promise<boolean> {
+  const { hashHex } = await hashPasswordPbkdf2(password, saltHex);
+  return constantTimeEqual(hexToBytes(hashHex), hexToBytes(expectedHashHex));
+}
+
+function base64UrlEncode(data: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < data.length; i++) bin += String.fromCharCode(data[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlDecode(str: string): Uint8Array {
+  const norm = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export interface AuthTokenClaims {
+  sub: string; // accountId
+  usr: string; // normalized username/email
+  exp: number; // unix ms
+}
+
+export async function signAuthToken(claims: AuthTokenClaims, secretHex: string): Promise<string> {
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(claims));
+  const payloadB64 = base64UrlEncode(payloadBytes);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    hexToBytes(secretHex),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  return `${payloadB64}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+export async function verifyAuthToken(
+  token: string,
+  secretHex: string,
+  nowMs: number = Date.now(),
+): Promise<AuthTokenClaims | null> {
+  const dot = token.indexOf('.');
+  if (dot <= 0 || dot >= token.length - 1) return null;
+  const payloadB64 = token.slice(0, dot);
+  const sigB64 = token.slice(dot + 1);
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      hexToBytes(secretHex),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const expectedSig = new Uint8Array(
+      await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64)),
+    );
+    const actualSig = base64UrlDecode(sigB64);
+    if (!constantTimeEqual(expectedSig, actualSig)) return null;
+    const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64))) as AuthTokenClaims;
+    if (
+      typeof claims.sub !== 'string' ||
+      typeof claims.usr !== 'string' ||
+      typeof claims.exp !== 'number' ||
+      claims.exp <= nowMs
+    ) {
+      return null;
+    }
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeUsername(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length < 3 || trimmed.length > MAX_USERNAME_LEN) return null;
+  if (!/^[a-z0-9._@+-]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function sanitizeCandidates(raw: unknown): NetCandidateWire[] {
+  if (!Array.isArray(raw)) return [];
+  const validKinds = new Set(['lan', 'ipv6', 'port_mapped', 'stun', 'relay']);
+  const out: NetCandidateWire[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_CANDIDATES) break;
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const kind = typeof obj.kind === 'string' && validKinds.has(obj.kind) ? obj.kind : null;
+    const addr = typeof obj.addr === 'string' ? obj.addr.trim() : '';
+    const priority = typeof obj.priority === 'number' && Number.isFinite(obj.priority)
+      ? Math.max(0, Math.min(100000, Math.trunc(obj.priority)))
+      : 100;
+    if (!kind || addr.length < 3 || addr.length > 80) continue;
+    out.push({ kind: kind as NetCandidateWire['kind'], addr, priority });
+  }
+  return out;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'content-type, authorization',
+      'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+    },
+  });
+}
+
+function randomHex(byteLen: number): string {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(byteLen)));
+}
+
+function randomU32NonZero(): number {
+  const arr = crypto.getRandomValues(new Uint32Array(1));
+  return arr[0] === 0 ? 1 : arr[0];
+}
+
+// ---------------------------------------------------------------------------
+// Worker Fetch Entrypoint -> routes to global SQLite Durable Object SignalHub
+// ---------------------------------------------------------------------------
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return jsonResponse({ ok: true }, 204);
+    }
+    const url = new URL(request.url);
+    if (url.pathname === '/api/health' || url.pathname === '/') {
+      const stuns = (env.STUN_SERVERS ?? 'stun.cloudflare.com:3478,stun.miwifi.com:3478')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return jsonResponse({
+        ok: true,
+        service: 'zerobound-signal-cf',
+        storage: 'durable-object-sqlite',
+        r2: false,
+        stunServers: stuns,
+        serverUnixMs: Date.now(),
+      });
+    }
+    // Single global Durable Object hub keeps same-account device presence & cross-account
+    // 9-digit device code routing atomic without KV/R2/D1.
+    const hubId = env.SIGNAL_HUB.idFromName('global-hub-v1');
+    const stub = env.SIGNAL_HUB.get(hubId);
+    return stub.fetch(request);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Durable Object: SignalHub (SQLite-backed accounts & bindings + WS Hibernation)
+// ---------------------------------------------------------------------------
+
+export class SignalHub implements DurableObject {
+  private readonly state: DurableObjectState;
+  private readonly env: Env;
+  private readonly sql: SqlStorage;
+  private authSecretHex: string | null = null;
+  private readonly pendingPunches = new Map<number, PendingPunch>();
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.state = state;
+    this.env = env;
+    this.sql = state.storage.sql;
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS accounts (
+        account_id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        password_salt TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS account_devices (
+        account_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        device_code_9 INTEGER NOT NULL,
+        hostname TEXT NOT NULL,
+        os_tag TEXT NOT NULL,
+        ed25519_pub_hex TEXT NOT NULL,
+        lan_ips_json TEXT NOT NULL,
+        last_seen_ms INTEGER NOT NULL,
+        PRIMARY KEY (account_id, device_id)
+      );
+      CREATE TABLE IF NOT EXISTS relay_sessions (
+        session_id INTEGER PRIMARY KEY,
+        relay_token TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+    `);
+  }
+
+  private getAuthSecretHex(): string {
+    if (this.authSecretHex) return this.authSecretHex;
+    if (this.env.ZB_AUTH_SECRET && this.env.ZB_AUTH_SECRET.length >= 32) {
+      const raw = new TextEncoder().encode(this.env.ZB_AUTH_SECRET);
+      this.authSecretHex = bytesToHex(raw.slice(0, 32));
+      return this.authSecretHex;
+    }
+    const row = this.sql
+      .exec<{ value: string }>(`SELECT value FROM meta WHERE key = 'auth_secret_hex' LIMIT 1`)
+      .toArray()[0];
+    if (row?.value) {
+      this.authSecretHex = row.value;
+      return row.value;
+    }
+    const generated = randomHex(32);
+    this.sql.exec(
+      `INSERT OR REPLACE INTO meta (key, value) VALUES ('auth_secret_hex', ?)`,
+      generated,
+    );
+    this.authSecretHex = generated;
+    return generated;
+  }
+
+  private getStunServers(): string[] {
+    return (this.env.STUN_SERVERS ?? 'stun.cloudflare.com:3478,stun.miwifi.com:3478')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  private extractBearer(request: Request): string | null {
+    const auth = request.headers.get('authorization');
+    if (auth && auth.toLowerCase().startsWith('bearer ')) {
+      return auth.slice(7).trim();
+    }
+    const url = new URL(request.url);
+    return url.searchParams.get('token');
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === '/api/auth/register' && request.method === 'POST') {
+      return this.handleRegister(request);
+    }
+    if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+      return this.handleLogin(request);
+    }
+    if (url.pathname === '/api/account/devices' && request.method === 'GET') {
+      return this.handleListAccountDevices(request);
+    }
+    if (url.pathname === '/api/account/devices' && request.method === 'DELETE') {
+      return this.handleUnbindDevice(request);
+    }
+    if (url.pathname === '/ws') {
+      return this.handleSignalWebSocket(request);
+    }
+    if (url.pathname === '/relay') {
+      return this.handleRelayWebSocket(request);
+    }
+    return jsonResponse({ ok: false, error: 'not_found' }, 404);
+  }
+
+  // ---- Account Registration & Login (PBKDF2-SHA256 + HMAC-SHA256) ----
+
+  private async handleRegister(request: Request): Promise<Response> {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+    }
+    const username = typeof body.username === 'string' ? normalizeUsername(body.username) : null;
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!username) {
+      return jsonResponse({ ok: false, error: 'invalid_username', message: '账号需为 3-64 位字母、数字或邮箱格式' }, 400);
+    }
+    if (password.length < 6 || password.length > MAX_PASSWORD_LEN) {
+      return jsonResponse({ ok: false, error: 'invalid_password', message: '密码长度需在 6-128 位之间' }, 400);
+    }
+    const existing = this.sql
+      .exec<{ account_id: string }>(`SELECT account_id FROM accounts WHERE username = ? LIMIT 1`, username)
+      .toArray()[0];
+    if (existing) {
+      return jsonResponse({ ok: false, error: 'account_exists', message: '该账号已存在，请直接登录' }, 409);
+    }
+
+    const accountId = `acc_${randomHex(12)}`;
+    const nowMs = Date.now();
+    const { saltHex, hashHex } = await hashPasswordPbkdf2(password);
+    this.sql.exec(
+      `INSERT INTO accounts (account_id, username, password_salt, password_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)`,
+      accountId,
+      username,
+      saltHex,
+      hashHex,
+      nowMs,
+    );
+
+    const token = await signAuthToken(
+      { sub: accountId, usr: username, exp: nowMs + TOKEN_TTL_MS },
+      this.getAuthSecretHex(),
+    );
+    return jsonResponse({
+      ok: true,
+      accountId,
+      username,
+      token,
+      expiresAtMs: nowMs + TOKEN_TTL_MS,
+      stunServers: this.getStunServers(),
+    });
+  }
+
+  private async handleLogin(request: Request): Promise<Response> {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+    }
+    const username = typeof body.username === 'string' ? normalizeUsername(body.username) : null;
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!username || password.length === 0) {
+      return jsonResponse({ ok: false, error: 'invalid_credentials', message: '请输入正确的账号和密码' }, 400);
+    }
+    const row = this.sql
+      .exec<{ account_id: string; password_salt: string; password_hash: string }>(
+        `SELECT account_id, password_salt, password_hash FROM accounts WHERE username = ? LIMIT 1`,
+        username,
+      )
+      .toArray()[0];
+    if (!row) {
+      return jsonResponse({ ok: false, error: 'invalid_credentials', message: '账号不存在或密码错误' }, 401);
+    }
+    const ok = await verifyPasswordPbkdf2(password, row.password_salt, row.password_hash);
+    if (!ok) {
+      return jsonResponse({ ok: false, error: 'invalid_credentials', message: '账号不存在或密码错误' }, 401);
+    }
+    const nowMs = Date.now();
+    const token = await signAuthToken(
+      { sub: row.account_id, usr: username, exp: nowMs + TOKEN_TTL_MS },
+      this.getAuthSecretHex(),
+    );
+    return jsonResponse({
+      ok: true,
+      accountId: row.account_id,
+      username,
+      token,
+      expiresAtMs: nowMs + TOKEN_TTL_MS,
+      stunServers: this.getStunServers(),
+    });
+  }
+
+  private async handleListAccountDevices(request: Request): Promise<Response> {
+    const token = this.extractBearer(request);
+    if (!token) return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    const claims = await verifyAuthToken(token, this.getAuthSecretHex());
+    if (!claims) return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    return jsonResponse({
+      ok: true,
+      accountId: claims.sub,
+      username: claims.usr,
+      devices: this.buildAccountDeviceList(claims.sub),
+    });
+  }
+
+  private async handleUnbindDevice(request: Request): Promise<Response> {
+    const token = this.extractBearer(request);
+    if (!token) return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    const claims = await verifyAuthToken(token, this.getAuthSecretHex());
+    if (!claims) return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    const url = new URL(request.url);
+    const deviceId = url.searchParams.get('deviceId')?.trim() ?? '';
+    if (!deviceId) return jsonResponse({ ok: false, error: 'missing_device_id' }, 400);
+    this.sql.exec(
+      `DELETE FROM account_devices WHERE account_id = ? AND device_id = ?`,
+      claims.sub,
+      deviceId,
+    );
+    this.broadcastAccountDevices(claims.sub);
+    return jsonResponse({ ok: true });
+  }
+
+  // ---- Signaling WebSocket (Hibernation API for low-cost 45s standby) ----
+
+  private async handleSignalWebSocket(request: Request): Promise<Response> {
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+      return jsonResponse({ ok: false, error: 'expected_websocket' }, 426);
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.state.acceptWebSocket(server, ['signal']);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private getOnlineDeviceSockets(): Array<{ ws: WebSocket; meta: DeviceSessionMeta }> {
+    const now = Date.now();
+    const out: Array<{ ws: WebSocket; meta: DeviceSessionMeta }> = [];
+    for (const ws of this.state.getWebSockets('signal')) {
+      const att = ws.deserializeAttachment() as DeviceSessionMeta | null;
+      if (att && att.deviceId && now - att.lastHeartbeatMs <= STALE_DEVICE_MS) {
+        out.push({ ws, meta: att });
+      }
+    }
+    return out;
+  }
+
+  private findOnlineByDeviceId(deviceId: string): { ws: WebSocket; meta: DeviceSessionMeta } | null {
+    for (const entry of this.getOnlineDeviceSockets()) {
+      if (entry.meta.deviceId === deviceId) return entry;
+    }
+    return null;
+  }
+
+  private findOnlineByCode9(code9: number): { ws: WebSocket; meta: DeviceSessionMeta } | null {
+    if (code9 < 100_000_000 || code9 > 999_999_999) return null;
+    for (const entry of this.getOnlineDeviceSockets()) {
+      if (entry.meta.deviceCode9 === code9) return entry;
+    }
+    return null;
+  }
+
+  private buildAccountDeviceList(accountId: string): Array<Record<string, unknown>> {
+    const onlineMap = new Map<string, DeviceSessionMeta>();
+    for (const { meta } of this.getOnlineDeviceSockets()) {
+      if (meta.accountId === accountId) {
+        onlineMap.set(meta.deviceId, meta);
+      }
+    }
+    const rows = this.sql
+      .exec<{
+        device_id: string;
+        device_code_9: number;
+        hostname: string;
+        os_tag: string;
+        ed25519_pub_hex: string;
+        lan_ips_json: string;
+        last_seen_ms: number;
+      }>(
+        `SELECT device_id, device_code_9, hostname, os_tag, ed25519_pub_hex, lan_ips_json, last_seen_ms
+         FROM account_devices WHERE account_id = ? ORDER BY last_seen_ms DESC LIMIT 64`,
+        accountId,
+      )
+      .toArray();
+
+    return rows.map((r) => {
+      const live = onlineMap.get(r.device_id);
+      let lanIps: string[] = [];
+      try {
+        lanIps = JSON.parse(r.lan_ips_json) as string[];
+      } catch {
+        lanIps = [];
+      }
+      return {
+        deviceId: r.device_id,
+        deviceCode9: live?.deviceCode9 ?? r.device_code_9,
+        hostname: live?.hostname ?? r.hostname,
+        osTag: live?.osTag ?? r.os_tag,
+        ed25519PubHex: live?.ed25519PubHex ?? r.ed25519_pub_hex,
+        x25519PubHex: live?.x25519PubHex ?? '',
+        lanIps: live?.lanIps ?? lanIps,
+        natType: live?.natType ?? 'unknown',
+        online: Boolean(live),
+        lastSeenMs: live?.lastHeartbeatMs ?? r.last_seen_ms,
+      };
+    });
+  }
+
+  private broadcastAccountDevices(accountId: string): void {
+    const devices = this.buildAccountDeviceList(accountId);
+    const payload = JSON.stringify({
+      type: 'account_devices',
+      accountId,
+      devices,
+      serverUnixMs: Date.now(),
+    });
+    for (const { ws, meta } of this.getOnlineDeviceSockets()) {
+      if (meta.accountId === accountId) {
+        try {
+          ws.send(payload);
+        } catch {
+          // Ignore closed socket; cleaned up on webSocketClose.
+        }
+      }
+    }
+  }
+
+  private pruneExpiredPunchesAndRelays(): void {
+    const now = Date.now();
+    for (const [sid, p] of this.pendingPunches.entries()) {
+      if (now - p.createdAtMs > 30_000) {
+        this.pendingPunches.delete(sid);
+      }
+    }
+    this.sql.exec(`DELETE FROM relay_sessions WHERE created_at_ms < ?`, now - RELAY_ROOM_TTL_MS);
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const tags = this.state.getTags(ws);
+    if (tags.includes('relay')) {
+      this.handleRelayFrame(ws, message);
+      return;
+    }
+
+    if (typeof message !== 'string') {
+      // Binary 16-byte standby ping/pong support (0x5A53) for low-overhead heartbeat
+      const buf = new Uint8Array(message);
+      if (buf.length === 16 && buf[0] === 0x53 && buf[1] === 0x5a && buf[2] === 0x01 && buf[3] === 0x01) {
+        const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+        if (meta) {
+          meta.lastHeartbeatMs = Date.now();
+          ws.serializeAttachment(meta);
+        }
+        const pong = new Uint8Array(buf);
+        pong[3] = 0x02; // Pong
+        ws.send(pong);
+      }
+      return;
+    }
+
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(message) as Record<string, unknown>;
+    } catch {
+      ws.send(JSON.stringify({ type: 'error', code: 'invalid_json' }));
+      return;
+    }
+
+    const kind = typeof msg.type === 'string' ? msg.type : '';
+    switch (kind) {
+      case 'ping': {
+        const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+        if (meta) {
+          meta.lastHeartbeatMs = Date.now();
+          ws.serializeAttachment(meta);
+        }
+        ws.send(JSON.stringify({ type: 'pong', seq: msg.seq ?? 0, serverUnixMs: Date.now() }));
+        return;
+      }
+      case 'register':
+        await this.onWsRegister(ws, msg);
+        return;
+      case 'update_candidates':
+        this.onWsUpdateCandidates(ws, msg);
+        return;
+      case 'punch_request':
+        this.onWsPunchRequest(ws, msg);
+        return;
+      case 'punch_accept':
+        this.onWsPunchAccept(ws, msg);
+        return;
+      case 'punch_reject':
+        this.onWsPunchReject(ws, msg);
+        return;
+      default:
+        ws.send(JSON.stringify({ type: 'error', code: 'unknown_type', received: kind }));
+    }
+  }
+
+  private async onWsRegister(ws: WebSocket, msg: Record<string, unknown>): Promise<void> {
+    const deviceId = typeof msg.deviceId === 'string' ? msg.deviceId.trim().slice(0, 64) : '';
+    const deviceCode9 = typeof msg.deviceCode9 === 'number' ? Math.trunc(msg.deviceCode9) : 0;
+    if (!deviceId || deviceCode9 < 100_000_000 || deviceCode9 > 999_999_999) {
+      ws.send(JSON.stringify({ type: 'error', code: 'invalid_registration' }));
+      return;
+    }
+
+    let accountId: string | null = null;
+    let accountUsername: string | null = null;
+    if (typeof msg.token === 'string' && msg.token.trim().length > 0) {
+      const claims = await verifyAuthToken(msg.token.trim(), this.getAuthSecretHex());
+      if (claims) {
+        accountId = claims.sub;
+        accountUsername = claims.usr;
+      } else {
+        ws.send(JSON.stringify({ type: 'auth_expired' }));
+      }
+    }
+
+    const hostname = (typeof msg.hostname === 'string' ? msg.hostname.trim() : 'ZeroBound-Device').slice(
+      0,
+      MAX_HOSTNAME_LEN,
+    );
+    const osTag = (typeof msg.osTag === 'string' ? msg.osTag.trim() : 'Desktop').slice(0, 24);
+    const ed25519PubHex = typeof msg.ed25519PubHex === 'string' ? msg.ed25519PubHex.trim().slice(0, 128) : '';
+    const x25519PubHex = typeof msg.x25519PubHex === 'string' ? msg.x25519PubHex.trim().slice(0, 128) : '';
+    const lanIps = Array.isArray(msg.lanIps)
+      ? msg.lanIps.filter((x): x is string => typeof x === 'string').slice(0, 8)
+      : [];
+    const natType = typeof msg.natType === 'string' ? msg.natType.slice(0, 32) : 'unknown';
+    const natPortDelta = typeof msg.natPortDelta === 'number' ? Math.trunc(msg.natPortDelta) : 0;
+    const candidates = sanitizeCandidates(msg.candidates);
+    const allowUnattended = msg.allowUnattended !== false;
+    const isViewer = msg.isViewer === true;
+    const nowMs = Date.now();
+
+    // Evict any previous duplicate socket for the same deviceId
+    for (const existing of this.state.getWebSockets('signal')) {
+      if (existing === ws) continue;
+      const oldMeta = existing.deserializeAttachment() as DeviceSessionMeta | null;
+      if (oldMeta?.deviceId === deviceId) {
+        try {
+          existing.close(1000, 'superseded');
+        } catch {
+          // Ignore already closed
+        }
+      }
+    }
+
+    const meta: DeviceSessionMeta = {
+      deviceId,
+      deviceCode9,
+      hostname,
+      osTag,
+      accountId,
+      accountUsername,
+      ed25519PubHex,
+      x25519PubHex,
+      lanIps,
+      natType,
+      natPortDelta,
+      candidates,
+      allowUnattended,
+      lastHeartbeatMs: nowMs,
+    };
+    ws.serializeAttachment(meta);
+
+    if (accountId && !isViewer) {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO account_devices
+          (account_id, device_id, device_code_9, hostname, os_tag, ed25519_pub_hex, lan_ips_json, last_seen_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        accountId,
+        deviceId,
+        deviceCode9,
+        hostname,
+        osTag,
+        ed25519PubHex,
+        JSON.stringify(lanIps),
+        nowMs,
+      );
+    }
+
+    ws.send(
+      JSON.stringify({
+        type: 'registered',
+        deviceId,
+        deviceCode9,
+        accountId,
+        accountUsername,
+        stunServers: this.getStunServers(),
+        serverUnixMs: nowMs,
+      }),
+    );
+
+    if (accountId && !isViewer) {
+      this.broadcastAccountDevices(accountId);
+    }
+  }
+
+  private onWsUpdateCandidates(ws: WebSocket, msg: Record<string, unknown>): void {
+    const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+    if (!meta) return;
+    meta.candidates = sanitizeCandidates(msg.candidates);
+    if (typeof msg.natType === 'string') meta.natType = msg.natType.slice(0, 32);
+    if (typeof msg.natPortDelta === 'number') meta.natPortDelta = Math.trunc(msg.natPortDelta);
+    if (Array.isArray(msg.lanIps)) {
+      meta.lanIps = msg.lanIps.filter((x): x is string => typeof x === 'string').slice(0, 8);
+    }
+    meta.lastHeartbeatMs = Date.now();
+    ws.serializeAttachment(meta);
+  }
+
+  private onWsPunchRequest(ws: WebSocket, msg: Record<string, unknown>): void {
+    this.pruneExpiredPunchesAndRelays();
+    const requesterMeta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+    if (!requesterMeta) {
+      ws.send(JSON.stringify({ type: 'punch_error', code: 'not_registered' }));
+      return;
+    }
+
+    const targetDeviceId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
+    const targetCode9 = typeof msg.targetCode9 === 'number' ? Math.trunc(msg.targetCode9) : 0;
+    const target = targetDeviceId
+      ? this.findOnlineByDeviceId(targetDeviceId)
+      : this.findOnlineByCode9(targetCode9);
+
+    if (!target) {
+      ws.send(
+        JSON.stringify({
+          type: 'punch_error',
+          code: 'target_offline',
+          message: '目标设备当前不在线或未连接信令服务',
+        }),
+      );
+      return;
+    }
+    if (target.meta.deviceId === requesterMeta.deviceId) {
+      ws.send(JSON.stringify({ type: 'punch_error', code: 'cannot_connect_self', message: '不能连接本机' }));
+      return;
+    }
+
+    const sameAccount = Boolean(
+      requesterMeta.accountId &&
+        target.meta.accountId &&
+        requesterMeta.accountId === target.meta.accountId,
+    );
+    const reqCandidates = sanitizeCandidates(msg.candidates);
+    const reqNatType = typeof msg.natType === 'string' ? msg.natType.slice(0, 32) : requesterMeta.natType;
+    const reqNatDelta =
+      typeof msg.natPortDelta === 'number' ? Math.trunc(msg.natPortDelta) : requesterMeta.natPortDelta;
+    const reqRttMs =
+      typeof msg.rttMs === 'number' && Number.isFinite(msg.rttMs)
+        ? Math.max(5, Math.min(500, Math.trunc(msg.rttMs)))
+        : 35;
+
+    const sessionId = randomU32NonZero();
+    const sessionToken = randomU32NonZero();
+    const punchKeyHex = randomHex(32);
+    const relayToken = randomHex(24);
+    const pinCode = typeof msg.pinCode === 'string' ? msg.pinCode.trim().slice(0, 12) : '';
+
+    this.pendingPunches.set(sessionId, {
+      sessionId,
+      sessionToken,
+      punchKeyHex,
+      relayToken,
+      requesterDeviceId: requesterMeta.deviceId,
+      targetDeviceId: target.meta.deviceId,
+      sameAccount,
+      createdAtMs: Date.now(),
+      requesterCandidates: reqCandidates.length > 0 ? reqCandidates : requesterMeta.candidates,
+      requesterNatType: reqNatType,
+      requesterNatPortDelta: reqNatDelta,
+      requesterEd25519PubHex: requesterMeta.ed25519PubHex,
+      requesterX25519PubHex: requesterMeta.x25519PubHex,
+      requesterRttMs: reqRttMs,
+    });
+
+    // Notify Host (`target`) with `punch_invite` so Host gathers fresh STUN/IPv6 candidates
+    // and replies with `punch_accept`.
+    target.ws.send(
+      JSON.stringify({
+        type: 'punch_invite',
+        sessionId,
+        sameAccount,
+        pinCode,
+        fromDeviceId: requesterMeta.deviceId,
+        fromHostname: requesterMeta.hostname,
+        fromOsTag: requesterMeta.osTag,
+        fromEd25519PubHex: requesterMeta.ed25519PubHex,
+        serverUnixMs: Date.now(),
+      }),
+    );
+
+    ws.send(
+      JSON.stringify({
+        type: 'punch_pending',
+        sessionId,
+        targetDeviceId: target.meta.deviceId,
+        targetHostname: target.meta.hostname,
+        targetOsTag: target.meta.osTag,
+        sameAccount,
+      }),
+    );
+  }
+
+  private onWsPunchAccept(ws: WebSocket, msg: Record<string, unknown>): void {
+    const hostMeta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+    if (!hostMeta) return;
+    const sessionId = typeof msg.sessionId === 'number' ? Math.trunc(msg.sessionId) : 0;
+    const pending = this.pendingPunches.get(sessionId);
+    if (!pending || pending.targetDeviceId !== hostMeta.deviceId) return;
+    this.pendingPunches.delete(sessionId);
+
+    const requester = this.findOnlineByDeviceId(pending.requesterDeviceId);
+    if (!requester) return;
+
+    const hostCandidates = sanitizeCandidates(msg.candidates);
+    const hostNatType = typeof msg.natType === 'string' ? msg.natType.slice(0, 32) : hostMeta.natType;
+    const hostNatDelta =
+      typeof msg.natPortDelta === 'number' ? Math.trunc(msg.natPortDelta) : hostMeta.natPortDelta;
+    const hostRttMs =
+      typeof msg.rttMs === 'number' && Number.isFinite(msg.rttMs)
+        ? Math.max(5, Math.min(500, Math.trunc(msg.rttMs)))
+        : 35;
+
+    // Synchronize both peers to fire 0xF1 probes simultaneously within <10ms alignment window,
+    // compensating for each peer's one-way propagation delay (rtt/2).
+    const nowMs = Date.now();
+    const maxOwdMs = Math.ceil(Math.max(pending.requesterRttMs, hostRttMs) / 2);
+    const punchStartUnixMs = nowMs + maxOwdMs + 70;
+    const hostDelayMs = Math.max(0, Math.min(250, Math.round(punchStartUnixMs - nowMs - hostRttMs / 2)));
+    const clientDelayMs = Math.max(0, Math.min(250, Math.round(punchStartUnixMs - nowMs - pending.requesterRttMs / 2)));
+
+    // Persist relay token in DO SQLite so Tier 5 blind relay survives DO Hibernation cleanly (zero R2)
+    this.sql.exec(
+      `INSERT OR REPLACE INTO relay_sessions (session_id, relay_token, created_at_ms) VALUES (?, ?, ?)`,
+      sessionId,
+      pending.relayToken,
+      nowMs,
+    );
+
+    const hostGo = {
+      type: 'punch_go',
+      role: 'host',
+      sessionId,
+      sessionToken: pending.sessionToken,
+      punchKeyHex: pending.punchKeyHex,
+      relayToken: pending.relayToken,
+      punchStartUnixMs,
+      punchDelayMs: hostDelayMs,
+      serverUnixMs: nowMs,
+      sameAccount: pending.sameAccount,
+      peerDeviceId: requester.meta.deviceId,
+      peerHostname: requester.meta.hostname,
+      peerOsTag: requester.meta.osTag,
+      peerEd25519PubHex: pending.requesterEd25519PubHex,
+      peerX25519PubHex: pending.requesterX25519PubHex,
+      peerNatType: pending.requesterNatType,
+      peerNatPortDelta: pending.requesterNatPortDelta,
+      peerCandidates: pending.requesterCandidates,
+    };
+
+    const clientGo = {
+      type: 'punch_go',
+      role: 'client',
+      sessionId,
+      sessionToken: pending.sessionToken,
+      punchKeyHex: pending.punchKeyHex,
+      relayToken: pending.relayToken,
+      punchStartUnixMs,
+      punchDelayMs: clientDelayMs,
+      serverUnixMs: nowMs,
+      sameAccount: pending.sameAccount,
+      peerDeviceId: hostMeta.deviceId,
+      peerHostname: hostMeta.hostname,
+      peerOsTag: hostMeta.osTag,
+      peerEd25519PubHex: hostMeta.ed25519PubHex,
+      peerX25519PubHex: hostMeta.x25519PubHex,
+      peerNatType: hostNatType,
+      peerNatPortDelta: hostNatDelta,
+      peerCandidates: hostCandidates.length > 0 ? hostCandidates : hostMeta.candidates,
+    };
+
+    // Dispatch both `punch_go` messages back-to-back in the same microtask turn
+    ws.send(JSON.stringify(hostGo));
+    requester.ws.send(JSON.stringify(clientGo));
+  }
+
+  private onWsPunchReject(ws: WebSocket, msg: Record<string, unknown>): void {
+    const hostMeta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+    if (!hostMeta) return;
+    const sessionId = typeof msg.sessionId === 'number' ? Math.trunc(msg.sessionId) : 0;
+    const pending = this.pendingPunches.get(sessionId);
+    if (!pending || pending.targetDeviceId !== hostMeta.deviceId) return;
+    this.pendingPunches.delete(sessionId);
+
+    const requester = this.findOnlineByDeviceId(pending.requesterDeviceId);
+    if (!requester) return;
+    const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 120) : '被控端拒绝连接（密码错误或未授权）';
+    requester.ws.send(JSON.stringify({ type: 'punch_error', sessionId, code: 'rejected', message: reason }));
+  }
+
+  // ---- Tier 5 E2E-Encrypted Binary Blind Relay (ZERO R2, ZERO Decryption, Hibernation-safe) ----
+
+  private async handleRelayWebSocket(request: Request): Promise<Response> {
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+      return jsonResponse({ ok: false, error: 'expected_websocket' }, 426);
+    }
+    const url = new URL(request.url);
+    const sessionId = Number.parseInt(url.searchParams.get('session') ?? '', 10);
+    const token = url.searchParams.get('token') ?? '';
+    const role = url.searchParams.get('role') ?? '';
+    if (!Number.isFinite(sessionId) || (role !== 'host' && role !== 'client')) {
+      return jsonResponse({ ok: false, error: 'invalid_relay_params' }, 400);
+    }
+    const row = this.sql
+      .exec<{ relay_token: string }>(
+        `SELECT relay_token FROM relay_sessions WHERE session_id = ? LIMIT 1`,
+        sessionId,
+      )
+      .toArray()[0];
+    if (!row || !constantTimeEqual(hexToBytes(row.relay_token), hexToBytes(token))) {
+      return jsonResponse({ ok: false, error: 'invalid_relay_token' }, 403);
+    }
+
+    const roomTag = `rs:${sessionId}`;
+    // Evict any stale socket for the same role in this session
+    for (const existing of this.state.getWebSockets(roomTag)) {
+      const att = existing.deserializeAttachment() as RelayAttachment | null;
+      if (att?.role === role) {
+        try {
+          existing.close(1000, 'replaced');
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.state.acceptWebSocket(server, ['relay', roomTag]);
+    server.serializeAttachment({ sessionId, role } as RelayAttachment);
+
+    // Pair with peer socket if already attached
+    const peers = this.state.getWebSockets(roomTag);
+    let peerWs: WebSocket | null = null;
+    for (const s of peers) {
+      if (s === server) continue;
+      const att = s.deserializeAttachment() as RelayAttachment | null;
+      if (att && att.role !== role) {
+        peerWs = s;
+        break;
+      }
+    }
+    if (peerWs) {
+      const ready = JSON.stringify({ type: 'relay_ready', sessionId });
+      try {
+        server.send(ready);
+        peerWs.send(ready);
+      } catch {
+        // Ignore transient close
+      }
+    }
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private handleRelayFrame(ws: WebSocket, message: string | ArrayBuffer): void {
+    const att = ws.deserializeAttachment() as RelayAttachment | null;
+    if (!att) return;
+    const roomTag = `rs:${att.sessionId}`;
+    for (const peer of this.state.getWebSockets(roomTag)) {
+      if (peer === ws) continue;
+      // Blind forward untouched E2E ciphertext bytes
+      try {
+        peer.send(message);
+      } catch {
+        // Peer closed; handled by webSocketClose
+      }
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    const tags = this.state.getTags(ws);
+    if (tags.includes('relay')) {
+      const att = ws.deserializeAttachment() as RelayAttachment | null;
+      if (att) {
+        const roomTag = `rs:${att.sessionId}`;
+        const remaining = this.state.getWebSockets(roomTag).filter((s) => s !== ws);
+        // If another live socket already replaced this role, do NOT tear down the room or peer!
+        const roleReplaced = remaining.some((s) => {
+          const otherAtt = s.deserializeAttachment() as RelayAttachment | null;
+          return otherAtt?.role === att.role;
+        });
+        if (!roleReplaced) {
+          for (const other of remaining) {
+            try {
+              other.close(1000, 'peer_closed');
+            } catch {
+              // Ignore
+            }
+          }
+          this.sql.exec(`DELETE FROM relay_sessions WHERE session_id = ?`, att.sessionId);
+        }
+      }
+      return;
+    }
+
+    const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+    if (meta?.accountId) {
+      this.broadcastAccountDevices(meta.accountId);
+    }
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    await this.webSocketClose(ws);
+  }
+}

@@ -21,6 +21,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
+import 'cloud_signal_client.dart';
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
 import 'ipc_client.dart';
@@ -58,6 +59,10 @@ class DiscoveredHost {
     this.rttHintMs = 1.2,
     this.hasIpv6 = false,
     this.isOnline = true,
+    this.isCloudPeer = false,
+    this.cloudDeviceId,
+    this.sameAccount = false,
+    this.natType,
   });
 
   final String hostId;
@@ -69,6 +74,10 @@ class DiscoveredHost {
   final double rttHintMs;
   final bool hasIpv6;
   final bool isOnline;
+  final bool isCloudPeer;
+  final String? cloudDeviceId;
+  final bool sameAccount;
+  final String? natType;
 
   String get formattedCode {
     final s = deviceCode9.toString().padLeft(9, '0');
@@ -159,6 +168,15 @@ class SessionController extends ChangeNotifier {
             unawaited(handleDesktopWindowClose());
           },
         );
+    _cloudSignal = CloudSignalClient(
+      localCodeProvider: () => _localDaemonStatus?.deviceCode9 ?? 0,
+      localPinProvider: () => _localDaemonStatus?.currentPin ?? '',
+      localLanIpsProvider: () => List<String>.unmodifiable(
+        _localPhysicalIps.isNotEmpty ? _localPhysicalIps : <String>[_localLanIp],
+      ),
+      onAccountDevicesUpdated: _mergeCloudAccountDevices,
+    );
+    _cloudSignal.addListener(notifyListeners);
   }
 
   void reloadPersistedPrefs() {
@@ -199,6 +217,8 @@ class SessionController extends ChangeNotifier {
 
   final ZbFfiBridge _ffi;
   late final NativeSurfaceChannel _surfaceChannel;
+  late final CloudSignalClient _cloudSignal;
+  ZbLinkBadge? _externalLinkBadgeOverride;
 
   SessionLifecycleState _lifecycle = SessionLifecycleState.idle;
   int _activeSessionId = 0;
@@ -389,6 +409,24 @@ class SessionController extends ChangeNotifier {
   List<FileTransferItem> get transfers => List<FileTransferItem>.unmodifiable(_transfers);
   ClipboardSyncState get clipboardState => _clipboardState;
   bool get isNativeFfiLoaded => _ffi.isNativeLoaded;
+  CloudSignalClient get cloudSignal => _cloudSignal;
+
+  /// Updates live cross-network P2P badge & RTT (including 30s Relay -> P2P 0-RTT upgrades).
+  void updateExternalP2pTelemetry(ZbLinkBadge badge, double rttMs) {
+    if (_disposed) return;
+    _externalLinkBadgeOverride = badge;
+    if (rttMs > 0) _liveRttMs = rttMs;
+    _metrics = ZbSessionMetrics(
+      sessionId: _metrics.sessionId,
+      linkBadge: badge,
+      rttMs: _liveRttMs,
+      pipelineLatencyMs: _liveRttMs + 2.5,
+      fps: _metrics.fps,
+      bitrateKbps: _metrics.bitrateKbps,
+      packetLossPct: _metrics.packetLossPct,
+    );
+    notifyListeners();
+  }
 
   /// Refreshes local host status (`device_code_9`, `current_pin`, `active_sessions`) over
   /// strict 16-byte binary IPC (`GetStatusReq -> StatusSnapshot`).
@@ -401,6 +439,7 @@ class SessionController extends ChangeNotifier {
       _localDaemonStatus = status;
       _daemonConnected = true;
       _lastError = null;
+      _cloudSignal.refreshRegistration();
     } on Object catch (err) {
       if (!_agentAutoLaunchAttempted && (Platform.isMacOS || Platform.isWindows)) {
         _agentAutoLaunchAttempted = true;
@@ -445,6 +484,7 @@ class SessionController extends ChangeNotifier {
     }
     await refreshLocalDaemonStatus();
     await startLanDiscovery();
+    await _cloudSignal.startIfConfigured();
   }
 
   void refreshWinSuperScreenStatus() {
@@ -653,6 +693,59 @@ class SessionController extends ChangeNotifier {
       return true;
     } on Object catch (err) {
       _lastError = '启动独立远控窗口失败: $err';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Launches a standalone desktop Viewer window in Cross-Network P2P Hole-Punching mode
+  /// targeting either a same-account `targetDeviceId` (UU Remote style 1-click auto-trust) or a
+  /// 9-digit `targetCode9` via Cloudflare SignalHub.
+  Future<bool> launchP2pViewerWindow({
+    String targetDeviceId = '',
+    int targetCode9 = 0,
+    required String displayName,
+    String? pinCode,
+  }) async {
+    if (!Platform.isMacOS && !Platform.isWindows) {
+      return false;
+    }
+    final signalUrl = _cloudSignal.account.signalUrl.trim();
+    if (signalUrl.isEmpty) {
+      _lastError = '未配置 Cloudflare 信令服务地址，请先点击左上角登录或配置信令地址';
+      notifyListeners();
+      return false;
+    }
+    try {
+      if (!isStreaming) {
+        _loadPersistedPrefs();
+      }
+      final env = <String, String>{
+        'ZB_VIEWER_MODE': '1',
+        'ZB_VIEWER_P2P': '1',
+        'ZB_VIEWER_SIGNAL_URL': signalUrl,
+        if (_cloudSignal.account.isSignedIn)
+          'ZB_VIEWER_ACCOUNT_TOKEN': _cloudSignal.account.token,
+        if (targetDeviceId.isNotEmpty) 'ZB_VIEWER_TARGET_DEVICE_ID': targetDeviceId,
+        if (targetCode9 >= 100000000) 'ZB_VIEWER_TARGET_CODE9': '$targetCode9',
+        'ZB_VIEWER_NAME': displayName,
+        if (pinCode != null && pinCode.trim().isNotEmpty) 'ZB_VIEWER_PIN': pinCode.trim(),
+        'ZB_VIEWER_WIDTH': '${_streamConfig.width}',
+        'ZB_VIEWER_HEIGHT': '${_streamConfig.height}',
+        'ZB_VIEWER_FPS': '${_streamConfig.fps}',
+        'ZB_VIEWER_QUALITY': '$_jpegQuality',
+        'ZB_VIEWER_FOLLOW_HOST': _followHostResolution ? '1' : '0',
+        if (_fillViewport) 'ZB_VIEWER_FILL': '1',
+      };
+      await Process.start(
+        Platform.resolvedExecutable,
+        const <String>[],
+        environment: env,
+        mode: ProcessStartMode.detached,
+      );
+      return true;
+    } on Object catch (err) {
+      _lastError = '启动跨网 P2P 远控窗口失败: $err';
       notifyListeners();
       return false;
     }
@@ -1014,10 +1107,12 @@ class SessionController extends ChangeNotifier {
 
     if (idx >= 0) {
       final existing = _discoveredHosts[idx];
-      final existingScore = _scorePeerAddress(existing.address);
-      final incomingScore = _scorePeerAddress(host.address);
-      // Prefer the higher-scoring subnet IP; on tie keep existing stable IP to prevent flicker.
-      final useIncomingAddr = incomingScore > existingScore || existing.address == host.address;
+      final existingScore = existing.isCloudPeer ? -1000 : _scorePeerAddress(existing.address);
+      final incomingScore = host.isCloudPeer ? -1000 : _scorePeerAddress(host.address);
+      // LAN peers always override cloud-only placeholders (Tier 0 LAN direct priority).
+      final useIncomingAddr =
+          (existing.isCloudPeer && !host.isCloudPeer) ||
+          (!host.isCloudPeer && (incomingScore > existingScore || existing.address == host.address));
       final bestCode = host.deviceCode9 > 100000000
           ? host.deviceCode9
           : existing.deviceCode9;
@@ -1032,10 +1127,97 @@ class SessionController extends ChangeNotifier {
         deviceCode9: bestCode,
         rttHintMs: host.rttHintMs,
         hasIpv6: host.hasIpv6 || existing.hasIpv6,
-        isOnline: host.isOnline,
+        isOnline: host.isOnline || (!existing.isCloudPeer && existing.isOnline),
+        isCloudPeer: existing.isCloudPeer && host.isCloudPeer,
+        cloudDeviceId: host.cloudDeviceId ?? existing.cloudDeviceId,
+        sameAccount: host.sameAccount || existing.sameAccount,
+        natType: host.natType ?? existing.natType,
       );
     } else {
       _discoveredHosts.add(host);
+    }
+    notifyListeners();
+  }
+
+  /// Synchronizes same-account remote devices pushed by Cloudflare `SignalHub` while preserving
+  /// Tier 0 LAN direct priority for devices reachable on the local subnet.
+  void _mergeCloudAccountDevices(List<CloudAccountDevice> cloudDevices) {
+    final activeCloudIds = cloudDevices.map((CloudAccountDevice d) => d.deviceId).toSet();
+    // Remove cloud-only entries that are no longer bound to the current account (e.g. logout).
+    _discoveredHosts.removeWhere(
+      (DiscoveredHost h) =>
+          h.isCloudPeer && (h.cloudDeviceId == null || !activeCloudIds.contains(h.cloudDeviceId)),
+    );
+
+    for (final dev in cloudDevices) {
+      final normName = dev.hostname.trim().toLowerCase();
+      final normOs = dev.osTag.trim().toLowerCase();
+      final idx = _discoveredHosts.indexWhere((DiscoveredHost existing) {
+        if (existing.cloudDeviceId != null && existing.cloudDeviceId == dev.deviceId) return true;
+        if (dev.deviceCode9 > 100000000 && existing.deviceCode9 == dev.deviceCode9) return true;
+        if (normName.isNotEmpty &&
+            existing.displayName.trim().toLowerCase() == normName &&
+            existing.osTag.trim().toLowerCase() == normOs) {
+          return true;
+        }
+        return false;
+      });
+
+      if (idx >= 0) {
+        final existing = _discoveredHosts[idx];
+        if (!existing.isCloudPeer) {
+          // Device is ALSO on LAN: keep Tier 0 LAN address & tag as same-account.
+          _discoveredHosts[idx] = DiscoveredHost(
+            hostId: existing.hostId,
+            displayName: existing.displayName,
+            address: existing.address,
+            port: existing.port,
+            osTag: existing.osTag,
+            deviceCode9: dev.deviceCode9 > 100000000 ? dev.deviceCode9 : existing.deviceCode9,
+            rttHintMs: existing.rttHintMs,
+            hasIpv6: existing.hasIpv6,
+            isOnline: true,
+            isCloudPeer: false,
+            cloudDeviceId: dev.deviceId,
+            sameAccount: true,
+            natType: dev.natType,
+          );
+        } else {
+          // Pure cross-network device: update live online status & metadata.
+          _discoveredHosts[idx] = DiscoveredHost(
+            hostId: existing.hostId,
+            displayName: dev.hostname,
+            address: dev.online ? '跨网 P2P' : '离线',
+            port: 47990,
+            osTag: dev.osTag,
+            deviceCode9: dev.deviceCode9 > 100000000 ? dev.deviceCode9 : existing.deviceCode9,
+            rttHintMs: 25.0,
+            hasIpv6: existing.hasIpv6,
+            isOnline: dev.online,
+            isCloudPeer: true,
+            cloudDeviceId: dev.deviceId,
+            sameAccount: true,
+            natType: dev.natType,
+          );
+        }
+      } else {
+        _discoveredHosts.add(
+          DiscoveredHost(
+            hostId: 'cloud-${dev.deviceId}',
+            displayName: dev.hostname,
+            address: dev.online ? '跨网 P2P' : '离线',
+            port: 47990,
+            osTag: dev.osTag,
+            deviceCode9: dev.deviceCode9 >= 100000000 ? dev.deviceCode9 : 100000000,
+            rttHintMs: 25.0,
+            isOnline: dev.online,
+            isCloudPeer: true,
+            cloudDeviceId: dev.deviceId,
+            sameAccount: true,
+            natType: dev.natType,
+          ),
+        );
+      }
     }
     notifyListeners();
   }
@@ -1149,6 +1331,7 @@ class SessionController extends ChangeNotifier {
   Future<bool> connectToHost({
     required ZbStreamConfig config,
     String? pinCode,
+    ZbLinkBadge? linkBadgeOverride,
   }) async {
     if (_lifecycle == SessionLifecycleState.connecting || isStreaming) {
       return false;
@@ -1160,6 +1343,7 @@ class SessionController extends ChangeNotifier {
     }
 
     _lastError = null;
+    _externalLinkBadgeOverride = linkBadgeOverride;
     _streamConfig = config;
     _lifecycle = SessionLifecycleState.connecting;
     notifyListeners();
@@ -1240,7 +1424,7 @@ class SessionController extends ChangeNotifier {
           _lifecycle = SessionLifecycleState.streaming;
           _metrics = ZbSessionMetrics(
             sessionId: sessionId,
-            linkBadge: _inferInitialLinkBadge(config.targetAddr),
+            linkBadge: _externalLinkBadgeOverride ?? _inferInitialLinkBadge(config.targetAddr),
             rttMs: _liveRttMs,
             pipelineLatencyMs: _liveRttMs + 2.5,
             fps: 0.0,
@@ -1307,7 +1491,7 @@ class SessionController extends ChangeNotifier {
           _lifecycle = SessionLifecycleState.streaming;
           _metrics = ZbSessionMetrics(
             sessionId: sessionId,
-            linkBadge: _inferInitialLinkBadge(config.targetAddr),
+            linkBadge: _externalLinkBadgeOverride ?? _inferInitialLinkBadge(config.targetAddr),
             rttMs: _liveRttMs,
             pipelineLatencyMs: _liveRttMs + 2.0,
             fps: snap.fps,
@@ -1470,7 +1654,7 @@ class SessionController extends ChangeNotifier {
     final initial = ZbSessionMetrics.initial(sessionId);
     _metrics = ZbSessionMetrics(
       sessionId: initial.sessionId,
-      linkBadge: _inferInitialLinkBadge(config.targetAddr),
+      linkBadge: _externalLinkBadgeOverride ?? _inferInitialLinkBadge(config.targetAddr),
       rttMs: _liveRttMs,
       pipelineLatencyMs: _liveRttMs + 4.2,
       fps: initial.fps,
@@ -2047,6 +2231,8 @@ class SessionController extends ChangeNotifier {
     _lanScanTimer?.cancel();
     _lanSocket?.close();
     _lanSocket = null;
+    _cloudSignal.removeListener(notifyListeners);
+    _cloudSignal.dispose();
     unawaited(_closeLiveSocket());
     releaseAllKeys();
     _surfaceChannel.dispose();

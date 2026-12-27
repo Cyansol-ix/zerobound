@@ -1,0 +1,19 @@
+name = "zerobound-signal"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Zero R2, zero KV, zero external DB: uses Cloudflare Free-tier SQLite-backed Durable Objects
+# with WebSocket Hibernation for same-account device sync, 9-digit device code signaling,
+# synchronized <10ms P2P punch coordination, and E2E-encrypted Tier 5 blind relay fallback.
+
+[durable_objects]
+bindings = [
+  { name = "SIGNAL_HUB", class_name = "SignalHub" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalHub"]
+
+[vars]
+STUN_SERVERS = "stun.cloudflare.com:3478,stun.miwifi.com:3478,stun.l.google.com:19302"

@@ -16,6 +16,7 @@ class AllDevicesPage extends StatelessWidget {
     required this.onInspectHost,
     required this.onOpenRemoteAssist,
     required this.onOpenSettings,
+    this.onOpenAccount,
   });
 
   final SessionController controller;
@@ -23,6 +24,7 @@ class AllDevicesPage extends StatelessWidget {
   final void Function(DiscoveredHost host) onInspectHost;
   final VoidCallback onOpenRemoteAssist;
   final VoidCallback onOpenSettings;
+  final VoidCallback? onOpenAccount;
 
   String _presetLabel(SessionController ctrl) {
     final res = ctrl.followHostResolution
@@ -39,6 +41,7 @@ class AllDevicesPage extends StatelessWidget {
       builder: (BuildContext context, _) {
         final ctrl = controller;
         final hosts = ctrl.discoveredHosts;
+        final onlineCount = hosts.where((DiscoveredHost h) => h.isOnline).length;
         final connecting = ctrl.lifecycle == SessionLifecycleState.connecting;
         final ready = ctrl.daemonConnected;
 
@@ -66,7 +69,7 @@ class AllDevicesPage extends StatelessWidget {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                     decoration: BoxDecoration(
-                      color: hosts.isNotEmpty
+                      color: onlineCount > 0
                           ? const Color(0xFFECFDF5)
                           : const Color(0xFFF1F5F9),
                       borderRadius: BorderRadius.circular(20),
@@ -78,7 +81,7 @@ class AllDevicesPage extends StatelessWidget {
                           width: 6.5,
                           height: 6.5,
                           decoration: BoxDecoration(
-                            color: hosts.isNotEmpty
+                            color: onlineCount > 0
                                 ? const Color(0xFF16A34A)
                                 : const Color(0xFF94A3B8),
                             shape: BoxShape.circle,
@@ -86,11 +89,11 @@ class AllDevicesPage extends StatelessWidget {
                         ),
                         const SizedBox(width: 5),
                         Text(
-                          '在线 ${hosts.length} 台',
+                          '在线 $onlineCount 台',
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w600,
-                            color: hosts.isNotEmpty
+                            color: onlineCount > 0
                                 ? const Color(0xFF15803D)
                                 : const Color(0xFF64748B),
                           ),
@@ -276,7 +279,7 @@ class AllDevicesPage extends StatelessWidget {
                     Row(
                       children: <Widget>[
                         const Text(
-                          '局域网可控制设备',
+                          '我的可控制设备',
                           style: TextStyle(
                             fontSize: 14.5,
                             fontWeight: FontWeight.w700,
@@ -405,6 +408,12 @@ class AllDevicesPage extends StatelessWidget {
                 icon: const Icon(Icons.refresh_rounded, size: 16),
                 label: const Text('重新扫描'),
               ),
+              if (onOpenAccount != null && !ctrl.cloudSignal.account.isSignedIn)
+                OutlinedButton.icon(
+                  onPressed: onOpenAccount,
+                  icon: const Icon(Icons.cloud_outlined, size: 16),
+                  label: const Text('登录同账号跨网同步'),
+                ),
               FilledButton.icon(
                 style: FilledButton.styleFrom(
                   backgroundColor: const Color(0xFF1677FF),
@@ -515,7 +524,7 @@ class _DeviceGridCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  // Top-right online badge
+                  // Top-right online / cross-network P2P badge
                   Positioned(
                     top: 10,
                     right: 12,
@@ -525,14 +534,24 @@ class _DeviceGridCard extends StatelessWidget {
                         color: Colors.black.withAlpha(65),
                         borderRadius: BorderRadius.circular(16),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          Icon(Icons.circle, size: 6.5, color: Color(0xFF4ADE80)),
-                          SizedBox(width: 4.5),
+                          Icon(
+                            Icons.circle,
+                            size: 6.5,
+                            color: !host.isOnline
+                                ? const Color(0xFF94A3B8)
+                                : (host.isCloudPeer
+                                    ? const Color(0xFF38BDF8)
+                                    : const Color(0xFF4ADE80)),
+                          ),
+                          const SizedBox(width: 4.5),
                           Text(
-                            'LAN 在线',
-                            style: TextStyle(
+                            !host.isOnline
+                                ? '离线'
+                                : (host.isCloudPeer ? '跨网 P2P' : 'LAN 在线'),
+                            style: const TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
                               color: Colors.white,
@@ -582,7 +601,9 @@ class _DeviceGridCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '${host.address}:${host.port} · 局域网直连',
+                  host.isCloudPeer
+                      ? (host.isOnline ? '同账号跨网直连 · P2P 打洞' : '同账号设备 · 当前离线')
+                      : '${host.address}:${host.port} · ${host.sameAccount ? '同账号 · 局域网直连' : '局域网直连'}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
@@ -600,11 +621,14 @@ class _DeviceGridCard extends StatelessWidget {
                             borderRadius: BorderRadius.circular(9),
                           ),
                         ),
-                        onPressed: connecting ? null : onConnect,
-                        icon: const Icon(Icons.play_arrow_rounded, size: 17),
-                        label: const Text(
-                          '进入桌面',
-                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                        onPressed: (connecting || !host.isOnline) ? null : onConnect,
+                        icon: Icon(
+                          host.isOnline ? Icons.play_arrow_rounded : Icons.cloud_off_rounded,
+                          size: 17,
+                        ),
+                        label: Text(
+                          host.isOnline ? '进入桌面' : '设备离线',
+                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                         ),
                       ),
                     ),
