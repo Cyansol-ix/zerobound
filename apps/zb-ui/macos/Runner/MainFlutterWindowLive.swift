@@ -492,6 +492,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             }
             result(nil)
 
+        case "pullRemoteFiles":
+            liveClient?.pullRemoteFiles()
+            result(nil)
+
         case "setFillViewport":
             let fill = (args["fill"] as? Bool) ?? false
             videoHostView.setFillViewport(fill)
@@ -729,6 +733,20 @@ private final class ZBMacLiveClient {
     private var nextTransferId: UInt32 = 1
     private var transferMetaById: [UInt32: (name: String, totalBytes: Int64)] = [:]
 
+    // Reverse Host -> Client download state (0x04)
+    private struct IncomingDownloadState {
+        let transferId: UInt32
+        let sanitizedName: String
+        let destDir: URL
+        let tmpURL: URL
+        let totalSize: UInt64
+        var received: UInt64
+        var handle: FileHandle?
+        var lastReportTime: CFAbsoluteTime
+    }
+    private var pullDestDir: URL? = nil
+    private var activeDownload: IncomingDownloadState? = nil
+
     private var formatDesc: CMVideoFormatDescription?
     private var lastSps: Data?
     private var lastPps: Data?
@@ -903,6 +921,7 @@ private final class ZBMacLiveClient {
                         "name": fileName,
                         "totalBytes": totalSize,
                         "sentBytes": 0,
+                        "isUpload": true,
                         "completed": true,
                         "ok": false,
                         "savedPath": "",
@@ -924,6 +943,7 @@ private final class ZBMacLiveClient {
                     "name": fileName,
                     "totalBytes": totalSize,
                     "sentBytes": 0,
+                    "isUpload": true,
                     "completed": false,
                     "ok": true,
                     "savedPath": "",
@@ -966,6 +986,7 @@ private final class ZBMacLiveClient {
                             "name": fileName,
                             "totalBytes": totalSize,
                             "sentBytes": sentBytes,
+                            "isUpload": true,
                             "completed": false,
                             "ok": true,
                             "savedPath": "",
@@ -990,6 +1011,314 @@ private final class ZBMacLiveClient {
         }
     }
 
+    func pullRemoteFiles() {
+        // Resolve local save destination: open Finder window path if available, else Desktop -> Downloads/ZeroBound
+        let localDir = resolveLocalPullDirectory()
+        stateLock.lock()
+        pullDestDir = localDir
+        stateLock.unlock()
+        fileSendQueue.async { [weak self] in
+            _ = self?.sendFileFrameSync(subKind: 5, transferId: 0, payload: Data())
+        }
+    }
+
+    private func resolveLocalPullDirectory() -> URL? {
+        let fm = FileManager.default
+        let finderPath: String? = {
+            let src = """
+            tell application "Finder"
+                if (count of Finder windows) > 0 then
+                    if collapsed of front Finder window is false then
+                        return POSIX path of (target of front Finder window as alias)
+                    end if
+                end if
+            end tell
+            return ""
+            """
+            let query = { () -> String? in
+                guard let script = NSAppleScript(source: src) else { return nil }
+                var err: NSDictionary?
+                let res = script.executeAndReturnError(&err)
+                if err != nil { return nil }
+                let p = res.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return p.isEmpty ? nil : p
+            }
+            return Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
+        }()
+        if let p = finderPath {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue, fm.isWritableFile(atPath: p) {
+                return URL(fileURLWithPath: p, isDirectory: true)
+            }
+        }
+        if let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask).first {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: desktop.path, isDirectory: &isDir), isDir.boolValue {
+                return desktop
+            }
+        }
+        if let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            let dir = downloads.appendingPathComponent("ZeroBound", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        return nil
+    }
+
+    private static func sanitizeDownloadFilename(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 512 else { return nil }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("\\") { return nil }
+        let scalars = Array(trimmed.unicodeScalars)
+        if scalars.count >= 2 &&
+           ((scalars[0].value >= 65 && scalars[0].value <= 90) || (scalars[0].value >= 97 && scalars[0].value <= 122)) &&
+           scalars[1] == ":" {
+            return nil
+        }
+        if trimmed.contains("/") || trimmed.contains("\\") { return nil }
+        if trimmed == "." || trimmed == ".." { return nil }
+        let illegal: Set<Character> = ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"]
+        var cleaned = ""
+        cleaned.reserveCapacity(trimmed.count)
+        for ch in trimmed {
+            if let ascii = ch.asciiValue, ascii < 0x20 || ascii == 0x7F { continue }
+            cleaned.append(illegal.contains(ch) ? "_" : ch)
+        }
+        while cleaned.hasSuffix(".") || cleaned.hasSuffix(" ") { cleaned.removeLast() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
+        let stemUpper = (cleaned.split(separator: ".", maxSplits: 1).first.map(String.init) ?? cleaned).uppercased()
+        let reserved: Set<String> = [
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ]
+        var finalName = reserved.contains(stemUpper) ? "_\(cleaned)" : cleaned
+        if finalName.utf8.count > 200 {
+            var truncated = ""
+            for ch in finalName {
+                if truncated.utf8.count + String(ch).utf8.count > 200 { break }
+                truncated.append(ch)
+            }
+            finalName = truncated
+        }
+        while finalName.hasSuffix(".") || finalName.hasSuffix(" ") { finalName.removeLast() }
+        guard !finalName.isEmpty, finalName != ".", finalName != ".." else { return nil }
+        return finalName
+    }
+
+    private func allocateUniqueLocalURL(dir: URL, sanitizedName: String) -> URL {
+        let fm = FileManager.default
+        let direct = dir.appendingPathComponent(sanitizedName, isDirectory: false)
+        if !fm.fileExists(atPath: direct.path) { return direct }
+        let ns = sanitizedName as NSString
+        let ext = ns.pathExtension
+        let stem = ext.isEmpty ? sanitizedName : ns.deletingPathExtension
+        for idx in 1...999 {
+            let candName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            let cand = dir.appendingPathComponent(candName, isDirectory: false)
+            if !fm.fileExists(atPath: cand.path) { return cand }
+        }
+        return dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(sanitizedName)", isDirectory: false)
+    }
+
+    private func cleanupActiveDownload() {
+        stateLock.lock()
+        let cur = activeDownload
+        activeDownload = nil
+        stateLock.unlock()
+        if let cur = cur {
+            try? cur.handle?.close()
+            try? FileManager.default.removeItem(at: cur.tmpURL)
+        }
+    }
+
+    private func handleIncomingDownloadFrame(_ data: Data) {
+        guard !data.isEmpty else { return }
+        let maxTotalBytes: UInt64 = 4 * 1024 * 1024 * 1024
+        let tag = data[0]
+
+        if tag == 5 {
+            let msg = data.count > 1 ? (String(data: data.subdata(in: 1..<data.count), encoding: .utf8) ?? "远端未选中可传输的文件") : "远端未选中可传输的文件"
+            onFileTransfer([
+                "transferId": 0,
+                "name": "拉取远端文件",
+                "totalBytes": 0,
+                "sentBytes": 0,
+                "isUpload": false,
+                "completed": true,
+                "ok": false,
+                "savedPath": "",
+                "error": msg,
+            ])
+            return
+        }
+        guard data.count >= 5 else { return }
+        let tid = UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self) })
+
+        if tag == 1 {
+            cleanupActiveDownload()
+            guard data.count >= 14, data.count <= 525 else { return }
+            let totalSize = UInt64(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 5, as: UInt64.self) })
+            guard totalSize <= maxTotalBytes,
+                  let rawName = String(data: data.subdata(in: 13..<data.count), encoding: .utf8),
+                  let sanitized = ZBMacLiveClient.sanitizeDownloadFilename(rawName) else { return }
+            stateLock.lock()
+            let savedDir = pullDestDir
+            stateLock.unlock()
+            guard let destDir = savedDir ?? resolveLocalPullDirectory() else { return }
+            let tmpName = ".zb_dl_\(getpid())_\(tid)_\(Int(Date().timeIntervalSince1970 * 1000)).zbpart"
+            let tmpURL = destDir.appendingPathComponent(tmpName, isDirectory: false)
+            let tmpFd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard tmpFd >= 0 else { return }
+            let fh = FileHandle(fileDescriptor: tmpFd, closeOnDealloc: true)
+            let dl = IncomingDownloadState(
+                transferId: tid,
+                sanitizedName: sanitized,
+                destDir: destDir,
+                tmpURL: tmpURL,
+                totalSize: totalSize,
+                received: 0,
+                handle: fh,
+                lastReportTime: CFAbsoluteTimeGetCurrent()
+            )
+            stateLock.lock()
+            activeDownload = dl
+            stateLock.unlock()
+            onFileTransfer([
+                "transferId": Int(tid),
+                "name": sanitized,
+                "totalBytes": Int64(totalSize),
+                "sentBytes": 0,
+                "isUpload": false,
+                "completed": false,
+                "ok": true,
+                "savedPath": "",
+                "error": "",
+            ])
+        } else if tag == 2 {
+            stateLock.lock()
+            guard var cur = activeDownload, cur.transferId == tid else {
+                stateLock.unlock()
+                return
+            }
+            let chunk = data.subdata(in: 5..<data.count)
+            let nextTotal = cur.received &+ UInt64(chunk.count)
+            if chunk.count > 65_536 || nextTotal < cur.received || nextTotal > cur.totalSize {
+                activeDownload = nil
+                stateLock.unlock()
+                try? cur.handle?.close()
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                onFileTransfer([
+                    "transferId": Int(tid),
+                    "name": cur.sanitizedName,
+                    "totalBytes": Int64(cur.totalSize),
+                    "sentBytes": Int64(cur.received),
+                    "isUpload": false,
+                    "completed": true,
+                    "ok": false,
+                    "savedPath": "",
+                    "error": "拉取文件大小异常",
+                ])
+                return
+            }
+            do {
+                if !chunk.isEmpty {
+                    try cur.handle?.write(contentsOf: chunk)
+                }
+                cur.received = nextTotal
+                let now = CFAbsoluteTimeGetCurrent()
+                let shouldEmit = (now - cur.lastReportTime >= 0.08) || (cur.received >= cur.totalSize)
+                if shouldEmit { cur.lastReportTime = now }
+                activeDownload = cur
+                stateLock.unlock()
+                if shouldEmit {
+                    onFileTransfer([
+                        "transferId": Int(tid),
+                        "name": cur.sanitizedName,
+                        "totalBytes": Int64(cur.totalSize),
+                        "sentBytes": Int64(cur.received),
+                        "isUpload": false,
+                        "completed": false,
+                        "ok": true,
+                        "savedPath": "",
+                        "error": "",
+                    ])
+                }
+            } catch {
+                activeDownload = nil
+                stateLock.unlock()
+                try? cur.handle?.close()
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                onFileTransfer([
+                    "transferId": Int(tid),
+                    "name": cur.sanitizedName,
+                    "totalBytes": Int64(cur.totalSize),
+                    "sentBytes": Int64(cur.received),
+                    "isUpload": false,
+                    "completed": true,
+                    "ok": false,
+                    "savedPath": "",
+                    "error": "写入本地文件失败",
+                ])
+            }
+        } else if tag == 3 {
+            stateLock.lock()
+            guard let cur = activeDownload, cur.transferId == tid else {
+                stateLock.unlock()
+                return
+            }
+            activeDownload = nil
+            stateLock.unlock()
+            var ok = false
+            var savedPath = ""
+            if cur.received == cur.totalSize {
+                do {
+                    try cur.handle?.synchronize()
+                    try cur.handle?.close()
+                    let dstURL = allocateUniqueLocalURL(dir: cur.destDir, sanitizedName: cur.sanitizedName)
+                    if dstURL.deletingLastPathComponent().standardizedFileURL == cur.destDir.standardizedFileURL {
+                        try FileManager.default.moveItem(at: cur.tmpURL, to: dstURL)
+                        let leaf = cur.destDir.lastPathComponent
+                        let dirLabel = (leaf.caseInsensitiveCompare("Desktop") == .orderedSame || leaf.isEmpty) ? "桌面" : leaf
+                        savedPath = "\(dirLabel)/\(dstURL.lastPathComponent)"
+                        ok = true
+                    }
+                } catch {
+                    ok = false
+                }
+            }
+            if !ok {
+                try? cur.handle?.close()
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+            }
+            onFileTransfer([
+                "transferId": Int(tid),
+                "name": cur.sanitizedName,
+                "totalBytes": Int64(cur.totalSize),
+                "sentBytes": ok ? Int64(cur.totalSize) : Int64(cur.received),
+                "isUpload": false,
+                "completed": true,
+                "ok": ok,
+                "savedPath": savedPath,
+                "error": ok ? "" : "保存拉取文件失败",
+            ])
+        } else if tag == 4 {
+            cleanupActiveDownload()
+            onFileTransfer([
+                "transferId": Int(tid),
+                "name": "远端文件",
+                "totalBytes": 0,
+                "sentBytes": 0,
+                "isUpload": false,
+                "completed": true,
+                "ok": false,
+                "savedPath": "",
+                "error": "远端文件传输中断",
+            ])
+        }
+    }
+
     private func emitLocalTransferError(tid: UInt32, name: String, total: Int64, sent: Int64, error: String) {
         stateLock.lock()
         transferMetaById.removeValue(forKey: tid)
@@ -999,6 +1328,7 @@ private final class ZBMacLiveClient {
             "name": name,
             "totalBytes": total,
             "sentBytes": sent,
+            "isUpload": true,
             "completed": true,
             "ok": false,
             "savedPath": "",
@@ -1054,26 +1384,32 @@ private final class ZBMacLiveClient {
             guard readExact(sock: sock, &payloadBuf, count: frameLen) else { break }
 
             if ftype == 0x04 {
-                // Host file transfer completion ACK JSON (never count toward FPS!)
-                let ackData = Data(bytes: payloadBuf, count: frameLen)
-                if let obj = try? JSONSerialization.jsonObject(with: ackData) as? [String: Any] {
-                    let tid = UInt32((obj["transferId"] as? NSNumber)?.uint32Value ?? 0)
-                    let ok = (obj["ok"] as? Bool) ?? false
-                    let savedPath = (obj["savedPath"] as? String) ?? ""
-                    let errMsg = (obj["error"] as? String) ?? ""
-                    stateLock.lock()
-                    let meta = transferMetaById.removeValue(forKey: tid)
-                    stateLock.unlock()
-                    onFileTransfer([
-                        "transferId": Int(tid),
-                        "name": meta?.name ?? "文件",
-                        "totalBytes": meta?.totalBytes ?? 0,
-                        "sentBytes": ok ? (meta?.totalBytes ?? 0) : 0,
-                        "completed": true,
-                        "ok": ok,
-                        "savedPath": savedPath,
-                        "error": errMsg,
-                    ])
+                let rawPayload = Data(bytes: payloadBuf, count: frameLen)
+                if frameLen > 0 && payloadBuf[0] == 0x7B {
+                    // Host upload completion ACK JSON (never count toward FPS!)
+                    if let obj = try? JSONSerialization.jsonObject(with: rawPayload) as? [String: Any] {
+                        let tid = UInt32((obj["transferId"] as? NSNumber)?.uint32Value ?? 0)
+                        let ok = (obj["ok"] as? Bool) ?? false
+                        let savedPath = (obj["savedPath"] as? String) ?? ""
+                        let errMsg = (obj["error"] as? String) ?? ""
+                        stateLock.lock()
+                        let meta = transferMetaById.removeValue(forKey: tid)
+                        stateLock.unlock()
+                        onFileTransfer([
+                            "transferId": Int(tid),
+                            "name": meta?.name ?? "文件",
+                            "totalBytes": meta?.totalBytes ?? 0,
+                            "sentBytes": ok ? (meta?.totalBytes ?? 0) : 0,
+                            "isUpload": true,
+                            "completed": true,
+                            "ok": ok,
+                            "savedPath": savedPath,
+                            "error": errMsg,
+                        ])
+                    }
+                } else {
+                    // Reverse Host -> Client file download frame (never count toward FPS!)
+                    handleIncomingDownloadFrame(rawPayload)
                 }
                 continue
             }
@@ -1355,7 +1691,13 @@ private final class ZBMacLiveClient {
         stopped = true
         let s = fd
         fd = -1
+        let dlToClean = activeDownload
+        activeDownload = nil
         stateLock.unlock()
+        if let cur = dlToClean {
+            try? cur.handle?.close()
+            try? FileManager.default.removeItem(at: cur.tmpURL)
+        }
         if s >= 0 {
             Darwin.shutdown(s, SHUT_RDWR)
             Darwin.close(s)

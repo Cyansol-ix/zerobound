@@ -122,6 +122,7 @@ class ActiveDragTransferStatus {
     required this.sentBytes,
     required this.completed,
     required this.ok,
+    this.isUpload = true,
     this.savedPath = '',
     this.error = '',
   });
@@ -132,6 +133,7 @@ class ActiveDragTransferStatus {
   final int sentBytes;
   final bool completed;
   final bool ok;
+  final bool isUpload;
   final String savedPath;
   final String error;
 
@@ -2068,20 +2070,39 @@ class SessionController extends ChangeNotifier {
     }
   }
 
+  void pullRemoteSelectedFiles() {
+    if (!isStreaming) return;
+    final winV = _winNativeViewer;
+    if (winV != null) {
+      winV.pullRemoteFiles();
+      return;
+    }
+    if (_nativeMacVideoActive) {
+      unawaited(_macVideoChannel.invokeMethod<void>('pullRemoteFiles'));
+    }
+  }
+
   void _applyDragTransferEvent(Map<Object?, Object?> map) {
     if (_disposed) return;
     final tid = (map['transferId'] as num?)?.toInt() ?? 0;
     final name = (map['name'] as String?) ?? '文件';
     final total = (map['totalBytes'] as num?)?.toInt() ?? 0;
     final sent = (map['sentBytes'] as num?)?.toInt() ?? 0;
+    final isUpload = (map['isUpload'] as bool?) ?? true;
     final completed = (map['completed'] as bool?) ?? false;
     final ok = (map['ok'] as bool?) ?? false;
     final savedPath = (map['savedPath'] as String?) ?? '';
     final err = (map['error'] as String?) ?? '';
 
     final cur = _activeDragTransfer;
-    if (cur != null && !cur.completed && tid > 0 && cur.transferId > 0 && tid != cur.transferId && completed) {
-      // Ignore late ACK for an earlier file while a newer file is already uploading.
+    if (cur != null &&
+        !cur.completed &&
+        cur.isUpload == isUpload &&
+        tid > 0 &&
+        cur.transferId > 0 &&
+        tid != cur.transferId &&
+        completed) {
+      // Ignore late ACK for an earlier file while a newer file is already streaming.
       return;
     }
 
@@ -2092,6 +2113,7 @@ class SessionController extends ChangeNotifier {
       sentBytes: sent,
       completed: completed,
       ok: ok,
+      isUpload: isUpload,
       savedPath: savedPath,
       error: err,
     );
@@ -2103,7 +2125,7 @@ class SessionController extends ChangeNotifier {
         totalBytes: total,
         transferredBytes: ok && completed ? total : sent,
         speedBytesPerSec: 0,
-        isUpload: true,
+        isUpload: isUpload,
         resumedFromBitmap: false,
         completed: completed,
         errorMessage: (!ok && completed) ? (err.isNotEmpty ? err : '传输失败') : null,

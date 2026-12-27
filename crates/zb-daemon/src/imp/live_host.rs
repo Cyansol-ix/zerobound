@@ -26,6 +26,12 @@ const FILE_SUB_START: u8 = 1;
 const FILE_SUB_CHUNK: u8 = 2;
 const FILE_SUB_FINISH: u8 = 3;
 const FILE_SUB_CANCEL: u8 = 4;
+const FILE_SUB_PULL_REQ: u8 = 5;
+const HOST_FILE_TAG_START: u8 = 1;
+const HOST_FILE_TAG_CHUNK: u8 = 2;
+const HOST_FILE_TAG_FINISH: u8 = 3;
+const HOST_FILE_TAG_CANCEL: u8 = 4;
+const HOST_FILE_TAG_EMPTY: u8 = 5;
 const MAX_FILE_CHUNK_BYTES: usize = 65_536;
 const MAX_FILE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB hard cap
 
@@ -131,9 +137,13 @@ async fn handle_live_client(
     let cfg_q = Arc::clone(&target_quality);
     let cfg_super = Arc::clone(&super_screen_enabled);
     let cfg_idr = Arc::clone(&force_idr);
-    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pull_stop = Arc::clone(&stop_flag);
+    let pull_in_progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let next_host_tid = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
-    // 2. Spawn real-time input injection, live config & 0x04 file transfer receiver task
+    // 2. Spawn real-time input injection, live config & bidirectional 0x04 file transfer task
     let input_task = tokio::spawn(async move {
         let mut hdr = [0u8; 10];
         let mut active_file: Option<ActiveIncomingFile> = None;
@@ -209,13 +219,52 @@ async fn handle_live_client(
                     if payload_len > 0 && reader.read_exact(&mut file_buf).await.is_err() {
                         break;
                     }
-                    handle_incoming_file_packet(
-                        sub_kind,
-                        transfer_id,
-                        &file_buf[..payload_len],
-                        &mut active_file,
-                        &ack_tx,
-                    );
+                    if sub_kind == FILE_SUB_PULL_REQ {
+                        // Cancel any in-flight Explorer drag cleanly (Escape BEFORE LMB UP so
+                        // Explorer aborts DoDragDrop without moving the file), then serialize pull!
+                        let (cur_w, cur_h) = platform::screen_dimensions();
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        {
+                            platform::inject_input(INPUT_KEY, 0x29, 1, cur_w, cur_h);
+                            platform::inject_input(INPUT_KEY, 0x29, 0, cur_w, cur_h);
+                            platform::inject_input(INPUT_MOUSE_BTN, 0, 0, cur_w, cur_h);
+                        }
+                        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                        let _ = (cur_w, cur_h);
+                        if pull_in_progress
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                        {
+                            struct PullResetGuard(Arc<std::sync::atomic::AtomicBool>);
+                            impl Drop for PullResetGuard {
+                                fn drop(&mut self) {
+                                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            let guard = PullResetGuard(Arc::clone(&pull_in_progress));
+                            let tx_clone = ack_tx.clone();
+                            let st_clone = Arc::clone(&pull_stop);
+                            let tid_gen = Arc::clone(&next_host_tid);
+                            tokio::task::spawn_blocking(move || {
+                                let _guard = guard;
+                                std::thread::sleep(Duration::from_millis(35));
+                                stream_selected_host_files_to_client(tx_clone, st_clone, tid_gen);
+                            });
+                        }
+                    } else {
+                        handle_incoming_file_packet(
+                            sub_kind,
+                            transfer_id,
+                            &file_buf[..payload_len],
+                            &mut active_file,
+                            &ack_tx,
+                        );
+                    }
                 }
                 FRAME_TYPE_PING => {
                     // Keepalive ping from client
@@ -228,7 +277,6 @@ async fn handle_live_client(
 
     // 3. Hardware H.264 stream (Windows DXGI + MediaFoundation via zb_live_h264.dll) when client
     // negotiated `ZBH2`, falling back seamlessly to multi-worker JPEG `0x01` if unavailable.
-    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let next_tick_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -518,6 +566,14 @@ pub(crate) fn sanitize_transfer_filename(raw: &str) -> Option<String> {
 }
 
 fn default_file_drop_dir() -> Option<std::path::PathBuf> {
+    // 1. Prefer the currently active / frontmost File Explorer folder on the host!
+    if let Some(active_dir) = platform::active_drop_directory() {
+        if active_dir.is_dir() {
+            return Some(active_dir);
+        }
+    }
+
+    // 2. Fallback to Desktop, then Downloads/ZeroBound
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)?;
     #[cfg(not(target_os = "windows"))]
@@ -532,6 +588,97 @@ fn default_file_drop_dir() -> Option<std::path::PathBuf> {
         return Some(dl);
     }
     None
+}
+
+fn stream_selected_host_files_to_client(
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    next_tid: Arc<std::sync::atomic::AtomicU32>,
+) {
+    use std::io::Read;
+    let selected = platform::selected_shell_files();
+    if selected.is_empty() {
+        let mut pkt = Vec::with_capacity(64);
+        pkt.push(HOST_FILE_TAG_EMPTY);
+        pkt.extend_from_slice("远端未选中可传输的文件".as_bytes());
+        let _ = tx.blocking_send(pkt);
+        return;
+    }
+
+    let mut read_buf = vec![0u8; MAX_FILE_CHUNK_BYTES];
+    for path in selected {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE_TOTAL_BYTES {
+            continue;
+        }
+        let Some(raw_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(sanitized) = sanitize_transfer_filename(raw_name) else {
+            continue;
+        };
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+
+        let mut tid = next_tid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if tid == 0 {
+            tid = next_tid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let total_size = meta.len();
+
+        let mut start_pkt = Vec::with_capacity(13 + sanitized.len());
+        start_pkt.push(HOST_FILE_TAG_START);
+        start_pkt.extend_from_slice(&tid.to_le_bytes());
+        start_pkt.extend_from_slice(&total_size.to_le_bytes());
+        start_pkt.extend_from_slice(sanitized.as_bytes());
+        if tx.blocking_send(start_pkt).is_err() {
+            break;
+        }
+
+        let mut failed = false;
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                failed = true;
+                break;
+            }
+            match file.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut chunk_pkt = Vec::with_capacity(5 + n);
+                    chunk_pkt.push(HOST_FILE_TAG_CHUNK);
+                    chunk_pkt.extend_from_slice(&tid.to_le_bytes());
+                    chunk_pkt.extend_from_slice(&read_buf[..n]);
+                    if tx.blocking_send(chunk_pkt).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+
+        let mut end_pkt = [0u8; 5];
+        end_pkt[0] = if failed {
+            HOST_FILE_TAG_CANCEL
+        } else {
+            HOST_FILE_TAG_FINISH
+        };
+        end_pkt[1..5].copy_from_slice(&tid.to_le_bytes());
+        let _ = tx.blocking_send(end_pkt.to_vec());
+        if failed {
+            break;
+        }
+    }
 }
 
 fn allocate_unique_dest_path(dir: &std::path::Path, sanitized: &str) -> std::path::PathBuf {
@@ -737,15 +884,13 @@ fn handle_incoming_file_packet(
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(&cur.sanitized_name);
-                let dir_label = if cur
-                    .dest_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("Desktop"))
-                {
-                    "桌面"
+                let leaf = cur.dest_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let dir_label = if leaf.eq_ignore_ascii_case("Desktop") || leaf.is_empty() {
+                    "桌面".to_owned()
+                } else if leaf.eq_ignore_ascii_case("ZeroBound") {
+                    "下载/ZeroBound".to_owned()
                 } else {
-                    "下载/ZeroBound"
+                    leaf.to_owned()
                 };
                 let _ = ack_tx.try_send(encode_file_ack_json(
                     transfer_id,
@@ -1180,6 +1325,14 @@ mod platform {
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
     ) -> Option<std::thread::JoinHandle<()>> {
         None
+    }
+
+    pub fn active_drop_directory() -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn selected_shell_files() -> Vec<std::path::PathBuf> {
+        Vec::new()
     }
 }
 
@@ -1663,6 +1816,70 @@ mod platform {
         }
     }
 
+    type ShellQueryFn = unsafe extern "C" fn(*mut u8, u32) -> i32;
+
+    fn load_live_h264_module() -> Option<*mut c_void> {
+        static MOD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let raw = *MOD.get_or_init(|| {
+            // SAFETY: Loads our bundled zb_live_h264.dll lazily on active session demand.
+            unsafe { LoadLibraryA(c"zb_live_h264.dll".as_ptr().cast::<u8>()) as usize }
+        });
+        (raw != 0).then_some(raw as *mut c_void)
+    }
+
+    pub fn active_drop_directory() -> Option<std::path::PathBuf> {
+        let hmod = load_live_h264_module()?;
+        // SAFETY: Valid symbol lookup and bounded buffer call into zb_live_h264.dll.
+        let p_fn = unsafe { GetProcAddress(hmod, c"zb_win_shell_get_active_dir".as_ptr().cast::<u8>()) };
+        if p_fn.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: `p_fn` matches `ShellQueryFn` ABI exported by zb_live_h264.dll.
+        let n = unsafe {
+            let f: ShellQueryFn = std::mem::transmute(p_fn);
+            f(buf.as_mut_ptr(), buf.len() as u32)
+        };
+        if n <= 0 {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf[..(n as usize).min(buf.len())]).ok()?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(s);
+        path.is_dir().then_some(path)
+    }
+
+    pub fn selected_shell_files() -> Vec<std::path::PathBuf> {
+        let Some(hmod) = load_live_h264_module() else {
+            return Vec::new();
+        };
+        // SAFETY: Valid symbol lookup and bounded buffer call into zb_live_h264.dll.
+        let p_fn = unsafe { GetProcAddress(hmod, c"zb_win_shell_get_selected_files".as_ptr().cast::<u8>()) };
+        if p_fn.is_null() {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; 32768];
+        // SAFETY: `p_fn` matches `ShellQueryFn` ABI exported by zb_live_h264.dll.
+        let n = unsafe {
+            let f: ShellQueryFn = std::mem::transmute(p_fn);
+            f(buf.as_mut_ptr(), buf.len() as u32)
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let Ok(text) = std::str::from_utf8(&buf[..(n as usize).min(buf.len())]) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect()
+    }
+
     type EncCreateExFn = unsafe extern "C" fn(u32, u32, u32, u32, i32) -> *mut c_void;
     type EncGetRectFn = unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32, *mut u32, *mut u32);
     type EncStepFn = unsafe extern "C" fn(*mut c_void, u32, i32, *mut u8, u32) -> i32;
@@ -1904,6 +2121,14 @@ mod platform {
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
     ) -> Option<std::thread::JoinHandle<()>> {
         None
+    }
+
+    pub fn active_drop_directory() -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn selected_shell_files() -> Vec<std::path::PathBuf> {
+        Vec::new()
     }
 }
 

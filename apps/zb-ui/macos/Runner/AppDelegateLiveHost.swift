@@ -757,6 +757,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private let fileTransferLock = NSLock()
     private var activeFileTransfer: IncomingFileTransfer? = nil
+    private let fileOutQueue = DispatchQueue(label: "com.zerobound.livehost.fileout", qos: .utility)
+    private var nextHostTransferId: UInt32 = 1
     private let vtLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
@@ -944,11 +946,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                     guard readExact(&filePayloadBuf, count: payloadLen) else { break }
                 }
-                handleIncomingFilePacket(
-                    subKind: subKind,
-                    transferId: transferId,
-                    payload: payloadLen > 0 ? Data(bytes: filePayloadBuf, count: payloadLen) : Data()
-                )
+                if subKind == 5 {
+                    handlePullSelectedFilesRequest()
+                } else {
+                    handleIncomingFilePacket(
+                        subKind: subKind,
+                        transferId: transferId,
+                        payload: payloadLen > 0 ? Data(bytes: filePayloadBuf, count: payloadLen) : Data()
+                    )
+                }
                 continue
             }
             guard pkt[0] == 0x03 else { break }
@@ -1525,7 +1531,190 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func enqueueControlFrameBackpressured(frameType: UInt8, payload: Data) -> Bool {
+        while !isSessionClosed() {
+            txQueueLock.lock()
+            let qlen = pendingControlFrames.count
+            if qlen < 16 {
+                pendingControlFrames.append((frameType, payload))
+                let shouldSchedule = !netSendScheduled
+                if shouldSchedule { netSendScheduled = true }
+                txQueueLock.unlock()
+                if shouldSchedule {
+                    netSendQueue.async { [weak self] in
+                        self?.drainNetSendQueue()
+                    }
+                }
+                return true
+            }
+            txQueueLock.unlock()
+            usleep(2000)
+        }
+        return false
+    }
+
+    private func activeFinderDirectory() -> URL? {
+        inputStateLock.lock()
+        let curPt = CGPoint(x: lastX, y: lastY)
+        let bounds = displayBounds
+        inputStateLock.unlock()
+        let hitUnderCursor = MacInputBridge.hitTestWindow(at: curPt, displayBounds: bounds)
+        let cursorOnFinderWindow: Bool = {
+            guard let h = hitUnderCursor, h.layer == 0, h.windowId != 0,
+                  let app = NSRunningApplication(processIdentifier: h.pid) else { return false }
+            return app.bundleIdentifier == "com.apple.finder"
+        }()
+
+        let query = { () -> String? in
+            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            guard frontBundle == "com.apple.finder" || cursorOnFinderWindow else {
+                return nil
+            }
+            let src = """
+            tell application "Finder"
+                if (count of Finder windows) > 0 then
+                    if collapsed of front Finder window is false then
+                        return POSIX path of (target of front Finder window as alias)
+                    end if
+                end if
+            end tell
+            return ""
+            """
+            guard let script = NSAppleScript(source: src) else { return nil }
+            var err: NSDictionary?
+            let res = script.executeAndReturnError(&err)
+            if err != nil { return nil }
+            let p = res.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return p.isEmpty ? nil : p
+        }
+        let path: String? = Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
+        guard let p = path else { return nil }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue, fm.isWritableFile(atPath: p) {
+            return URL(fileURLWithPath: p, isDirectory: true)
+        }
+        return nil
+    }
+
+    private func selectedFinderRegularFiles() -> [URL] {
+        let query = { () -> [String] in
+            let src = """
+            tell application "Finder"
+                set sel to selection as list
+                set outText to ""
+                repeat with itemRef in sel
+                    try
+                        set p to POSIX path of (itemRef as alias)
+                        if outText is not "" then set outText to outText & linefeed
+                        set outText to outText & p
+                    end try
+                end repeat
+                return outText
+            end tell
+            """
+            guard let script = NSAppleScript(source: src) else { return [] }
+            var err: NSDictionary?
+            let res = script.executeAndReturnError(&err)
+            if err != nil { return [] }
+            let raw = res.stringValue ?? ""
+            return raw.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        let paths: [String] = Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
+        let fm = FileManager.default
+        var out: [URL] = []
+        for p in paths.prefix(32) {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: p, isDirectory: &isDir), !isDir.boolValue {
+                out.append(URL(fileURLWithPath: p, isDirectory: false))
+            }
+        }
+        return out
+    }
+
+    private func handlePullSelectedFilesRequest() {
+        // Cleanly abort any active Finder drag ghost (Escape BEFORE LMB UP) before reading selection
+        injectInput(kind: 4, a: 0x29, b: 1)
+        injectInput(kind: 4, a: 0x29, b: 0)
+        injectInput(kind: 2, a: 0, b: 0)
+
+        fileOutQueue.async { [weak self] in
+            usleep(35_000)
+            guard let self = self, !self.isSessionClosed() else { return }
+            let files = self.selectedFinderRegularFiles()
+            if files.isEmpty {
+                var emptyPkt = Data([0x05])
+                emptyPkt.append(contentsOf: "远端未选中可传输的文件".utf8)
+                _ = self.enqueueControlFrameBackpressured(frameType: 0x04, payload: emptyPkt)
+                return
+            }
+
+            let maxTotalBytes: UInt64 = 4 * 1024 * 1024 * 1024
+            let chunkSize = 65_536
+            let fm = FileManager.default
+
+            for url in files {
+                if self.isSessionClosed() { break }
+                guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                      let szNum = attrs[.size] as? NSNumber else { continue }
+                let totalSize = szNum.uint64Value
+                guard totalSize <= maxTotalBytes,
+                      let sanitized = MacLiveSession.sanitizeTransferFilename(url.lastPathComponent),
+                      let nameData = sanitized.data(using: .utf8),
+                      let fh = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? fh.close() }
+
+                self.fileTransferLock.lock()
+                let tid = self.nextHostTransferId
+                self.nextHostTransferId &+= 1
+                if self.nextHostTransferId == 0 { self.nextHostTransferId = 1 }
+                self.fileTransferLock.unlock()
+
+                var startPkt = Data(capacity: 13 + nameData.count)
+                startPkt.append(0x01)
+                var tidLe = tid.littleEndian
+                var totalLe = totalSize.littleEndian
+                withUnsafeBytes(of: &tidLe) { startPkt.append(contentsOf: $0) }
+                withUnsafeBytes(of: &totalLe) { startPkt.append(contentsOf: $0) }
+                startPkt.append(nameData)
+                guard self.enqueueControlFrameBackpressured(frameType: 0x04, payload: startPkt) else { break }
+
+                var failed = false
+                while !self.isSessionClosed() {
+                    let chunk: Data?
+                    do {
+                        chunk = try fh.read(upToCount: chunkSize)
+                    } catch {
+                        failed = true
+                        break
+                    }
+                    guard let data = chunk, !data.isEmpty else { break }
+                    var chunkPkt = Data(capacity: 5 + data.count)
+                    chunkPkt.append(0x02)
+                    withUnsafeBytes(of: &tidLe) { chunkPkt.append(contentsOf: $0) }
+                    chunkPkt.append(data)
+                    if !self.enqueueControlFrameBackpressured(frameType: 0x04, payload: chunkPkt) {
+                        failed = true
+                        break
+                    }
+                    usleep(1000)
+                }
+
+                var endPkt = Data(capacity: 5)
+                endPkt.append((failed || self.isSessionClosed()) ? 0x04 : 0x03)
+                withUnsafeBytes(of: &tidLe) { endPkt.append(contentsOf: $0) }
+                _ = self.enqueueControlFrameBackpressured(frameType: 0x04, payload: endPkt)
+                if failed { break }
+            }
+        }
+    }
+
     private func defaultFileDropDir() -> URL? {
+        // 1. Save directly into currently open frontmost Finder window if active
+        if let activeDir = activeFinderDirectory() {
+            return activeDir
+        }
+        // 2. Fallback to Desktop, then Downloads/ZeroBound
         let fm = FileManager.default
         if let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask).first {
             var isDir: ObjCBool = false
@@ -1661,9 +1850,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             do {
                 try FileManager.default.moveItem(at: cur.tmpURL, to: dstURL)
-                let dirLabel = cur.destDir.lastPathComponent.caseInsensitiveCompare("Desktop") == .orderedSame
-                    ? "桌面"
-                    : "下载/ZeroBound"
+                let leaf = cur.destDir.lastPathComponent
+                let dirLabel: String
+                if leaf.caseInsensitiveCompare("Desktop") == .orderedSame || leaf.isEmpty {
+                    dirLabel = "桌面"
+                } else if leaf.caseInsensitiveCompare("ZeroBound") == .orderedSame {
+                    dirLabel = "下载/ZeroBound"
+                } else {
+                    dirLabel = leaf
+                }
                 sendFileAck(transferId: transferId, ok: true, savedPath: "\(dirLabel)/\(dstURL.lastPathComponent)", error: "")
             } catch {
                 try? FileManager.default.removeItem(at: cur.tmpURL)

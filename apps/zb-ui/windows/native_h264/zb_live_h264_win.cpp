@@ -18,6 +18,10 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shlguid.h>
+#include <exdisp.h>
+#include <oleauto.h>
 #include <timeapi.h>
 #include <setupapi.h>
 #include <d3d11_1.h>
@@ -599,6 +603,221 @@ struct ZbWindowStateManager {
 };
 
 ZbWindowStateManager g_win_state_mgr;
+
+// ============================================================================
+// Native Windows Shell COM Helper (Active Explorer Folder & Selected Files)
+// Zero popups, zero clipboard mutation, works on both File Explorer & Desktop.
+// ============================================================================
+struct ZbWinShellHelper {
+    struct ScopedCom {
+        bool should_uninit = false;
+        ScopedCom() {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            should_uninit = SUCCEEDED(hr);
+        }
+        ~ScopedCom() {
+            if (should_uninit) CoUninitialize();
+        }
+    };
+
+    static std::string WideToUtf8(const std::wstring& ws) {
+        if (ws.empty()) return std::string();
+        int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) return std::string();
+        std::string out(static_cast<size_t>(needed), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+        return out;
+    }
+
+    static bool IsExplorerClass(HWND h) {
+        if (!h || !IsWindow(h)) return false;
+        wchar_t cls[64]{};
+        if (GetClassNameW(h, cls, 64) <= 0) return false;
+        return wcscmp(cls, L"CabinetWClass") == 0 || wcscmp(cls, L"ExploreWClass") == 0;
+    }
+
+    static bool IsExistingDirectory(const std::wstring& p) {
+        if (p.empty()) return false;
+        DWORD attrs = GetFileAttributesW(p.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+
+    static bool QueryFolderViewFromDisp(IDispatch* disp, ComPtr<IFolderView>& out_fv) {
+        if (!disp) return false;
+        ComPtr<IServiceProvider> sp;
+        if (FAILED(disp->QueryInterface(IID_PPV_ARGS(&sp))) || !sp) return false;
+        ComPtr<IShellBrowser> sb;
+        if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&sb))) || !sb) return false;
+        ComPtr<IShellView> sv;
+        if (FAILED(sb->QueryActiveShellView(&sv)) || !sv) return false;
+        return SUCCEEDED(sv.As(&out_fv)) && out_fv != nullptr;
+    }
+
+    static std::wstring FolderPathFromView(IFolderView* fv) {
+        if (!fv) return L"";
+        ComPtr<IPersistFolder2> pf2;
+        if (FAILED(fv->GetFolder(IID_PPV_ARGS(&pf2))) || !pf2) return L"";
+        LPITEMIDLIST pidl = nullptr;
+        if (FAILED(pf2->GetCurFolder(&pidl)) || !pidl) return L"";
+        wchar_t buf[MAX_PATH * 2]{};
+        std::wstring result;
+        if (SHGetPathFromIDListW(pidl, buf) && buf[0] != L'\0') {
+            result = buf;
+        }
+        CoTaskMemFree(pidl);
+        return IsExistingDirectory(result) ? result : L"";
+    }
+
+    static std::vector<std::wstring> SelectedFilesFromView(IFolderView* fv) {
+        std::vector<std::wstring> files;
+        if (!fv) return files;
+        ComPtr<IShellItemArray> items;
+        if (FAILED(fv->Items(SVGIO_SELECTION, IID_PPV_ARGS(&items))) || !items) return files;
+        DWORD count = 0;
+        if (FAILED(items->GetCount(&count)) || count == 0) return files;
+        const DWORD cap = std::min<DWORD>(count, 32);
+        for (DWORD i = 0; i < cap; ++i) {
+            ComPtr<IShellItem> item;
+            if (FAILED(items->GetItemAt(i, &item)) || !item) continue;
+            PWSTR wpath = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &wpath)) && wpath) {
+                std::wstring p(wpath);
+                CoTaskMemFree(wpath);
+                DWORD attrs = GetFileAttributesW(p.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    files.push_back(std::move(p));
+                }
+            }
+        }
+        return files;
+    }
+
+    static bool FindExplorerViewForHwnd(IShellWindows* sw, HWND target_root, ComPtr<IFolderView>& out_fv) {
+        if (!sw || !IsExplorerClass(target_root)) return false;
+        long count = 0;
+        if (FAILED(sw->get_Count(&count)) || count <= 0) return false;
+        for (long i = 0; i < count; ++i) {
+            VARIANT idx{};
+            idx.vt = VT_I4;
+            idx.lVal = i;
+            ComPtr<IDispatch> disp;
+            if (FAILED(sw->Item(idx, &disp)) || !disp) continue;
+            ComPtr<IWebBrowserApp> wb;
+            if (FAILED(disp.As(&wb)) || !wb) continue;
+            SHANDLE_PTR raw_hwnd = 0;
+            if (FAILED(wb->get_HWND(&raw_hwnd))) continue;
+            if (reinterpret_cast<HWND>(raw_hwnd) == target_root) {
+                return QueryFolderViewFromDisp(disp.Get(), out_fv);
+            }
+        }
+        return false;
+    }
+
+    static std::wstring GetExplorerDirForHwnd(HWND target_root) {
+        if (!IsExplorerClass(target_root)) return L"";
+        ScopedCom com;
+        ComPtr<IShellWindows> sw;
+        if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sw))) || !sw) {
+            return L"";
+        }
+        ComPtr<IFolderView> fv;
+        if (FindExplorerViewForHwnd(sw.Get(), target_root, fv)) {
+            return FolderPathFromView(fv.Get());
+        }
+        return L"";
+    }
+
+    static BOOL CALLBACK FindTopVisibleExplorerProc(HWND hwnd, LPARAM lparam) {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        if (!IsExplorerClass(hwnd)) return TRUE;
+        *reinterpret_cast<HWND*>(lparam) = hwnd;
+        return FALSE;
+    }
+
+    static std::wstring GetMostRecentVisibleExplorerDir() {
+        HWND top_explorer = nullptr;
+        EnumWindows(FindTopVisibleExplorerProc, reinterpret_cast<LPARAM>(&top_explorer));
+        if (!top_explorer) return L"";
+        return GetExplorerDirForHwnd(top_explorer);
+    }
+
+    static std::wstring GetActiveOrCursorExplorerDir() {
+        HWND fg = GetForegroundWindow();
+        std::wstring d = GetExplorerDirForHwnd(fg);
+        if (!d.empty()) return d;
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            HWND under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            if (under && under != fg) {
+                d = GetExplorerDirForHwnd(under);
+                if (!d.empty()) return d;
+            }
+        }
+        // If foreground is our own ZeroBound window, check topmost visible Explorer window.
+        DWORD fg_pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+        if (fg_pid == GetCurrentProcessId()) {
+            d = GetMostRecentVisibleExplorerDir();
+            if (!d.empty()) return d;
+        }
+        return L"";
+    }
+
+    static std::vector<std::wstring> GetSelectedFilesFromActiveShell() {
+        ScopedCom com;
+        ComPtr<IShellWindows> sw;
+        if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sw))) || !sw) {
+            return {};
+        }
+
+        // 1. Check foreground Explorer window first
+        HWND fg = GetForegroundWindow();
+        ComPtr<IFolderView> fv;
+        if (FindExplorerViewForHwnd(sw.Get(), fg, fv)) {
+            auto files = SelectedFilesFromView(fv.Get());
+            if (!files.empty()) return files;
+        }
+
+        // 2. Check Explorer window directly under cursor
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            HWND under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            if (under && under != fg && FindExplorerViewForHwnd(sw.Get(), under, fv)) {
+                auto files = SelectedFilesFromView(fv.Get());
+                if (!files.empty()) return files;
+            }
+        }
+
+        // 3. Fall back to Windows Desktop shell view selection (`SWC_DESKTOP`)
+        VARIANT v_empty{};
+        VariantInit(&v_empty);
+        long desk_hwnd = 0;
+        ComPtr<IDispatch> desk_disp;
+        if (SUCCEEDED(sw->FindWindowSW(&v_empty, &v_empty, SWC_DESKTOP, &desk_hwnd, SWFO_NEEDDISPATCH, &desk_disp)) &&
+            desk_disp) {
+            ComPtr<IFolderView> desk_fv;
+            if (QueryFolderViewFromDisp(desk_disp.Get(), desk_fv)) {
+                return SelectedFilesFromView(desk_fv.Get());
+            }
+        }
+        return {};
+    }
+
+    static std::wstring DefaultLocalSaveDir() {
+        wchar_t buf[MAX_PATH * 2]{};
+        const DWORD cap = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+        DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, cap);
+        if (n == 0 || n >= cap) return L"";
+        std::wstring base(buf, n);
+        if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+        std::wstring desktop = base + L"Desktop";
+        if (IsExistingDirectory(desktop)) return desktop;
+        std::wstring dl = base + L"Downloads\\ZeroBound";
+        CreateDirectoryW((base + L"Downloads").c_str(), nullptr);
+        CreateDirectoryW(dl.c_str(), nullptr);
+        return IsExistingDirectory(dl) ? dl : L"";
+    }
+};
 
 }  // namespace
 
@@ -1853,7 +2072,7 @@ struct ZbWinNativeViewer {
     std::set<int32_t> pressed_btns;
     std::thread input_worker;
 
-    // Cross-device drag-and-drop file transfer queue & status (0x04)
+    // Cross-device bidirectional drag-and-drop file transfer (0x04)
     struct TransferUiState {
         uint64_t version = 0;
         uint32_t transfer_id = 0;
@@ -1862,14 +2081,31 @@ struct ZbWinNativeViewer {
         std::string error_utf8;
         uint64_t total_bytes = 0;
         uint64_t sent_bytes = 0;
+        bool is_upload = true;
         bool active = false;
         bool completed = false;
         bool ok = true;
         std::chrono::steady_clock::time_point hide_after_tp{};
     };
+    struct IncomingDownloadFile {
+        uint32_t transfer_id = 0;
+        std::string sanitized_name_utf8;
+        std::wstring dest_dir;
+        std::wstring tmp_path;
+        uint64_t total_bytes = 0;
+        uint64_t received_bytes = 0;
+        HANDLE file_handle = INVALID_HANDLE_VALUE;
+        std::chrono::steady_clock::time_point last_ui_tp{};
+    };
     std::mutex file_q_mu;
     std::condition_variable file_q_cv;
     std::deque<std::wstring> file_queue;
+    bool pull_req_pending = false;
+    std::mutex pull_dest_mu;
+    std::wstring pull_dest_dir;
+    IncomingDownloadFile active_download;
+    bool lmb_drag_started = false;
+    POINT lmb_down_pt{0, 0};
     std::mutex transfer_mu;
     TransferUiState transfer_state;
     uint32_t next_transfer_id = 1;
@@ -2049,6 +2285,322 @@ struct ZbWinNativeViewer {
         return true;
     }
 
+    void RequestPullFromRemote(bool use_cursor_window) {
+        if (state.load(std::memory_order_acquire) != 1) return;
+        std::wstring dir;
+        if (use_cursor_window) {
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                HWND under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                if (under && under != parent_hwnd) {
+                    dir = ZbWinShellHelper::GetExplorerDirForHwnd(under);
+                }
+            }
+        } else {
+            dir = ZbWinShellHelper::GetMostRecentVisibleExplorerDir();
+        }
+        if (dir.empty()) {
+            dir = ZbWinShellHelper::DefaultLocalSaveDir();
+        }
+        {
+            std::lock_guard<std::mutex> lk(pull_dest_mu);
+            pull_dest_dir = dir;
+        }
+        {
+            std::lock_guard<std::mutex> lk(file_q_mu);
+            pull_req_pending = true;
+        }
+        file_q_cv.notify_one();
+    }
+
+    static bool IsWindowsReservedDeviceName(const std::string& name) {
+        size_t dot = name.find('.');
+        std::string stem = (dot == std::string::npos) ? name : name.substr(0, dot);
+        while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+        std::string up;
+        up.reserve(stem.size());
+        for (unsigned char c : stem) {
+            up.push_back(static_cast<char>((c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c));
+        }
+        return up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" ||
+               (up.size() == 4 && (up.rfind("COM", 0) == 0 || up.rfind("LPT", 0) == 0) &&
+                up[3] >= '1' && up[3] <= '9');
+    }
+
+    static std::string SanitizeTransferFilenameUtf8(const std::string& raw) {
+        size_t start = 0;
+        while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) ++start;
+        size_t end = raw.size();
+        while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) --end;
+        std::string s = raw.substr(start, end - start);
+        if (s.empty() || s.size() > 512) return "";
+        if (s[0] == '/' || s[0] == '\\') return "";
+        if (s.size() >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':') return "";
+        if (s.find('/') != std::string::npos || s.find('\\') != std::string::npos) return "";
+        if (s == "." || s == "..") return "";
+
+        std::string clean;
+        clean.reserve(s.size());
+        for (unsigned char c : s) {
+            if (c < 0x20 || c == 0x7F) continue;
+            if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+                clean.push_back('_');
+            } else {
+                clean.push_back(static_cast<char>(c));
+            }
+        }
+        while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+        if (clean.empty() || clean == "." || clean == "..") return "";
+        if (IsWindowsReservedDeviceName(clean)) {
+            clean = "_" + clean;
+        }
+        if (clean.size() > 200) {
+            size_t cut = 200;
+            while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80) --cut;
+            clean.resize(cut);
+        }
+        while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+        if (clean.empty() || clean == "." || clean == "..") return "";
+        return clean;
+    }
+
+    static std::wstring AllocateUniqueDestPathW(const std::wstring& dir, const std::wstring& filename) {
+        std::wstring base_dir = dir;
+        if (!base_dir.empty() && base_dir.back() != L'\\' && base_dir.back() != L'/') base_dir.push_back(L'\\');
+        std::wstring direct = base_dir + filename;
+        if (GetFileAttributesW(direct.c_str()) == INVALID_FILE_ATTRIBUTES) return direct;
+        size_t dot = filename.rfind(L'.');
+        std::wstring stem = filename;
+        std::wstring ext;
+        if (dot != std::wstring::npos && dot > 0 && filename.size() - dot <= 21) {
+            stem = filename.substr(0, dot);
+            ext = filename.substr(dot);
+        }
+        for (int idx = 1; idx <= 999; ++idx) {
+            std::wstring cand = base_dir + stem + L" (" + std::to_wstring(idx) + L")" + ext;
+            if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) return cand;
+        }
+        return base_dir + std::to_wstring(GetTickCount64()) + L"_" + filename;
+    }
+
+    static std::string DirDisplayLabelUtf8(const std::wstring& dir) {
+        std::wstring d = dir;
+        while (!d.empty() && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+        size_t sl = d.find_last_of(L"\\/");
+        std::wstring leaf = (sl == std::wstring::npos) ? d : d.substr(sl + 1);
+        if (_wcsicmp(leaf.c_str(), L"Desktop") == 0) return "桌面";
+        if (leaf.empty()) return "桌面";
+        return WideToUtf8(leaf);
+    }
+
+    void CleanupActiveDownload() {
+        if (active_download.file_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(active_download.file_handle);
+            active_download.file_handle = INVALID_HANDLE_VALUE;
+        }
+        if (!active_download.tmp_path.empty()) {
+            DeleteFileW(active_download.tmp_path.c_str());
+            active_download.tmp_path.clear();
+        }
+        active_download.transfer_id = 0;
+        active_download.total_bytes = 0;
+        active_download.received_bytes = 0;
+    }
+
+    void HandleIncomingDownloadFrame(const uint8_t* data, size_t len) {
+        if (!data || len < 1) return;
+        constexpr uint64_t kMaxFileBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        const uint8_t tag = data[0];
+
+        if (tag == 5) {
+            // HOST_PULL_EMPTY: show subtle notice
+            std::string msg = (len > 1) ? std::string(reinterpret_cast<const char*>(data + 1), len - 1) : "远端未选中可传输的文件";
+            {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                transfer_state.version++;
+                transfer_state.transfer_id = 0;
+                transfer_state.name_utf8 = "拉取远端文件";
+                transfer_state.saved_path_utf8.clear();
+                transfer_state.error_utf8 = msg;
+                transfer_state.total_bytes = 0;
+                transfer_state.sent_bytes = 0;
+                transfer_state.is_upload = false;
+                transfer_state.active = true;
+                transfer_state.completed = true;
+                transfer_state.ok = false;
+                transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            }
+            NotifyTransferHudRefresh();
+            return;
+        }
+        if (len < 5) return;
+        uint32_t tid = 0;
+        std::memcpy(&tid, data + 1, 4);
+
+        if (tag == 1) {
+            // HOST_FILE_START: [0x01][tid:u32][total:u64][utf8_name]
+            CleanupActiveDownload();
+            if (len < 14 || len > 525) return;
+            uint64_t total_size = 0;
+            std::memcpy(&total_size, data + 5, 8);
+            if (total_size > kMaxFileBytes) return;
+            std::string raw_name(reinterpret_cast<const char*>(data + 13), len - 13);
+            std::string sanitized = SanitizeTransferFilenameUtf8(raw_name);
+            if (sanitized.empty()) return;
+
+            std::wstring dest_dir;
+            {
+                std::lock_guard<std::mutex> lk(pull_dest_mu);
+                dest_dir = pull_dest_dir;
+            }
+            if (!ZbWinShellHelper::IsExistingDirectory(dest_dir)) {
+                dest_dir = ZbWinShellHelper::DefaultLocalSaveDir();
+            }
+            if (dest_dir.empty()) return;
+
+            std::wstring base = dest_dir;
+            if (base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+            std::wstring tmp_path = base + L".zb_dl_" + std::to_wstring(GetCurrentProcessId()) +
+                                    L"_" + std::to_wstring(tid) + L"_" + std::to_wstring(GetTickCount64()) + L".zbpart";
+            HANDLE hf = CreateFileW(
+                tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) return;
+
+            active_download.transfer_id = tid;
+            active_download.sanitized_name_utf8 = sanitized;
+            active_download.dest_dir = dest_dir;
+            active_download.tmp_path = tmp_path;
+            active_download.total_bytes = total_size;
+            active_download.received_bytes = 0;
+            active_download.file_handle = hf;
+            active_download.last_ui_tp = std::chrono::steady_clock::now();
+
+            {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                transfer_state.version++;
+                transfer_state.transfer_id = tid;
+                transfer_state.name_utf8 = sanitized;
+                transfer_state.saved_path_utf8.clear();
+                transfer_state.error_utf8.clear();
+                transfer_state.total_bytes = total_size;
+                transfer_state.sent_bytes = 0;
+                transfer_state.is_upload = false;
+                transfer_state.active = true;
+                transfer_state.completed = false;
+                transfer_state.ok = true;
+            }
+            NotifyTransferHudRefresh();
+        } else if (tag == 2) {
+            // HOST_FILE_CHUNK: [0x02][tid:u32][raw_bytes]
+            if (active_download.transfer_id != tid || active_download.file_handle == INVALID_HANDLE_VALUE) return;
+            const size_t chunk_len = len - 5;
+            if (chunk_len > 65536 || active_download.received_bytes + chunk_len > active_download.total_bytes) {
+                CleanupActiveDownload();
+                {
+                    std::lock_guard<std::mutex> lk(transfer_mu);
+                    transfer_state.version++;
+                    transfer_state.is_upload = false;
+                    transfer_state.active = true;
+                    transfer_state.completed = true;
+                    transfer_state.ok = false;
+                    transfer_state.error_utf8 = "拉取文件大小异常";
+                    transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                }
+                NotifyTransferHudRefresh();
+                return;
+            }
+            if (chunk_len > 0) {
+                DWORD written = 0;
+                if (!WriteFile(active_download.file_handle, data + 5, static_cast<DWORD>(chunk_len), &written, nullptr) ||
+                    written != static_cast<DWORD>(chunk_len)) {
+                    CleanupActiveDownload();
+                    {
+                        std::lock_guard<std::mutex> lk(transfer_mu);
+                        transfer_state.version++;
+                        transfer_state.is_upload = false;
+                        transfer_state.active = true;
+                        transfer_state.completed = true;
+                        transfer_state.ok = false;
+                        transfer_state.error_utf8 = "写入本地文件失败";
+                        transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                    }
+                    NotifyTransferHudRefresh();
+                    return;
+                }
+                active_download.received_bytes += chunk_len;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - active_download.last_ui_tp).count() >= 80 ||
+                active_download.received_bytes >= active_download.total_bytes) {
+                active_download.last_ui_tp = now;
+                {
+                    std::lock_guard<std::mutex> lk(transfer_mu);
+                    if (transfer_state.transfer_id == tid && !transfer_state.is_upload) {
+                        transfer_state.version++;
+                        transfer_state.sent_bytes = active_download.received_bytes;
+                    }
+                }
+                NotifyTransferHudRefresh();
+            }
+        } else if (tag == 3) {
+            // HOST_FILE_FINISH: [0x03][tid:u32]
+            if (active_download.transfer_id != tid || active_download.file_handle == INVALID_HANDLE_VALUE) return;
+            const bool size_ok = (active_download.received_bytes == active_download.total_bytes);
+            FlushFileBuffers(active_download.file_handle);
+            CloseHandle(active_download.file_handle);
+            active_download.file_handle = INVALID_HANDLE_VALUE;
+
+            bool moved = false;
+            std::string saved_display;
+            if (size_ok) {
+                std::wstring dst = AllocateUniqueDestPathW(
+                    active_download.dest_dir, Utf8ToWide(active_download.sanitized_name_utf8));
+                if (MoveFileW(active_download.tmp_path.c_str(), dst.c_str())) {
+                    active_download.tmp_path.clear();
+                    moved = true;
+                    size_t sl = dst.find_last_of(L"\\/");
+                    std::wstring leaf = (sl == std::wstring::npos) ? dst : dst.substr(sl + 1);
+                    saved_display = DirDisplayLabelUtf8(active_download.dest_dir) + "/" + WideToUtf8(leaf);
+                }
+            }
+            if (!moved) {
+                DeleteFileW(active_download.tmp_path.c_str());
+                active_download.tmp_path.clear();
+            }
+            {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                transfer_state.version++;
+                transfer_state.is_upload = false;
+                transfer_state.active = true;
+                transfer_state.completed = true;
+                transfer_state.ok = moved;
+                if (moved) {
+                    transfer_state.sent_bytes = transfer_state.total_bytes;
+                    transfer_state.saved_path_utf8 = saved_display;
+                    transfer_state.error_utf8.clear();
+                } else {
+                    transfer_state.error_utf8 = "保存拉取文件失败";
+                }
+                transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            }
+            active_download.transfer_id = 0;
+            NotifyTransferHudRefresh();
+        } else if (tag == 4) {
+            CleanupActiveDownload();
+            {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                transfer_state.version++;
+                transfer_state.is_upload = false;
+                transfer_state.active = true;
+                transfer_state.completed = true;
+                transfer_state.ok = false;
+                transfer_state.error_utf8 = "远端文件传输中断";
+                transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            }
+            NotifyTransferHudRefresh();
+        }
+    }
+
     void FileWorkerLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         constexpr uint64_t kMaxFileBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -2056,14 +2608,24 @@ struct ZbWinNativeViewer {
 
         while (!stop_flag.load(std::memory_order_acquire)) {
             std::wstring path;
+            bool do_pull = false;
             {
                 std::unique_lock<std::mutex> lk(file_q_mu);
                 file_q_cv.wait(lk, [this]() {
-                    return stop_flag.load(std::memory_order_acquire) || !file_queue.empty();
+                    return stop_flag.load(std::memory_order_acquire) || pull_req_pending || !file_queue.empty();
                 });
                 if (stop_flag.load(std::memory_order_acquire)) break;
-                path = std::move(file_queue.front());
-                file_queue.pop_front();
+                if (pull_req_pending) {
+                    pull_req_pending = false;
+                    do_pull = true;
+                } else {
+                    path = std::move(file_queue.front());
+                    file_queue.pop_front();
+                }
+            }
+            if (do_pull) {
+                SendFileFrame(5, 0, nullptr, 0);
+                continue;
             }
 
             size_t slash = path.find_last_of(L"\\/");
@@ -2082,6 +2644,7 @@ struct ZbWinNativeViewer {
                     transfer_state.error_utf8 = "暂不支持直接拖拽文件夹，请拖入文件";
                     transfer_state.total_bytes = 0;
                     transfer_state.sent_bytes = 0;
+                    transfer_state.is_upload = true;
                     transfer_state.active = true;
                     transfer_state.completed = true;
                     transfer_state.ok = false;
@@ -2110,6 +2673,7 @@ struct ZbWinNativeViewer {
                     transfer_state.error_utf8 = "文件超过 4 GB 限制或文件名无效";
                     transfer_state.total_bytes = 0;
                     transfer_state.sent_bytes = 0;
+                    transfer_state.is_upload = true;
                     transfer_state.active = true;
                     transfer_state.completed = true;
                     transfer_state.ok = false;
@@ -2132,6 +2696,7 @@ struct ZbWinNativeViewer {
                 transfer_state.error_utf8.clear();
                 transfer_state.total_bytes = total_size;
                 transfer_state.sent_bytes = 0;
+                transfer_state.is_upload = true;
                 transfer_state.active = true;
                 transfer_state.completed = false;
                 transfer_state.ok = true;
@@ -2164,7 +2729,7 @@ struct ZbWinNativeViewer {
                     last_ui_tp = now;
                     {
                         std::lock_guard<std::mutex> lk(transfer_mu);
-                        if (transfer_state.transfer_id == tid) {
+                        if (transfer_state.transfer_id == tid && transfer_state.is_upload) {
                             transfer_state.version++;
                             transfer_state.sent_bytes = sent;
                         }
@@ -2183,6 +2748,8 @@ struct ZbWinNativeViewer {
                 {
                     std::lock_guard<std::mutex> lk(transfer_mu);
                     transfer_state.version++;
+                    transfer_state.is_upload = true;
+                    transfer_state.active = true;
                     transfer_state.completed = true;
                     transfer_state.ok = false;
                     transfer_state.error_utf8 = "文件传输中断";
@@ -2195,6 +2762,8 @@ struct ZbWinNativeViewer {
             if (!SendFileFrame(3, tid, nullptr, 0)) {
                 std::lock_guard<std::mutex> lk(transfer_mu);
                 transfer_state.version++;
+                transfer_state.is_upload = true;
+                transfer_state.active = true;
                 transfer_state.completed = true;
                 transfer_state.ok = false;
                 transfer_state.error_utf8 = "发送完成确认失败";
@@ -2224,12 +2793,14 @@ struct ZbWinNativeViewer {
         const std::string err = ExtractJsonStringField(json, "error");
         {
             std::lock_guard<std::mutex> lk(transfer_mu);
-            // Ignore late ACK for an earlier file if a newer file is already streaming.
-            if (ack_tid != 0 && transfer_state.transfer_id != 0 &&
-                !transfer_state.completed && ack_tid != transfer_state.transfer_id) {
+            // Ignore late upload ACK if a download or newer upload is actively streaming.
+            if (!transfer_state.completed &&
+                (!transfer_state.is_upload ||
+                 (ack_tid != 0 && transfer_state.transfer_id != 0 && ack_tid != transfer_state.transfer_id))) {
                 return;
             }
             transfer_state.version++;
+            transfer_state.is_upload = true;
             transfer_state.active = true;
             transfer_state.completed = true;
             transfer_state.ok = ok;
@@ -2258,12 +2829,13 @@ struct ZbWinNativeViewer {
                 char buf[1024]{};
                 int n = std::snprintf(
                     buf, sizeof(buf),
-                    "{\"version\":%llu,\"transferId\":%u,\"name\":\"%s\",\"totalBytes\":%llu,\"sentBytes\":%llu,\"completed\":%s,\"ok\":%s,\"savedPath\":\"%s\",\"error\":\"%s\"}",
+                    "{\"version\":%llu,\"transferId\":%u,\"name\":\"%s\",\"totalBytes\":%llu,\"sentBytes\":%llu,\"isUpload\":%s,\"completed\":%s,\"ok\":%s,\"savedPath\":\"%s\",\"error\":\"%s\"}",
                     static_cast<unsigned long long>(transfer_state.version),
                     transfer_state.transfer_id,
                     JsonEscape(transfer_state.name_utf8).c_str(),
                     static_cast<unsigned long long>(transfer_state.total_bytes),
                     static_cast<unsigned long long>(transfer_state.sent_bytes),
+                    transfer_state.is_upload ? "true" : "false",
                     transfer_state.completed ? "true" : "false",
                     transfer_state.ok ? "true" : "false",
                     JsonEscape(transfer_state.saved_path_utf8).c_str(),
@@ -2511,6 +3083,8 @@ struct ZbWinNativeViewer {
         AppendMenuW(sub_scale, MF_STRING | (stats_hud_on ? MF_CHECKED : 0), 312, L"显示右下角性能浮窗");
 
         // 5. 快捷操作
+        AppendMenuW(sub_tools, MF_STRING, 403, L"拉取远端选中文件到本机");
+        AppendMenuW(sub_tools, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub_tools, MF_STRING, 401, L"发送 Ctrl+Alt+Del (UAC)");
         AppendMenuW(sub_tools, MF_STRING, 402, L"一键释放卡键");
 
@@ -2712,6 +3286,10 @@ struct ZbWinNativeViewer {
                 SetFocus(hwnd);
                 SetCapture(hwnd);
                 const int32_t btn = (msg == WM_LBUTTONDOWN) ? 0 : (msg == WM_RBUTTONDOWN ? 1 : 2);
+                if (msg == WM_LBUTTONDOWN) {
+                    self->lmb_drag_started = true;
+                    self->lmb_down_pt = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                }
                 self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), true);
                 {
                     std::lock_guard<std::mutex> lk(self->send_mu);
@@ -2724,7 +3302,30 @@ struct ZbWinNativeViewer {
             case WM_RBUTTONUP:
             case WM_MBUTTONUP: {
                 const int32_t btn = (msg == WM_LBUTTONUP) ? 0 : (msg == WM_RBUTTONUP ? 1 : 2);
-                self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), true);
+                const int ux = GET_X_LPARAM(lp);
+                const int uy = GET_Y_LPARAM(lp);
+                bool trigger_pull = false;
+                if (msg == WM_LBUTTONUP && self->lmb_drag_started) {
+                    self->lmb_drag_started = false;
+                    RECT vrc{};
+                    GetClientRect(hwnd, &vrc);
+                    const int vw = vrc.right - vrc.left;
+                    const int vh = vrc.bottom - vrc.top;
+                    const int dx = ux - self->lmb_down_pt.x;
+                    const int dy = uy - self->lmb_down_pt.y;
+                    const bool dropped_outside = (ux < -8 || uy < -8 || ux > vw + 8 || uy > vh + 8);
+                    if (dropped_outside && (dx * dx + dy * dy) >= 24 * 24) {
+                        trigger_pull = true;
+                    }
+                }
+                if (trigger_pull) {
+                    // Cancel remote Explorer/Finder drag BEFORE releasing LMB so the remote file
+                    // is never moved/dropped on the remote desktop and remains selected for pull!
+                    self->SendInput(4, 0x29, 1);
+                    self->SendInput(4, 0x29, 0);
+                } else {
+                    self->SendMouseMoveFromPoint(ux, uy, true);
+                }
                 {
                     std::lock_guard<std::mutex> lk(self->send_mu);
                     self->pressed_btns.erase(btn);
@@ -2733,6 +3334,9 @@ struct ZbWinNativeViewer {
                     }
                 }
                 self->SendInput(2, btn, 0);
+                if (trigger_pull) {
+                    self->RequestPullFromRemote(true);
+                }
                 return 0;
             }
             case WM_MOUSEWHEEL: {
@@ -2774,6 +3378,7 @@ struct ZbWinNativeViewer {
                 break;
             }
             case WM_KILLFOCUS:
+                self->lmb_drag_started = false;
                 self->ReleaseAllHeld();
                 return 0;
             case WM_DROPFILES:
@@ -2820,15 +3425,17 @@ struct ZbWinNativeViewer {
                         pct = 1.0;
                     }
                     if (!done) {
-                        line = L"正在传输 " + Utf8ToWide(self->transfer_state.name_utf8) +
+                        line = (self->transfer_state.is_upload ? L"正在传输 " : L"正在拉取 ") +
+                               Utf8ToWide(self->transfer_state.name_utf8) +
                                L"  " + std::to_wstring(static_cast<int>(std::lround(pct * 100.0))) + L"%";
                     } else if (ok) {
                         std::string dst = self->transfer_state.saved_path_utf8.empty()
                             ? self->transfer_state.name_utf8
                             : self->transfer_state.saved_path_utf8;
-                        line = L"✓ 已保存至远端：" + Utf8ToWide(dst);
+                        line = (self->transfer_state.is_upload ? L"✓ 已保存至远端：" : L"✓ 已保存至本机：") +
+                               Utf8ToWide(dst);
                     } else {
-                        line = L"✕ 传输失败：" + Utf8ToWide(self->transfer_state.error_utf8);
+                        line = L"✕ " + Utf8ToWide(self->transfer_state.error_utf8);
                     }
                 }
 
@@ -3746,7 +4353,11 @@ struct ZbWinNativeViewer {
             rx_space_cv.notify_one();
 
             if (frame.ftype == 0x04) {
-                HandleFileAckFrame(frame.data.data(), frame.data.size());
+                if (!frame.data.empty() && frame.data[0] == '{') {
+                    HandleFileAckFrame(frame.data.data(), frame.data.size());
+                } else {
+                    HandleIncomingDownloadFrame(frame.data.data(), frame.data.size());
+                }
                 continue;
             }
             if (frame.ftype == 0x02) {
@@ -3791,6 +4402,7 @@ struct ZbWinNativeViewer {
         if (recv_worker.joinable()) {
             recv_worker.join();
         }
+        CleanupActiveDownload();
         dec_mft.Reset();
         sc_out_view.Reset();
         vp.Reset();
@@ -4125,6 +4737,43 @@ __declspec(dllexport) int32_t zb_win_viewer_send_file(
     if (wp.empty()) return 0;
     v->EnqueueDroppedFiles({wp});
     return 1;
+}
+
+__declspec(dllexport) void zb_win_viewer_pull_files(ZbWinNativeViewer* v) {
+    if (!v) return;
+    v->RequestPullFromRemote(false);
+}
+
+__declspec(dllexport) int32_t zb_win_shell_get_active_dir(char* out_buf, uint32_t cap) {
+    if (!out_buf || cap == 0) return 0;
+    std::wstring dir = ZbWinShellHelper::GetActiveOrCursorExplorerDir();
+    if (dir.empty()) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    std::string utf8 = ZbWinShellHelper::WideToUtf8(dir);
+    const size_t n = std::min<size_t>(utf8.size(), cap - 1);
+    std::memcpy(out_buf, utf8.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) int32_t zb_win_shell_get_selected_files(char* out_buf, uint32_t cap) {
+    if (!out_buf || cap == 0) return 0;
+    auto files = ZbWinShellHelper::GetSelectedFilesFromActiveShell();
+    if (files.empty()) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    std::string joined;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (i > 0) joined.push_back('\n');
+        joined += ZbWinShellHelper::WideToUtf8(files[i]);
+    }
+    const size_t n = std::min<size_t>(joined.size(), cap - 1);
+    std::memcpy(out_buf, joined.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int32_t>(n);
 }
 
 __declspec(dllexport) int32_t zb_win_window_state_init(int32_t is_viewer) {

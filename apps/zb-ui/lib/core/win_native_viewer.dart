@@ -93,6 +93,8 @@ typedef _PollTransferDart = int Function(
   ffi.Pointer<ffi.Uint8>,
   int,
 );
+typedef _PullFilesNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
+typedef _PullFilesDart = void Function(ffi.Pointer<ffi.Void>);
 
 typedef _OpenMenuNative = ffi.Int32 Function(
   ffi.Pointer<ffi.Void>,
@@ -213,6 +215,7 @@ class WinNativeViewer {
     required _PollDart pollFn,
     required _GetErrorDart getErrorFn,
     _PollTransferDart? pollTransferFn,
+    _PullFilesDart? pullFilesFn,
     required _OpenMenuDart openMenuFn,
     required _SetTopInsetDart setTopInsetFn,
     required _SetFullscreenDart setFullscreenFn,
@@ -233,6 +236,7 @@ class WinNativeViewer {
         _pollFn = pollFn,
         _getErrorFn = getErrorFn,
         _pollTransferFn = pollTransferFn,
+        _pullFilesFn = pullFilesFn,
         _openMenuFn = openMenuFn,
         _setTopInsetFn = setTopInsetFn,
         _setFullscreenFn = setFullscreenFn,
@@ -254,6 +258,7 @@ class WinNativeViewer {
   final _PollDart _pollFn;
   final _GetErrorDart _getErrorFn;
   final _PollTransferDart? _pollTransferFn;
+  final _PullFilesDart? _pullFilesFn;
   final _OpenMenuDart _openMenuFn;
   final _SetTopInsetDart _setTopInsetFn;
   final _SetFullscreenDart _setFullscreenFn;
@@ -367,6 +372,14 @@ class WinNativeViewer {
       } on Object {
         pollTransferFn = null;
       }
+      _PullFilesDart? pullFilesFn;
+      try {
+        pullFilesFn = lib.lookupFunction<_PullFilesNative, _PullFilesDart>(
+          'zb_win_viewer_pull_files',
+        );
+      } on Object {
+        pullFilesFn = null;
+      }
       final openMenuFn =
           lib.lookupFunction<_OpenMenuNative, _OpenMenuDart>('zb_win_viewer_open_menu');
       final setTopInsetFn =
@@ -426,6 +439,7 @@ class WinNativeViewer {
         pollFn: pollFn,
         getErrorFn: getErrorFn,
         pollTransferFn: pollTransferFn,
+        pullFilesFn: pullFilesFn,
         openMenuFn: openMenuFn,
         setTopInsetFn: setTopInsetFn,
         setFullscreenFn: setFullscreenFn,
@@ -582,6 +596,12 @@ class WinNativeViewer {
     final n = _getErrorFn(_handle, _errBuf, 512);
     if (n <= 0) return '';
     return utf8.decode(_errBuf.asTypedList(n), allowMalformed: true);
+  }
+
+  void pullRemoteFiles() {
+    final fn = _pullFilesFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return;
+    fn(_handle);
   }
 
   /// Polls active/recent Windows drag-and-drop file transfer state JSON (empty when idle).

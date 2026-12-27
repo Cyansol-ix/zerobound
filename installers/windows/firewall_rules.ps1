@@ -62,7 +62,11 @@ function Install-ZeroBoundFirewallRules {
     $normalizedDir = $BaseDir.TrimEnd('\')
     $serviceExe = Join-Path $normalizedDir 'zb-service.exe'
     $agentExe = Join-Path $normalizedDir 'zb-agent.exe'
-    $uiExe = Join-Path $normalizedDir 'zb_ui.exe'
+    $uiExe = Join-Path $normalizedDir 'ZeroBound.exe'
+    if (-not (Test-Path $uiExe)) {
+        $legacyUi = Join-Path $normalizedDir 'zb_ui.exe'
+        if (Test-Path $legacyUi) { $uiExe = $legacyUi }
+    }
 
     # Idempotency: remove stale rules before creating clean rules
     Remove-ZeroBoundFirewallRules
@@ -159,7 +163,7 @@ function Install-ZeroBoundFirewallRules {
         New-NetFirewallRule `
             -DisplayName 'ZeroBound-UI-UDP-In' `
             -Group $RuleGroup `
-            -Description 'Allow ZeroBound UI (zb_ui.exe) UDP inbound for cross-network P2P hole punching.' `
+            -Description 'Allow ZeroBound UI (ZeroBound.exe) UDP inbound for cross-network P2P hole punching.' `
             -Direction Inbound `
             -Action Allow `
             -Protocol UDP `
@@ -170,7 +174,7 @@ function Install-ZeroBoundFirewallRules {
         New-NetFirewallRule `
             -DisplayName 'ZeroBound-UI-UDP-Out' `
             -Group $RuleGroup `
-            -Description 'Allow ZeroBound UI (zb_ui.exe) UDP outbound for cross-network P2P hole punching.' `
+            -Description 'Allow ZeroBound UI (ZeroBound.exe) UDP outbound for cross-network P2P hole punching.' `
             -Direction Outbound `
             -Action Allow `
             -Protocol UDP `

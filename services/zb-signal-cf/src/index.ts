@@ -922,8 +922,9 @@ export class SignalHub implements DurableObject {
         : 35;
     const punchPhase =
       typeof msg.punchPhase === 'number' && Number.isFinite(msg.punchPhase)
-        ? Math.max(0, Math.min(3, Math.trunc(msg.punchPhase)))
+        ? Math.max(0, Math.min(7, Math.trunc(msg.punchPhase)))
         : 0;
+    const skipPortMap = msg.skipPortMap === true || punchPhase > 0;
 
     const sessionId = randomU32NonZero();
     const sessionToken = randomU32NonZero();
@@ -957,6 +958,7 @@ export class SignalHub implements DurableObject {
         sessionId,
         sameAccount,
         pinCode,
+        skipPortMap,
         fromDeviceId: requesterMeta.deviceId,
         fromHostname: requesterMeta.hostname,
         fromOsTag: requesterMeta.osTag,

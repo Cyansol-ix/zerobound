@@ -136,7 +136,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build runnable Windows Flutter zb_ui.exe & bundle runtime
+      - name: Build runnable Windows Flutter ZeroBound.exe & bundle runtime
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -153,10 +153,16 @@ jobs:
           Copy-Item -Force "apps/zb-ui/windows/runner/resources/app_icon.ico" "$workDir/windows/runner/resources/app_icon.ico"
 
           Push-Location $workDir
+          # Rename Windows executable binary from zb_ui.exe to ZeroBound.exe so Windows Task Manager
+          # and Explorer never reuse stale MuiCache/IconCache entries from older zb_ui.exe builds!
+          $winCmake = "$workDir/windows/CMakeLists.txt"
+          if (Test-Path $winCmake) {
+            (Get-Content -Raw $winCmake) -replace 'set\(BINARY_NAME "zb_ui"\)', 'set(BINARY_NAME "ZeroBound")' | Set-Content -NoNewline $winCmake
+          }
           # Rename Windows app window title & VersionInfo metadata from zb_ui to ZeroBound
           $winMain = "$workDir/windows/runner/main.cpp"
           if (Test-Path $winMain) {
-            (Get-Content -Raw $winMain) -replace 'L"zb_ui"', 'L"ZeroBound"' | Set-Content $winMain
+            (Get-Content -Raw $winMain) -replace 'L"zb_ui"', 'L"ZeroBound"' | Set-Content -NoNewline $winMain
           }
           $runnerRc = "$workDir/windows/runner/Runner.rc"
           if (Test-Path $runnerRc) {
@@ -164,6 +170,7 @@ jobs:
             $rcText = $rcText -replace 'VALUE "CompanyName", "[^"]*"', 'VALUE "CompanyName", "ZeroBound"'
             $rcText = $rcText -replace 'VALUE "FileDescription", "[^"]*"', 'VALUE "FileDescription", "ZeroBound"'
             $rcText = $rcText -replace 'VALUE "InternalName", "[^"]*"', 'VALUE "InternalName", "ZeroBound"'
+            $rcText = $rcText -replace 'VALUE "OriginalFilename", "[^"]*"', 'VALUE "OriginalFilename", "ZeroBound.exe"'
             $rcText = $rcText -replace 'VALUE "ProductName", "[^"]*"', 'VALUE "ProductName", "ZeroBound"'
             Set-Content -NoNewline -Path $runnerRc -Value $rcText
           }
@@ -186,15 +193,15 @@ jobs:
           Copy-Item -Force "target/x86_64-pc-windows-msvc/release/zb-agent.exe" $bundleDir
           Copy-Item -Force "target/x86_64-pc-windows-msvc/release/zb_ffi.dll" $bundleDir
 
-          # Compile DXGI Desktop Duplication + Super Screen VDD + MediaFoundation Hardware H.264 + D3D11VA Zero-Copy Viewer DLL
+          # Compile DXGI Desktop Duplication + Super Screen VDD + MediaFoundation Hardware H.264 + D3D11VA Zero-Copy Viewer DLL + Native Shell COM Drag-Drop Helpers
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /utf-8 /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib ole32.lib gdi32.lib user32.lib shell32.lib ws2_32.lib winmm.lib setupapi.lib"
+          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /utf-8 /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib ole32.lib oleaut32.lib uuid.lib gdi32.lib user32.lib shell32.lib ws2_32.lib winmm.lib setupapi.lib"
           cmd /c $buildDllCmd
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile zb_live_h264.dll" }
           Remove-Item -Force -ErrorAction SilentlyContinue "zb_live_h264_win.obj", "$bundleDir\zb_live_h264.lib", "$bundleDir\zb_live_h264.exp"
           # Verify all Windows executables embed the ZeroBound icon & VersionInfo (.rsrc section)
-          foreach ($exe in @("zb_ui.exe", "zb-agent.exe", "zb-service.exe")) {
+          foreach ($exe in @("ZeroBound.exe", "zb-agent.exe", "zb-service.exe")) {
             $exePath = Join-Path $bundleDir $exe
             $verifyCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && dumpbin /nologo /headers `"$exePath`" && echo ZB_RSRC_CHECK_DONE"
             $hdrOut = cmd /c $verifyCmd | Out-String

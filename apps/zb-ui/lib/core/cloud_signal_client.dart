@@ -156,7 +156,10 @@ int _scorePhysicalIpv4(String ip) {
 
 /// Enumerates physical NIC LAN IPv4 and global public IPv6 directly via OS interfaces
 /// (`NetworkInterface.list`), bypassing Clash/v2rayN/VPN TUN default routes.
-Future<String> _buildPrepareSocketParamsJson(String stunCsv) async {
+Future<String> _buildPrepareSocketParamsJson(
+  String stunCsv, {
+  bool skipPortMap = false,
+}) async {
   final v4Candidates = <MapEntry<int, String>>[];
   final v6Candidates = <String>[];
   try {
@@ -186,13 +189,29 @@ Future<String> _buildPrepareSocketParamsJson(String stunCsv) async {
   }
   v4Candidates.sort((MapEntry<int, String> a, MapEntry<int, String> b) => b.key.compareTo(a.key));
   final orderedV4 = v4Candidates.map((MapEntry<int, String> e) => e.value).toList();
-  return jsonEncode(<String, String>{
+  return jsonEncode(<String, Object>{
     'stunCsv': stunCsv,
+    if (skipPortMap) 'skipPortMap': true,
     if (orderedV4.isNotEmpty) 'localIpv4': orderedV4.first,
     if (orderedV4.isNotEmpty) 'localIpv4s': orderedV4.join(','),
     if (v6Candidates.isNotEmpty) 'localIpv6': v6Candidates.first,
     if (v6Candidates.isNotEmpty) 'localIpv6s': v6Candidates.join(','),
   });
+}
+
+Future<WebSocket> _connectSignalWsWithRetry(String wsUrl) async {
+  Object? lastErr;
+  for (var attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 6));
+    } on Object catch (err) {
+      lastErr = err;
+      if (attempt == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    }
+  }
+  throw StateError('连接 Cloudflare 信令服务器超时，请检查当前网络后重试 ($lastErr)');
 }
 
 /// Persisted signaling & same-account credentials (`account.json`, `0600` on macOS).
@@ -780,7 +799,11 @@ class CloudSignalClient extends ChangeNotifier {
       return;
     }
 
-    final prepareParams = await _buildPrepareSocketParamsJson(stunCsv);
+    final skipPortMap = msg['skipPortMap'] == true;
+    final prepareParams = await _buildPrepareSocketParamsJson(
+      stunCsv,
+      skipPortMap: skipPortMap,
+    );
     final prepared = await P2pFfi.prepareSocketAsync(prepareParams);
     if (prepared == null) {
       ws.add(jsonEncode(<String, Object>{
@@ -945,15 +968,32 @@ class CloudSignalClient extends ChangeNotifier {
       throw StateError('无法加载本地 zb_ffi P2P 加密引擎');
     }
 
-    onProgress?.call('正在探测物理网卡 IPv6 与公网 NAT 类型...');
-    final prepareParams = await _buildPrepareSocketParamsJson(kDefaultStunServers.join(','));
-    final prepared = await P2pFfi.prepareSocketAsync(prepareParams);
+    onProgress?.call('正在并发探测公网 NAT 并连接信令服务器...');
+    final stunCsv = kDefaultStunServers.join(',');
+    final prepareParamsPhase0 = await _buildPrepareSocketParamsJson(stunCsv);
+    final phase0Map = jsonDecode(prepareParamsPhase0) as Map<String, Object?>;
+    final prepareParamsFast = jsonEncode(<String, Object?>{...phase0Map, 'skipPortMap': true});
+    // Execute local STUN/UPnP socket preparation AND Cloudflare WS TLS handshake IN PARALLEL!
+    final prepFuture = P2pFfi.prepareSocketAsync(prepareParamsPhase0);
+    final WebSocket ws;
+    try {
+      ws = await _connectSignalWsWithRetry('$wsBase/ws');
+    } catch (_) {
+      unawaited(prepFuture.then<void>((_) {}, onError: (Object _) {}));
+      rethrow;
+    }
+    final P2pPreparedSocket? prepared;
+    try {
+      prepared = await prepFuture;
+    } catch (_) {
+      await ws.close();
+      rethrow;
+    }
     if (prepared == null) {
+      await ws.close();
       throw StateError('本地 UDP P2P 套接字初始化失败');
     }
 
-    onProgress?.call('正在连接 Cloudflare 信令服务器协调打洞...');
-    final ws = await WebSocket.connect('$wsBase/ws').timeout(const Duration(seconds: 8));
     final registeredCompleter = Completer<void>();
     Completer<Map<String, Object?>>? pendingGoCompleter;
     var rttMs = 35;
@@ -1031,20 +1071,18 @@ class CloudSignalClient extends ChangeNotifier {
       rethrow;
     }
 
-    // Sequential multi-phase pure P2P punching (up to 4 disjoint phases for asymmetric NAT4<->NAT3).
-    // Reuses the already-open signaling WS; each phase binds a fresh warm socket and immediately
-    // cleans up previous sockets on miss, strictly obeying per-session Tier 4 budgets.
-    const maxPhases = 4;
+    // Fast sequential multi-phase pure P2P punching (up to 8 coprime-step phases for asymmetric
+    // NAT4<->NAT3). Reuses the already-open signaling WS & cached physical NIC params with
+    // `skipPortMap: true` on retries (~0.65s per retry round), strictly obeying per-session
+    // Tier 4 budgets (<= 64 sockets, <= 256 ports, < 25 KB, <= 1.2s, immediate socket cleanup).
+    const maxPhases = 8;
     String lastError = 'P2P 直连打洞失败';
     P2pPreparedSocket? currentPrepared = prepared;
     var connectedOk = false;
 
     try {
       for (var phase = 0; phase < maxPhases; phase++) {
-        final activePrep = currentPrepared ??
-            await P2pFfi.prepareSocketAsync(
-              await _buildPrepareSocketParamsJson(kDefaultStunServers.join(',')),
-            );
+        final activePrep = currentPrepared ?? await P2pFfi.prepareSocketAsync(prepareParamsFast);
         currentPrepared = null;
         if (activePrep == null) {
           lastError = '本地 UDP P2P 套接字初始化失败';
@@ -1062,13 +1100,14 @@ class CloudSignalClient extends ChangeNotifier {
           'natPortDelta': activePrep.natPortDelta,
           'rttMs': rttMs,
           'punchPhase': phase,
+          'skipPortMap': phase > 0,
           'candidates': activePrep.candidates,
         }));
 
         final Map<String, Object?> goMsg;
         try {
           goMsg = await goCompleter.future.timeout(
-            const Duration(seconds: 8),
+            const Duration(seconds: 6),
             onTimeout: () => throw StateError('等待被控端响应超时，请确认对方设备在线'),
           );
         } finally {
@@ -1114,7 +1153,7 @@ class CloudSignalClient extends ChangeNotifier {
           break;
         }
 
-        final deadline = DateTime.now().add(const Duration(seconds: 6));
+        final deadline = DateTime.now().add(const Duration(milliseconds: 4500));
         var phaseFailed = false;
         while (DateTime.now().isBefore(deadline)) {
           final st = P2pFfi.pollStatus(started.sessionHandle);
@@ -1138,7 +1177,7 @@ class CloudSignalClient extends ChangeNotifier {
             phaseFailed = true;
             break;
           }
-          await Future<void>.delayed(const Duration(milliseconds: 60));
+          await Future<void>.delayed(const Duration(milliseconds: 40));
         }
 
         if (!phaseFailed) {
@@ -1156,7 +1195,7 @@ class CloudSignalClient extends ChangeNotifier {
           break;
         }
         if (phase + 1 < maxPhases) {
-          onProgress?.call('正在切换端口相位执行第 ${phase + 2}/$maxPhases 轮 P2P 穿洞...');
+          onProgress?.call('正在切换端口相位极速重试第 ${phase + 2}/$maxPhases 轮 P2P 穿洞...');
         }
       }
 

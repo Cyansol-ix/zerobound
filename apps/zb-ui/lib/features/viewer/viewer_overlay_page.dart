@@ -376,6 +376,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         _triggerUacSasPenetration();
       case 402:
         ctrl.releaseAllKeys();
+      case 403:
+        ctrl.pullRemoteSelectedFiles();
       case 600:
         unawaited(ctrl.disconnect().then((_) => widget.onDisconnected()));
       default:
@@ -470,6 +472,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   final Map<int, int> _pointerButtons = <int, int>{};
+  Offset? _lmbDragDownPos;
 
   int _mouseButtonFromMask(int mask) {
     if ((mask & kSecondaryMouseButton) != 0) return HudMouseButton.right;
@@ -513,6 +516,9 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     _activePointers[ev.pointer] = ev.localPosition;
     final btn = _mouseButtonFromMask(ev.buttons);
     _pointerButtons[ev.pointer] = btn;
+    if (btn == HudMouseButton.left) {
+      _lmbDragDownPos = ev.localPosition;
+    }
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
       final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
       widget.controller.sendMouseAbs(nx, ny, immediate: true);
@@ -537,16 +543,34 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     }
   }
 
-  void _handleBackgroundPointerUp(PointerUpEvent ev) {
+  void _handleBackgroundPointerUp(PointerUpEvent ev, Size viewport) {
     _activePointers.remove(ev.pointer);
     final btn = _pointerButtons.remove(ev.pointer) ?? HudMouseButton.left;
+    final downPos = btn == HudMouseButton.left ? _lmbDragDownPos : null;
+    if (btn == HudMouseButton.left) {
+      _lmbDragDownPos = null;
+    }
+    final pos = ev.localPosition;
+    final droppedOutside =
+        downPos != null &&
+        (pos.dx < -8 || pos.dy < -8 || pos.dx > viewport.width + 8 || pos.dy > viewport.height + 8) &&
+        (pos - downPos).distance >= 24.0;
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
+      if (droppedOutside) {
+        // Cancel remote Explorer/Finder drag BEFORE releasing LMB so remote files are never moved.
+        widget.controller.sendKey(0x29, true);
+        widget.controller.sendKey(0x29, false);
+      }
       widget.controller.sendMouseButton(btn, false);
+    }
+    if (droppedOutside) {
+      widget.controller.pullRemoteSelectedFiles();
     }
   }
 
   void _handleBackgroundPointerCancel(PointerCancelEvent ev) {
     _activePointers.remove(ev.pointer);
+    _lmbDragDownPos = null;
     widget.controller.releaseAllKeys();
   }
 
@@ -672,7 +696,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                                     _handleBackgroundPointerDown(e, viewport),
                                 onPointerMove: (PointerMoveEvent e) =>
                                     _handleBackgroundPointerMove(e, viewport),
-                                onPointerUp: _handleBackgroundPointerUp,
+                                onPointerUp: (PointerUpEvent e) =>
+                                    _handleBackgroundPointerUp(e, viewport),
                                 onPointerCancel: _handleBackgroundPointerCancel,
                                 onPointerSignal: _handleBackgroundPointerSignal,
                                 child: const SizedBox.expand(),
@@ -842,12 +867,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         : (tr.ok ? const Color(0xFF22C55E) : const Color(0xFFEF4444));
     final String titleText;
     if (!tr.completed) {
-      titleText = '正在传输 ${tr.fileName}  $pct%';
+      titleText = '${tr.isUpload ? '正在传输' : '正在拉取'} ${tr.fileName}  $pct%';
     } else if (tr.ok) {
       final dst = tr.savedPath.isNotEmpty ? tr.savedPath : tr.fileName;
-      titleText = '已保存至远端：$dst';
+      titleText = '${tr.isUpload ? '已保存至远端' : '已保存至本机'}：$dst';
     } else {
-      titleText = '传输失败：${tr.error.isNotEmpty ? tr.error : tr.fileName}';
+      titleText = tr.error.isNotEmpty ? tr.error : '传输失败：${tr.fileName}';
     }
 
     return Container(
@@ -870,7 +895,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             children: <Widget>[
               Icon(
                 !tr.completed
-                    ? Icons.upload_file_rounded
+                    ? (tr.isUpload ? Icons.upload_file_rounded : Icons.download_rounded)
                     : (tr.ok ? Icons.check_circle_rounded : Icons.error_outline_rounded),
                 size: 15,
                 color: accent,
@@ -913,8 +938,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ? const Color(0xFF1677FF)
         : (tr.ok ? const Color(0xFF15803D) : const Color(0xFFDC2626));
     final String label = !tr.completed
-        ? '传文件中 $pct%'
-        : (tr.ok ? '✓ 已传至远端桌面' : '✕ 传输失败');
+        ? '${tr.isUpload ? '传文件中' : '拉取中'} $pct%'
+        : (tr.ok ? (tr.isUpload ? '✓ 已保存至远端' : '✓ 已拉取至本机') : '✕ 传输失败');
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
@@ -1366,6 +1391,15 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               onTap: () => ctrl.setShowStatsHud(!ctrl.showStatsHud),
             ),
           ] else if (submenu == 'safety') ...<Widget>[
+            _buildUuMenuRow(
+              icon: Icons.file_download_outlined,
+              label: '拉取远端选中文件到本机',
+              onTap: () {
+                _setControlCenterState(expanded: false, submenu: null);
+                ctrl.pullRemoteSelectedFiles();
+              },
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
             _buildUuMenuRow(
               icon: Icons.admin_panel_settings_outlined,
               label: '发送 Ctrl+Alt+Del (UAC)',
