@@ -72,7 +72,7 @@ jobs:
           cp apps/zb-ui/analysis_options.yaml "${WORK_DIR}/analysis_options.yaml"
           rm -rf "${WORK_DIR}/lib" "${WORK_DIR}/assets"
           cp -R apps/zb-ui/lib "${WORK_DIR}/lib"
-          cp -R apps/zb-ui/assets "${WORK_DIR}/assets"
+          if [ -d apps/zb-ui/assets ]; then cp -R apps/zb-ui/assets "${WORK_DIR}/assets"; fi
 
           # Replace default Flutter icon with custom ZeroBound macOS AppIcon
           rm -rf "${WORK_DIR}/macos/Runner/Assets.xcassets/AppIcon.appiconset"

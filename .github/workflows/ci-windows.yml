@@ -141,7 +141,7 @@ jobs:
           Remove-Item -Recurse -Force "$workDir/lib"
           Copy-Item -Recurse -Force "apps/zb-ui/lib" "$workDir/lib"
           if (Test-Path "$workDir/assets") { Remove-Item -Recurse -Force "$workDir/assets" }
-          Copy-Item -Recurse -Force "apps/zb-ui/assets" "$workDir/assets"
+          if (Test-Path "apps/zb-ui/assets") { Copy-Item -Recurse -Force "apps/zb-ui/assets" "$workDir/assets" }
           # Replace default Flutter icon with custom ZeroBound Windows multi-resolution ICO
           Copy-Item -Force "apps/zb-ui/windows/runner/resources/app_icon.ico" "$workDir/windows/runner/resources/app_icon.ico"
 
