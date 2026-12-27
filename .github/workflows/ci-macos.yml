@@ -101,6 +101,8 @@ jobs:
             /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName ZeroBound" "${APP_PLIST}" || true
           /usr/libexec/PlistBuddy -c "Add :NSScreenCaptureUsageDescription string ZeroBound uses ScreenCaptureKit to stream your display with hardware H.264 encoding during remote sessions." "${APP_PLIST}" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :NSScreenCaptureUsageDescription ZeroBound uses ScreenCaptureKit to stream your display with hardware H.264 encoding during remote sessions." "${APP_PLIST}" || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string ZeroBound reads the open Finder folder path and selected items to support bidirectional cross-device file and folder drag-and-drop." "${APP_PLIST}" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSAppleEventsUsageDescription ZeroBound reads the open Finder folder path and selected items to support bidirectional cross-device file and folder drag-and-drop." "${APP_PLIST}" || true
           /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string ZeroBound discovers nearby devices on your local network for low-latency direct remote desktop sessions." "${APP_PLIST}" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription ZeroBound discovers nearby devices on your local network for low-latency direct remote desktop sessions." "${APP_PLIST}" || true
           /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "${APP_PLIST}" 2>/dev/null || true

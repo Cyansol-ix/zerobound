@@ -1513,6 +1513,108 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return finalName
     }
 
+    private static func sanitizeTransferRelPath(_ raw: String) -> [String]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 480 else { return nil }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("\\") { return nil }
+        let scalars = Array(trimmed.unicodeScalars)
+        if scalars.count >= 2 &&
+           ((scalars[0].value >= 65 && scalars[0].value <= 90) || (scalars[0].value >= 97 && scalars[0].value <= 122)) &&
+           scalars[1] == ":" {
+            return nil
+        }
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let rawSegs = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        guard !rawSegs.isEmpty, rawSegs.count <= 16 else { return nil }
+        var out: [String] = []
+        out.reserveCapacity(rawSegs.count)
+        for seg in rawSegs {
+            let s = String(seg)
+            if s.isEmpty || s == "." || s == ".." { return nil }
+            guard let clean = sanitizeTransferFilename(s) else { return nil }
+            out.append(clean)
+        }
+        return out
+    }
+
+    private static func ensureSafeSubdirectory(baseDir: URL, segments: [String]) -> URL? {
+        let fm = FileManager.default
+        var cur = baseDir
+        for seg in segments {
+            cur = cur.appendingPathComponent(seg, isDirectory: true)
+            var st = stat()
+            if lstat(cur.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK || (st.st_mode & S_IFMT) != S_IFDIR {
+                    return nil
+                }
+            } else {
+                do {
+                    try fm.createDirectory(at: cur, withIntermediateDirectories: false)
+                } catch {
+                    if lstat(cur.path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR {
+                        return nil
+                    }
+                }
+            }
+        }
+        return cur
+    }
+
+    private struct PullTransferEntry {
+        let localURL: URL
+        let relPath: String
+        let isDir: Bool
+    }
+
+    private static func collectPullEntries(from urls: [URL], maxEntries: Int = 2000, maxDepth: Int = 16) -> [PullTransferEntry] {
+        let fm = FileManager.default
+        var entries: [PullTransferEntry] = []
+
+        func walkDir(dirURL: URL, relPrefix: String, depth: Int) {
+            if entries.count >= maxEntries || depth > maxDepth { return }
+            guard let children = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey],
+                options: []
+            ) else {
+                entries.append(PullTransferEntry(localURL: dirURL, relPath: relPrefix, isDir: true))
+                return
+            }
+            var addedChild = false
+            for child in children {
+                if entries.count >= maxEntries { break }
+                guard let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]),
+                      rv.isSymbolicLink != true else { continue }
+                let childRel = "\(relPrefix)/\(child.lastPathComponent)"
+                if childRel.utf8.count > 480 { continue }
+                if rv.isDirectory == true {
+                    addedChild = true
+                    walkDir(dirURL: child, relPrefix: childRel, depth: depth + 1)
+                } else if rv.isRegularFile == true {
+                    addedChild = true
+                    entries.append(PullTransferEntry(localURL: child, relPath: childRel, isDir: false))
+                }
+            }
+            if !addedChild && entries.count < maxEntries {
+                entries.append(PullTransferEntry(localURL: dirURL, relPath: relPrefix, isDir: true))
+            }
+        }
+
+        for url in urls {
+            if entries.count >= maxEntries { break }
+            guard let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]),
+                  rv.isSymbolicLink != true else { continue }
+            let base = url.lastPathComponent
+            guard !base.isEmpty, base.utf8.count <= 480 else { continue }
+            if rv.isDirectory == true {
+                walkDir(dirURL: url, relPrefix: base, depth: 1)
+            } else if rv.isRegularFile == true {
+                entries.append(PullTransferEntry(localURL: url, relPath: base, isDir: false))
+            }
+        }
+        return entries
+    }
+
     private func sendFileAck(transferId: UInt32, ok: Bool, savedPath: String, error: String) {
         let json = "{\"transferId\":\(transferId),\"ok\":\(ok ? "true" : "false"),\"savedPath\":\"\(MacLiveSession.jsonEscape(savedPath))\",\"error\":\"\(MacLiveSession.jsonEscape(error))\"}"
         if let data = json.data(using: .utf8) {
@@ -1597,7 +1699,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return nil
     }
 
-    private func selectedFinderRegularFiles() -> [URL] {
+    private func selectedFinderItems() -> [URL] {
         let query = { () -> [String] in
             let src = """
             tell application "Finder"
@@ -1621,12 +1723,14 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return raw.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
         let paths: [String] = Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
-        let fm = FileManager.default
         var out: [URL] = []
-        for p in paths.prefix(32) {
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: p, isDirectory: &isDir), !isDir.boolValue {
-                out.append(URL(fileURLWithPath: p, isDirectory: false))
+        for p in paths.prefix(64) {
+            var st = stat()
+            if lstat(p, &st) == 0 && (st.st_mode & S_IFMT) != S_IFLNK {
+                let kind = st.st_mode & S_IFMT
+                if kind == S_IFREG || kind == S_IFDIR {
+                    out.append(URL(fileURLWithPath: p, isDirectory: kind == S_IFDIR))
+                }
             }
         }
         return out
@@ -1641,10 +1745,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         fileOutQueue.async { [weak self] in
             usleep(35_000)
             guard let self = self, !self.isSessionClosed() else { return }
-            let files = self.selectedFinderRegularFiles()
-            if files.isEmpty {
+            let selected = self.selectedFinderItems()
+            let entries = MacLiveSession.collectPullEntries(from: selected)
+            if entries.isEmpty {
                 var emptyPkt = Data([0x05])
-                emptyPkt.append(contentsOf: "远端未选中可传输的文件".utf8)
+                emptyPkt.append(contentsOf: "远端未选中可传输的文件或文件夹".utf8)
                 _ = self.enqueueControlFrameBackpressured(frameType: 0x04, payload: emptyPkt)
                 return
             }
@@ -1653,16 +1758,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let chunkSize = 65_536
             let fm = FileManager.default
 
-            for url in files {
+            for entry in entries {
                 if self.isSessionClosed() { break }
-                guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-                      let szNum = attrs[.size] as? NSNumber else { continue }
-                let totalSize = szNum.uint64Value
-                guard totalSize <= maxTotalBytes,
-                      let sanitized = MacLiveSession.sanitizeTransferFilename(url.lastPathComponent),
-                      let nameData = sanitized.data(using: .utf8),
-                      let fh = try? FileHandle(forReadingFrom: url) else { continue }
-                defer { try? fh.close() }
+                guard let segs = MacLiveSession.sanitizeTransferRelPath(entry.relPath),
+                      let relData = segs.joined(separator: "/").data(using: .utf8),
+                      relData.count <= 480 else { continue }
 
                 self.fileTransferLock.lock()
                 let tid = self.nextHostTransferId
@@ -1670,13 +1770,31 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if self.nextHostTransferId == 0 { self.nextHostTransferId = 1 }
                 self.fileTransferLock.unlock()
 
-                var startPkt = Data(capacity: 13 + nameData.count)
+                if entry.isDir {
+                    var mkPkt = Data(capacity: 5 + relData.count)
+                    mkPkt.append(0x06)
+                    var tidLe = tid.littleEndian
+                    withUnsafeBytes(of: &tidLe) { mkPkt.append(contentsOf: $0) }
+                    mkPkt.append(relData)
+                    if !self.enqueueControlFrameBackpressured(frameType: 0x04, payload: mkPkt) { break }
+                    continue
+                }
+
+                let url = entry.localURL
+                guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                      let szNum = attrs[.size] as? NSNumber else { continue }
+                let totalSize = szNum.uint64Value
+                guard totalSize <= maxTotalBytes,
+                      let fh = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? fh.close() }
+
+                var startPkt = Data(capacity: 13 + relData.count)
                 startPkt.append(0x01)
                 var tidLe = tid.littleEndian
                 var totalLe = totalSize.littleEndian
                 withUnsafeBytes(of: &tidLe) { startPkt.append(contentsOf: $0) }
                 withUnsafeBytes(of: &totalLe) { startPkt.append(contentsOf: $0) }
-                startPkt.append(nameData)
+                startPkt.append(relData)
                 guard self.enqueueControlFrameBackpressured(frameType: 0x04, payload: startPkt) else { break }
 
                 var failed = false
@@ -1753,6 +1871,29 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private func handleIncomingFilePacket(subKind: UInt8, transferId: UInt32, payload: Data) {
         let maxTotalBytes: UInt64 = 4 * 1024 * 1024 * 1024
         switch subKind {
+        case 6: // FILE_MKDIR (empty directory marker)
+            guard !payload.isEmpty, payload.count <= 480,
+                  let rawRel = String(data: payload, encoding: .utf8),
+                  let segs = MacLiveSession.sanitizeTransferRelPath(rawRel) else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "invalid_dirname")
+                return
+            }
+            guard let baseDir = defaultFileDropDir(),
+                  MacLiveSession.ensureSafeSubdirectory(baseDir: baseDir, segments: segs) != nil else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "mkdir_failed")
+                return
+            }
+            let leaf = baseDir.lastPathComponent
+            let dirLabel: String
+            if leaf.caseInsensitiveCompare("Desktop") == .orderedSame || leaf.isEmpty {
+                dirLabel = "桌面"
+            } else if leaf.caseInsensitiveCompare("ZeroBound") == .orderedSame {
+                dirLabel = "下载/ZeroBound"
+            } else {
+                dirLabel = leaf
+            }
+            sendFileAck(transferId: transferId, ok: true, savedPath: "\(dirLabel)/\(segs.first ?? "")", error: "")
+
         case 1: // FILE_START
             cleanupActiveFileTransfer()
             guard payload.count >= 9, payload.count <= 512 else {
@@ -1765,12 +1906,18 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             guard let rawName = String(data: payload.subdata(in: 8..<payload.count), encoding: .utf8),
-                  let sanitized = MacLiveSession.sanitizeTransferFilename(rawName) else {
+                  let segs = MacLiveSession.sanitizeTransferRelPath(rawName),
+                  let sanitized = segs.last else {
                 sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "invalid_filename")
                 return
             }
-            guard let destDir = defaultFileDropDir() else {
+            guard let baseDir = defaultFileDropDir() else {
                 sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "dest_dir_unavailable")
+                return
+            }
+            let parentSegs = segs.count > 1 ? Array(segs.dropLast()) : []
+            guard let destDir = MacLiveSession.ensureSafeSubdirectory(baseDir: baseDir, segments: parentSegs) else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "mkdir_failed")
                 return
             }
             let tmpName = ".zb_\(getpid())_\(transferId)_\(Int(Date().timeIntervalSince1970 * 1000)).zbpart"

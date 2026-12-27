@@ -564,7 +564,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       widget.controller.sendMouseButton(btn, false);
     }
     if (droppedOutside) {
-      widget.controller.pullRemoteSelectedFiles();
+      widget.controller.pullRemoteSelectedFiles(fromEdgeDrag: true);
     }
   }
 
@@ -846,7 +846,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               Icon(Icons.file_upload_outlined, color: Color(0xFF60A5FA), size: 22),
               SizedBox(width: 10),
               Text(
-                '松开鼠标即可将文件传输到远端桌面',
+                '松开鼠标即可将文件或文件夹传输到远端当前目录',
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 14,

@@ -2070,7 +2070,7 @@ class SessionController extends ChangeNotifier {
     }
   }
 
-  void pullRemoteSelectedFiles() {
+  void pullRemoteSelectedFiles({bool fromEdgeDrag = false}) {
     if (!isStreaming) return;
     final winV = _winNativeViewer;
     if (winV != null) {
@@ -2078,7 +2078,12 @@ class SessionController extends ChangeNotifier {
       return;
     }
     if (_nativeMacVideoActive) {
-      unawaited(_macVideoChannel.invokeMethod<void>('pullRemoteFiles'));
+      unawaited(
+        _macVideoChannel.invokeMethod<void>(
+          'pullRemoteFiles',
+          <String, Object>{'fromEdgeDrag': fromEdgeDrag},
+        ),
+      );
     }
   }
 

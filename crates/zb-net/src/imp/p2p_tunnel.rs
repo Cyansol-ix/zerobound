@@ -119,6 +119,10 @@ pub struct P2pSessionLaunchConfig {
     /// When `false` (default for Cloudflare signaling), never falls back to slow TCP/WSS relay;
     /// runs pure P2P waterfall and reports exact NAT/IPv6 diagnostics if unreachable.
     pub allow_relay: bool,
+    /// When `true` and local NAT is Cone (non-symmetric), returns the still-open warm UDP socket
+    /// back into `warm_sockets` under `prepared_handle` if a pure-P2P phase misses, preserving
+    /// all router NAT3 pinholes cumulatively across sequential phases (`256 -> 512 -> ... -> 2048`).
+    pub reuse_warm_on_fail: bool,
 }
 
 /// Live observable state for UI / FFI status polling.
@@ -419,13 +423,155 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
     mapped_fallback
 }
 
+#[cfg(target_os = "macos")]
+fn macos_find_ifindex_for_ip(target: IpAddr) -> Option<u32> {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+
+    #[repr(C)]
+    struct SockAddr {
+        sa_len: u8,
+        sa_family: u8,
+        sa_data: [u8; 14],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_len: u8,
+        sin_family: u8,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_len: u8,
+        sin6_family: u8,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *mut c_char,
+        ifa_flags: c_uint,
+        ifa_addr: *mut SockAddr,
+        ifa_netmask: *mut SockAddr,
+        ifa_dstaddr: *mut SockAddr,
+        ifa_data: *mut c_void,
+    }
+
+    unsafe extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> c_int;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+        fn if_nametoindex(ifname: *const c_char) -> c_uint;
+    }
+
+    const AF_INET: u8 = 2;
+    const AF_INET6: u8 = 30;
+
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    // SAFETY: Standard POSIX `getifaddrs` populates `head` and is always paired with `freeifaddrs`.
+    if unsafe { getifaddrs(&mut head) } != 0 || head.is_null() {
+        return None;
+    }
+
+    let mut found: Option<u32> = None;
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid linked-list node allocated by `getifaddrs` until `freeifaddrs`.
+        let node = unsafe { &*cur };
+        if !node.ifa_addr.is_null() && !node.ifa_name.is_null() {
+            // SAFETY: `node.ifa_addr` is non-null and holds at least `SockAddr` header bytes.
+            let sa_hdr = unsafe { std::ptr::read_unaligned(node.ifa_addr) };
+            let sa_len = usize::from(sa_hdr.sa_len);
+            let matched = match (target, sa_hdr.sa_family) {
+                (IpAddr::V4(v4), AF_INET) if sa_len >= std::mem::size_of::<SockAddrIn>() => {
+                    // SAFETY: `family == AF_INET` and `sa_len >= size_of::<SockAddrIn>()` allow unaligned read.
+                    let sa = unsafe { std::ptr::read_unaligned(node.ifa_addr.cast::<SockAddrIn>()) };
+                    Ipv4Addr::from(u32::from_be(sa.sin_addr)) == v4
+                }
+                (IpAddr::V6(v6), AF_INET6) if sa_len >= std::mem::size_of::<SockAddrIn6>() => {
+                    // SAFETY: `family == AF_INET6` and `sa_len >= size_of::<SockAddrIn6>()` allow unaligned read.
+                    let sa = unsafe { std::ptr::read_unaligned(node.ifa_addr.cast::<SockAddrIn6>()) };
+                    Ipv6Addr::from(sa.sin6_addr) == v6
+                }
+                _ => false,
+            };
+            if matched {
+                // SAFETY: `node.ifa_name` is a valid NUL-terminated C string from `getifaddrs`.
+                let idx = unsafe { if_nametoindex(node.ifa_name) };
+                if idx != 0 {
+                    found = Some(idx);
+                    break;
+                }
+            }
+        }
+        cur = node.ifa_next;
+    }
+    // SAFETY: Releases the linked list allocated by `getifaddrs`.
+    unsafe { freeifaddrs(head) };
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn windows_disable_udp_connreset(std_sock: &std::net::UdpSocket) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *mut c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *mut c_void,
+        ) -> i32;
+    }
+    let mut enable: u32 = 0; // FALSE: suppress ICMP Port Unreachable WSAECONNRESET
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: Valid Winsock2 handle and properly sized 4-byte BOOL input buffer.
+    unsafe {
+        let _ = WSAIoctl(
+            std_sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&mut enable as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
 fn bind_tuned_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
     let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    #[cfg(target_os = "macos")]
+    if !bind_ip.is_unspecified() && !bind_ip.is_loopback() {
+        if let Some(if_idx) = macos_find_ifindex_for_ip(IpAddr::V4(bind_ip)) {
+            // Pin outbound/inbound packets directly onto the physical NIC (`IP_BOUND_IF`),
+            // bypassing Clash / Mihomo / sing-box `utun` default routes at the macOS kernel level!
+            let _ = sock.bind_device_by_index_v4(std::num::NonZeroU32::new(if_idx));
+        }
+    }
     sock.bind(&SocketAddr::new(IpAddr::V4(bind_ip), port).into())?;
     let std_sock: std::net::UdpSocket = sock.into();
+    #[cfg(target_os = "windows")]
+    windows_disable_udp_connreset(&std_sock);
     std_sock.set_nonblocking(true)?;
     Ok(std_sock)
 }
@@ -440,6 +586,12 @@ fn bind_tuned_udp_v6_ip(bind_ip: Ipv6Addr, port: u16) -> std::io::Result<std::ne
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
     let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    #[cfg(target_os = "macos")]
+    if !bind_ip.is_unspecified() && !bind_ip.is_loopback() {
+        if let Some(if_idx) = macos_find_ifindex_for_ip(IpAddr::V6(bind_ip)) {
+            let _ = sock.bind_device_by_index_v6(std::num::NonZeroU32::new(if_idx));
+        }
+    }
     sock.bind(&SocketAddr::new(IpAddr::V6(bind_ip), port).into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     std_sock.set_nonblocking(true)?;
@@ -966,10 +1118,10 @@ fn build_asymmetric_target_ports(
             }
         }
     } else if phase_idx == 0 {
-        // Random / multi-core CGNAT: seed 16 ports around top 2 STUN blocks on phase 0 and
-        // devote 240 ports (full 256 on phases 1..=7) to the optimal coprime stride sweep.
+        // Random / multi-core CGNAT: seed 12 contiguous +1 ports around top 2 STUN blocks on phase 0
+        // (24 ports) and devote 232 ports (full 256 on phases 1..=7) to the zero-anchored coprime sweep.
         for &base in peer_stun_ports.iter().take(2) {
-            for off in 1..=8u16 {
+            for off in 1..=12u16 {
                 if let Some(p) = base.checked_add(off) {
                     push_unique(&mut out, &mut seen, max_ports, p);
                 }
@@ -981,10 +1133,11 @@ fn build_asymmetric_target_ports(
     let span = (65535usize - 1024usize) + 1; // 64512 ports
     if let Some(raw_stride) = span.checked_div(remaining) {
         let stride = raw_stride.max(1);
-        // Scale the proven 110/252 (~0.4365) coprime step to any stride cleanly.
+        // Zero-anchored coprime step (`110/252` ~ 0.4365): MUST NOT depend on per-phase changing
+        // `peer_stun_ports` so phases 0..=7 stay strictly pairwise disjoint and build up a dense
+        // cumulative 2048-pinhole grid (effective stride 31.5) across the full ephemeral port span!
         let step = ((stride * 110) / 252).max(1);
-        let base_jitter = (peer_stun_ports.first().copied().unwrap_or(0) as usize) % stride;
-        let phase = (base_jitter + phase_idx * step) % stride;
+        let phase = (phase_idx * step) % stride;
         for k in 0..remaining {
             let mut candidate = 1024 + ((phase + k * stride) % span);
             let mut tries = 0usize;
@@ -1347,6 +1500,7 @@ enum PunchHit {
     },
     NeedRelay {
         v4_socket: Arc<UdpSocket>,
+        v6_socket: Option<Arc<UdpSocket>>,
         rx_any: u32,
         rx_valid: u32,
     },
@@ -1385,6 +1539,7 @@ async fn execute_p2p_waterfall(
     bind_v4_ip: Option<Ipv4Addr>,
     local_nat: NatBehaviorType,
     cfg: &P2pSessionLaunchConfig,
+    shutdown_rx: &watch::Receiver<bool>,
 ) -> PunchHit {
     let v4 = match UdpSocket::from_std(v4_std) {
         Ok(s) => Arc::new(s),
@@ -1392,6 +1547,7 @@ async fn execute_p2p_waterfall(
             let fallback = UdpSocket::bind("0.0.0.0:0").await.expect("fallback udp bind");
             return PunchHit::NeedRelay {
                 v4_socket: Arc::new(fallback),
+                v6_socket: None,
                 rx_any: 0,
                 rx_valid: 0,
             };
@@ -1467,7 +1623,7 @@ async fn execute_p2p_waterfall(
     let mut ack_received_from: Option<(Arc<UdpSocket>, SocketAddr, u8, u32)> = None;
     let mut peer_probed_from: Option<(Arc<UdpSocket>, SocketAddr, u8)> = None;
 
-    while Instant::now() < total_deadline {
+    while Instant::now() < total_deadline && !*shutdown_rx.borrow() {
         let send_ts_us32 = (unix_now_ms().saturating_mul(1000)) as u32;
 
         // Fire Tier 0 (LAN), Tier 2 (PortMap), Tier 3 (STUN Cone) on warm IPv4 socket
@@ -1503,17 +1659,17 @@ async fn execute_p2p_waterfall(
         }
 
         // Trigger Tier 4 Symmetric NAT punch with tight staggered asymmetric phase:
-        // - Cone side (`!local_is_symmetric && peer_is_symmetric`) fires EARLY at `20ms` (paced
-        //   16 pkts/1ms -> all 256 NAT3 pinholes open by `36ms`!) so pinholes are ALREADY OPEN
-        //   before Symmetric's first packet arrives.
-        // - Symmetric side (`local_is_symmetric && !peer_is_symmetric`) fires Wave 1 at `85ms`
-        //   and Wave 2/3 every `155ms` strictly within < 25 KB & <= 1.2s!
+        // - Cone side (`!local_is_symmetric && peer_is_symmetric`) fires IMMEDIATELY at `0ms`
+        //   (paced 16 pkts/1ms -> all 256 NAT3 pinholes open by `16ms`!) so pinholes are 100%
+        //   open BEFORE Symmetric's first packet arrives.
+        // - Symmetric side (`local_is_symmetric && !peer_is_symmetric`) fires Wave 1 at `65ms`
+        //   and Wave 2/3 every `150ms` strictly within < 25 KB & <= 1.2s!
         let sym_trigger_ms = if !local_is_symmetric && peer_is_symmetric {
-            20
+            0
         } else if local_is_symmetric && !peer_is_symmetric {
-            85
+            65
         } else {
-            70
+            55
         };
         let est_wire_len = PUNCH_WIRE_BYTES + 28; // IP+UDP overhead
 
@@ -1547,14 +1703,11 @@ async fn execute_p2p_waterfall(
                         same_ip
                     }
                 };
-                let sym_bind_addr = SocketAddr::new(
-                    IpAddr::V4(bind_v4_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)),
-                    0,
-                );
+                let sym_bind_ip = bind_v4_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
 
                 if !local_is_symmetric && peer_is_symmetric {
                     // Asymmetric NAT3(Cone) -> NAT4(Symmetric): gently pace 256 pinholes in
-                    // 16-packet micro-bursts (~32ms total) FROM warm `v4` socket FIRST so home
+                    // 16-packet micro-bursts (~16ms total) FROM warm `v4` socket FIRST so home
                     // router conntrack / anti-flood limiters never drop the burst.
                     let target_ports = build_asymmetric_target_ports(
                         &peer_stun_ports,
@@ -1586,11 +1739,14 @@ async fn execute_p2p_waterfall(
                     }
                 } else if local_is_symmetric && !peer_is_symmetric {
                     // Asymmetric NAT4(Symmetric) -> NAT3(Cone): bind up to 63 extra physical-NIC
-                    // sockets (64 total) and fire Wave 1 directly at Cone's exact `base_addr`.
+                    // sockets (with `IP_BOUND_IF` on macOS / `SIO_UDP_CONNRESET` disabled on Win!)
+                    // and fire Wave 1 directly at Cone's exact `base_addr`.
                     sym_cone_target = Some(base_addr);
                     for _ in 0..(MAX_SYMMETRIC_SOCKETS - 1) {
-                        if let Ok(s) = UdpSocket::bind(sym_bind_addr).await {
-                            sym_sockets.push(Arc::new(s));
+                        if let Ok(std_s) = bind_tuned_udp_v4_ip(sym_bind_ip, 0) {
+                            if let Ok(s) = UdpSocket::from_std(std_s) {
+                                sym_sockets.push(Arc::new(s));
+                            }
                         }
                     }
                     for (idx, sock) in sym_sockets.iter().enumerate() {
@@ -1625,8 +1781,10 @@ async fn execute_p2p_waterfall(
                     );
                     let extra_count = (MAX_SYMMETRIC_SOCKETS - 1).min(target_ports.len());
                     for _ in 0..extra_count {
-                        if let Ok(s) = UdpSocket::bind(sym_bind_addr).await {
-                            sym_sockets.push(Arc::new(s));
+                        if let Ok(std_s) = bind_tuned_udp_v4_ip(sym_bind_ip, 0) {
+                            if let Ok(s) = UdpSocket::from_std(std_s) {
+                                sym_sockets.push(Arc::new(s));
+                            }
                         }
                     }
                     for (i, &port) in target_ports.iter().enumerate() {
@@ -1702,7 +1860,7 @@ async fn execute_p2p_waterfall(
         // Drain each socket in a bounded inner loop ignoring Windows WSAECONNRESET (ICMP Port
         // Unreachable from missed Tier 4 probes) so stale ICMP errors never stall packet intake.
         let round_end = (Instant::now() + Duration::from_millis(40)).min(total_deadline);
-        while Instant::now() < round_end {
+        while Instant::now() < round_end && !*shutdown_rx.borrow() {
             let mut got_any = false;
 
             for _ in 0..64 {
@@ -1897,6 +2055,7 @@ async fn execute_p2p_waterfall(
 
     PunchHit::NeedRelay {
         v4_socket: v4,
+        v6_socket: v6,
         rx_any: rx_any_datagrams,
         rx_valid: rx_valid_probes,
     }
@@ -2552,12 +2711,29 @@ pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16),
     let reg = registry();
 
     let (v4_std, v6_std, bind_v4_ip, local_nat) = {
-        let mut map = reg
-            .warm_sockets
-            .lock()
-            .map_err(|_| "warm socket lock poisoned".to_owned())?;
-        if let Some(entry) = map.remove(&cfg.prepared_handle) {
-            (entry.v4_socket, entry.v6_socket, entry.bind_v4_ip, entry.nat_type)
+        let mut taken = None;
+        let max_wait_iters = if cfg.reuse_warm_on_fail && cfg.prepared_handle != 0 {
+            15
+        } else {
+            1
+        };
+        for attempt in 0..max_wait_iters {
+            {
+                let mut map = reg
+                    .warm_sockets
+                    .lock()
+                    .map_err(|_| "warm socket lock poisoned".to_owned())?;
+                if let Some(entry) = map.remove(&cfg.prepared_handle) {
+                    taken = Some((entry.v4_socket, entry.v6_socket, entry.bind_v4_ip, entry.nat_type));
+                    break;
+                }
+            }
+            if attempt + 1 < max_wait_iters {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if let Some(found) = taken {
+            found
         } else {
             (
                 bind_tuned_udp_v4(0).map_err(|e| format!("udp fallback bind: {e}"))?,
@@ -2630,7 +2806,15 @@ pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16),
     let upgraded_bg = Arc::clone(&upgraded_to_p2p);
 
     reg.runtime.spawn(async move {
-        let hit = execute_p2p_waterfall(v4_std, v6_std, bind_v4_ip, local_nat, &cfg).await;
+        let hit = execute_p2p_waterfall(
+            v4_std,
+            v6_std,
+            bind_v4_ip,
+            local_nat,
+            &cfg,
+            &shutdown_rx,
+        )
+        .await;
 
         let (mut transport, upgrade_udp) = match hit {
             PunchHit::Direct {
@@ -2653,12 +2837,45 @@ pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16),
             }
             PunchHit::NeedRelay {
                 v4_socket,
+                v6_socket,
                 rx_any,
                 rx_valid,
             } => {
                 if !cfg.allow_relay {
                     drop(relay_listener);
-                    drop(v4_socket);
+                    let local_is_cone = !matches!(
+                        local_nat,
+                        NatBehaviorType::SymmetricLinearDeltaNat4
+                            | NatBehaviorType::SymmetricRandomNat4
+                            | NatBehaviorType::Unknown
+                    );
+                    // Preserve Cone NAT3 router pinholes cumulatively across sequential retry
+                    // phases (`256 -> 512 -> ... -> 2048` simultaneous open pinholes!) by returning
+                    // the live warm socket back under `cfg.prepared_handle` BEFORE marking failed!
+                    if cfg.reuse_warm_on_fail && local_is_cone && cfg.prepared_handle != 0 {
+                        if let Some(std_v4) =
+                            Arc::try_unwrap(v4_socket).ok().and_then(|s| s.into_std().ok())
+                        {
+                            let std_v6 = v6_socket.and_then(|s| {
+                                Arc::try_unwrap(s).ok().and_then(|u| u.into_std().ok())
+                            });
+                            if let Ok(mut map) = registry().warm_sockets.lock() {
+                                map.insert(
+                                    cfg.prepared_handle,
+                                    WarmSocketEntry {
+                                        v4_socket: std_v4,
+                                        v6_socket: std_v6,
+                                        bind_v4_ip,
+                                        nat_type: local_nat,
+                                        created_at: Instant::now(),
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        drop(v4_socket);
+                        drop(v6_socket);
+                    }
                     let peer_has_ipv6 = cfg.peer_candidates.iter().any(|c| c.addr.is_ipv6());
                     let diag = format!(
                         "P2P 直连打洞失败（本机: {} / IPv6:{}，对方: {} / IPv6:{}，探针收包:{}/{}，相位:{}；已禁用高延迟 Cloudflare 中继）。建议确认两端已开启公网 IPv6，或在路由器启用 UPnP/锥形 NAT。",
@@ -3003,6 +3220,7 @@ pub fn start_p2p_session_from_json(raw_json: &str) -> String {
     let peer_nat_delta = json_extract_i64(raw_json, "peerNatPortDelta").unwrap_or(0) as i16;
     let punch_phase = json_extract_i64(raw_json, "punchPhase").unwrap_or(0).clamp(0, 7) as u8;
     let allow_relay = json_extract_bool(raw_json, "allowRelay").unwrap_or(false);
+    let reuse_warm_on_fail = json_extract_bool(raw_json, "reuseWarmOnFail").unwrap_or(false);
 
     let Some(punch_key_vec) = json_extract_str(raw_json, "punchKeyHex").and_then(|s| hex_to_bytes(&s))
     else {
@@ -3046,6 +3264,7 @@ pub fn start_p2p_session_from_json(raw_json: &str) -> String {
         peer_candidates: json_extract_candidates(raw_json),
         host_target_port,
         allow_relay,
+        reuse_warm_on_fail,
     };
 
     match start_p2p_session(cfg) {
@@ -3152,6 +3371,7 @@ mod tests {
                 }],
                 host_target_port: mock_host_port,
                 allow_relay: false,
+                reuse_warm_on_fail: false,
             };
             let client_cfg = P2pSessionLaunchConfig {
                 prepared_handle: 0,
@@ -3174,22 +3394,26 @@ mod tests {
                 }],
                 host_target_port: 0,
                 allow_relay: false,
+                reuse_warm_on_fail: false,
             };
 
+            let (_sd_tx, sd_rx) = watch::channel(false);
             let (h_hit, c_hit) = tokio::join!(
                 execute_p2p_waterfall(
                     host_udp,
                     None,
                     None,
                     NatBehaviorType::PortRestrictedNat3,
-                    &host_cfg
+                    &host_cfg,
+                    &sd_rx
                 ),
                 execute_p2p_waterfall(
                     client_udp,
                     None,
                     None,
                     NatBehaviorType::PortRestrictedNat3,
-                    &client_cfg
+                    &client_cfg,
+                    &sd_rx
                 ),
             );
 
@@ -3472,10 +3696,12 @@ mod tests {
         assert!(uniq.contains(&58430));
         assert!(uniq.contains(&58440));
 
-        // Random NAT4 phases 1..=7 must produce pairwise disjoint full-span sweeps
+        // Random NAT4 phases 1..=7 must produce pairwise disjoint full-span sweeps even when
+        // peer's STUN port changes randomly between rounds (zero-anchored coprime grid!)
         let phase_sets: Vec<HashSet<u16>> = (1..=7u8)
             .map(|ph| {
-                build_asymmetric_target_ports(&[36848], 0, ph, 256)
+                let varying_stun = 10000u16.wrapping_add(u16::from(ph) * 4321);
+                build_asymmetric_target_ports(&[varying_stun], 0, ph, 256)
                     .into_iter()
                     .collect()
             })
@@ -3516,5 +3742,56 @@ mod tests {
         assert!(parse_private_lan_http_url("http://1.1.1.1:80/").is_none());
         assert!(parse_private_lan_http_url("http://evil.example/rootDesc.xml").is_none());
         assert!(has_invalid_http_token_bytes("urn:bad\"\r\n", true));
+    }
+
+    #[test]
+    fn reuse_warm_on_fail_returns_cone_socket_with_same_local_port() {
+        let reg = registry();
+        let handle = reg.next_handle.fetch_add(1, Ordering::Relaxed);
+        let std_sock = bind_tuned_udp_v4(0).unwrap();
+        let orig_port = std_sock.local_addr().unwrap().port();
+        reg.warm_sockets.lock().unwrap().insert(
+            handle,
+            WarmSocketEntry {
+                v4_socket: std_sock,
+                v6_socket: None,
+                bind_v4_ip: None,
+                nat_type: NatBehaviorType::PortRestrictedNat3,
+                created_at: Instant::now(),
+            },
+        );
+
+        let peer_kp = LocalDeviceKeypair::generate();
+        let cfg = P2pSessionLaunchConfig {
+            prepared_handle: handle,
+            is_host: true,
+            session_id: 909,
+            session_token: 910,
+            punch_key: [0x5A; 32],
+            punch_start_unix_ms: 0,
+            server_unix_ms: 0,
+            punch_delay_ms: Some(0),
+            peer_x25519_pub: peer_kp.x25519_public_bytes(),
+            peer_ed25519_pub: peer_kp.ed25519_public_bytes(),
+            peer_nat_type: NatBehaviorType::SymmetricRandomNat4,
+            peer_nat_delta: 0,
+            punch_phase: 1,
+            peer_candidates: Vec::new(),
+            host_target_port: 47990,
+            allow_relay: false,
+            reuse_warm_on_fail: true,
+        };
+        let (sid, _, _) = start_p2p_session(cfg).unwrap();
+        // Immediately stop punching session; warm Cone socket must return under same handle
+        stop_p2p_session(sid);
+        let mut returned_port = None;
+        for _ in 0..40 {
+            if let Some(entry) = reg.warm_sockets.lock().unwrap().remove(&handle) {
+                returned_port = Some(entry.v4_socket.local_addr().unwrap().port());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(returned_port, Some(orig_port));
     }
 }

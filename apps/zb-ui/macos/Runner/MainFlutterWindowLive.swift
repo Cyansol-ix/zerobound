@@ -493,7 +493,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             result(nil)
 
         case "pullRemoteFiles":
-            liveClient?.pullRemoteFiles()
+            let args = call.arguments as? [String: Any]
+            let fromEdgeDrag = (args?["fromEdgeDrag"] as? Bool) ?? false
+            liveClient?.pullRemoteFiles(fromEdgeDrag: fromEdgeDrag)
             result(nil)
 
         case "setFillViewport":
@@ -858,34 +860,103 @@ private final class ZBMacLiveClient {
         }
     }
 
-    /// Streams one or more local files to the remote host over `0x04` (64 KiB paced chunks)
-    /// without ever starving real-time `0x03` input packets on `sendQueue`.
+    private struct UploadTransferEntry {
+        let localURL: URL
+        let relPath: String
+        let isDir: Bool
+    }
+
+    private static func collectUploadEntries(from urls: [URL], maxEntries: Int = 2000, maxDepth: Int = 16) -> [UploadTransferEntry] {
+        let fm = FileManager.default
+        var entries: [UploadTransferEntry] = []
+
+        func walkDir(dirURL: URL, relPrefix: String, depth: Int) {
+            if entries.count >= maxEntries || depth > maxDepth { return }
+            guard let children = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey],
+                options: []
+            ) else {
+                entries.append(UploadTransferEntry(localURL: dirURL, relPath: relPrefix, isDir: true))
+                return
+            }
+            var addedChild = false
+            for child in children {
+                if entries.count >= maxEntries { break }
+                guard let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]),
+                      rv.isSymbolicLink != true else { continue }
+                let childRel = "\(relPrefix)/\(child.lastPathComponent)"
+                if childRel.utf8.count > 480 { continue }
+                if rv.isDirectory == true {
+                    addedChild = true
+                    walkDir(dirURL: child, relPrefix: childRel, depth: depth + 1)
+                } else if rv.isRegularFile == true {
+                    addedChild = true
+                    entries.append(UploadTransferEntry(localURL: child, relPath: childRel, isDir: false))
+                }
+            }
+            if !addedChild && entries.count < maxEntries {
+                entries.append(UploadTransferEntry(localURL: dirURL, relPath: relPrefix, isDir: true))
+            }
+        }
+
+        for url in urls {
+            if entries.count >= maxEntries { break }
+            guard let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]),
+                  rv.isSymbolicLink != true else { continue }
+            let baseName = url.lastPathComponent
+            guard !baseName.isEmpty, baseName.utf8.count <= 480 else { continue }
+            if rv.isDirectory == true {
+                walkDir(dirURL: url, relPrefix: baseName, depth: 1)
+            } else if rv.isRegularFile == true {
+                entries.append(UploadTransferEntry(localURL: url, relPath: baseName, isDir: false))
+            }
+        }
+        return entries
+    }
+
+    /// Streams one or more local files or folders recursively to the remote host over `0x04`
+    /// (64 KiB paced chunks) without ever starving real-time `0x03` input packets on `sendQueue`.
     func sendFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         fileSendQueue.async { [weak self] in
             guard let self = self else { return }
             let maxFileSize: Int64 = 4 * 1024 * 1024 * 1024
             let chunkSize = 65_536
+            let fm = FileManager.default
+            let entries = ZBMacLiveClient.collectUploadEntries(from: urls)
+            guard !entries.isEmpty else { return }
 
-            for url in urls {
+            for entry in entries {
                 if self.isStopped() { break }
-                let fm = FileManager.default
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-                let fileName = url.lastPathComponent
-                if isDir.boolValue {
+                let url = entry.localURL
+                let fileName = entry.relPath
+                guard let nameData = fileName.data(using: .utf8), !nameData.isEmpty, nameData.count <= 480 else {
                     self.onFileTransfer([
                         "transferId": 0,
                         "name": fileName,
                         "totalBytes": 0,
                         "sentBytes": 0,
+                        "isUpload": true,
                         "completed": true,
                         "ok": false,
                         "savedPath": "",
-                        "error": "暂不支持直接拖拽文件夹，请拖入文件",
+                        "error": "文件名无效或过长",
                     ])
                     continue
                 }
+
+                if entry.isDir {
+                    self.stateLock.lock()
+                    let tid = self.nextTransferId
+                    self.nextTransferId &+= 1
+                    if self.nextTransferId == 0 { self.nextTransferId = 1 }
+                    self.transferMetaById[tid] = (fileName, 0)
+                    self.stateLock.unlock()
+                    _ = self.sendFileFrameSync(subKind: 6, transferId: tid, payload: nameData)
+                    continue
+                }
+
                 guard let attrs = try? fm.attributesOfItem(atPath: url.path),
                       let rawSize = attrs[.size] as? NSNumber else { continue }
                 let totalSize = rawSize.int64Value
@@ -895,23 +966,11 @@ private final class ZBMacLiveClient {
                         "name": fileName,
                         "totalBytes": totalSize,
                         "sentBytes": 0,
+                        "isUpload": true,
                         "completed": true,
                         "ok": false,
                         "savedPath": "",
                         "error": "单个文件大小不能超过 4 GB",
-                    ])
-                    continue
-                }
-                guard let nameData = fileName.data(using: .utf8), !nameData.isEmpty, nameData.count <= 480 else {
-                    self.onFileTransfer([
-                        "transferId": 0,
-                        "name": fileName,
-                        "totalBytes": totalSize,
-                        "sentBytes": 0,
-                        "completed": true,
-                        "ok": false,
-                        "savedPath": "",
-                        "error": "文件名无效或过长",
                     ])
                     continue
                 }
@@ -1011,9 +1070,10 @@ private final class ZBMacLiveClient {
         }
     }
 
-    func pullRemoteFiles() {
-        // Resolve local save destination: open Finder window path if available, else Desktop -> Downloads/ZeroBound
-        let localDir = resolveLocalPullDirectory()
+    func pullRemoteFiles(fromEdgeDrag: Bool = false) {
+        // Resolve local save destination: exact Finder window under drop cursor (when dragged out)
+        // or frontmost open Finder window (from Control Center), falling back to Desktop.
+        let localDir = resolveLocalPullDirectory(fromEdgeDrag: fromEdgeDrag)
         stateLock.lock()
         pullDestDir = localDir
         stateLock.unlock()
@@ -1022,20 +1082,72 @@ private final class ZBMacLiveClient {
         }
     }
 
-    private func resolveLocalPullDirectory() -> URL? {
+    private func resolveLocalPullDirectory(fromEdgeDrag: Bool) -> URL? {
         let fm = FileManager.default
+        let ownPid = getpid()
+
         let finderPath: String? = {
-            let src = """
-            tell application "Finder"
-                if (count of Finder windows) > 0 then
-                    if collapsed of front Finder window is false then
-                        return POSIX path of (target of front Finder window as alias)
-                    end if
-                end if
-            end tell
-            return ""
-            """
             let query = { () -> String? in
+                // When dragged out past Viewer window edge, hit-test which window sits under the
+                // mouse release point: if dropped directly on Desktop -> save to Desktop; if
+                // dropped onto a Finder window -> match THAT Finder window's folder path!
+                var matchedFinderTitle: String?
+                var hitFinderWindow = false
+                if fromEdgeDrag {
+                    let cocoaPt = NSEvent.mouseLocation
+                    let primaryH = NSScreen.screens.first?.frame.height ?? 0
+                    let cgPt = CGPoint(x: cocoaPt.x, y: primaryH - cocoaPt.y)
+                    if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+                        for info in list {
+                            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+                            if layer != 0 { continue }
+                            let pid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
+                            if pid == ownPid { continue }
+                            guard let bDict = info[kCGWindowBounds as String] as? [String: Any],
+                                  let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary),
+                                  rect.contains(cgPt) else { continue }
+                            let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+                            if owner == "Finder" {
+                                hitFinderWindow = true
+                                matchedFinderTitle = (info[kCGWindowName as String] as? String) ?? ""
+                            }
+                            break
+                        }
+                        if !hitFinderWindow {
+                            // Released on Desktop or non-Finder window -> save cleanly to Desktop
+                            return nil
+                        }
+                    }
+                }
+
+                let sanitizedTitle = (matchedFinderTitle ?? "").unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+                let targetTitleEsc = String(String.UnicodeScalarView(sanitizedTitle))
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                let src = """
+                tell application "Finder"
+                    if (count of Finder windows) > 0 then
+                        set targetTitle to "\(targetTitleEsc)"
+                        if targetTitle is not "" then
+                            repeat with w in Finder windows
+                                try
+                                    if (collapsed of w is false) and ((name of w as text) is targetTitle) then
+                                        return POSIX path of (target of w as alias)
+                                    end if
+                                end try
+                            end repeat
+                        end if
+                        repeat with w in Finder windows
+                            try
+                                if collapsed of w is false then
+                                    return POSIX path of (target of w as alias)
+                                end if
+                            end try
+                        end repeat
+                    end if
+                end tell
+                return ""
+                """
                 guard let script = NSAppleScript(source: src) else { return nil }
                 var err: NSDictionary?
                 let res = script.executeAndReturnError(&err)
@@ -1065,18 +1177,16 @@ private final class ZBMacLiveClient {
         return nil
     }
 
-    private static func sanitizeDownloadFilename(_ raw: String) -> String? {
+    private static func sanitizeDownloadSegment(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.utf8.count <= 512 else { return nil }
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("\\") { return nil }
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 255 else { return nil }
+        if trimmed == "." || trimmed == ".." { return nil }
         let scalars = Array(trimmed.unicodeScalars)
         if scalars.count >= 2 &&
            ((scalars[0].value >= 65 && scalars[0].value <= 90) || (scalars[0].value >= 97 && scalars[0].value <= 122)) &&
            scalars[1] == ":" {
             return nil
         }
-        if trimmed.contains("/") || trimmed.contains("\\") { return nil }
-        if trimmed == "." || trimmed == ".." { return nil }
         let illegal: Set<Character> = ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"]
         var cleaned = ""
         cleaned.reserveCapacity(trimmed.count)
@@ -1105,6 +1215,53 @@ private final class ZBMacLiveClient {
         while finalName.hasSuffix(".") || finalName.hasSuffix(" ") { finalName.removeLast() }
         guard !finalName.isEmpty, finalName != ".", finalName != ".." else { return nil }
         return finalName
+    }
+
+    private static func sanitizeDownloadRelPath(_ raw: String) -> [String]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 480 else { return nil }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("\\") { return nil }
+        let scalars = Array(trimmed.unicodeScalars)
+        if scalars.count >= 2 &&
+           ((scalars[0].value >= 65 && scalars[0].value <= 90) || (scalars[0].value >= 97 && scalars[0].value <= 122)) &&
+           scalars[1] == ":" {
+            return nil
+        }
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let rawSegs = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        guard !rawSegs.isEmpty, rawSegs.count <= 16 else { return nil }
+        var out: [String] = []
+        out.reserveCapacity(rawSegs.count)
+        for s in rawSegs {
+            let str = String(s)
+            if str.isEmpty || str == "." || str == ".." { return nil }
+            guard let clean = sanitizeDownloadSegment(str) else { return nil }
+            out.append(clean)
+        }
+        return out
+    }
+
+    private static func ensureSafeSubdirectory(baseDir: URL, segments: [String]) -> URL? {
+        let fm = FileManager.default
+        var cur = baseDir
+        for seg in segments {
+            cur = cur.appendingPathComponent(seg, isDirectory: true)
+            var st = stat()
+            if lstat(cur.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK || (st.st_mode & S_IFMT) != S_IFDIR {
+                    return nil
+                }
+            } else {
+                do {
+                    try fm.createDirectory(at: cur, withIntermediateDirectories: false)
+                } catch {
+                    if lstat(cur.path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR {
+                        return nil
+                    }
+                }
+            }
+        }
+        return cur
     }
 
     private func allocateUniqueLocalURL(dir: URL, sanitizedName: String) -> URL {
@@ -1156,17 +1313,47 @@ private final class ZBMacLiveClient {
         guard data.count >= 5 else { return }
         let tid = UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self) })
 
+        if tag == 6 {
+            // HOST_FILE_MKDIR: [0x06][tid:u32][utf8_relpath]
+            guard data.count >= 6, data.count <= 490,
+                  let rawRel = String(data: data.subdata(in: 5..<data.count), encoding: .utf8),
+                  let segs = ZBMacLiveClient.sanitizeDownloadRelPath(rawRel) else { return }
+            stateLock.lock()
+            let savedDir = pullDestDir
+            stateLock.unlock()
+            guard let baseDir = savedDir ?? resolveLocalPullDirectory(fromEdgeDrag: false),
+                  ZBMacLiveClient.ensureSafeSubdirectory(baseDir: baseDir, segments: segs) != nil else { return }
+            let leaf = baseDir.lastPathComponent
+            let dirLabel = (leaf.caseInsensitiveCompare("Desktop") == .orderedSame || leaf.isEmpty) ? "桌面" : leaf
+            onFileTransfer([
+                "transferId": Int(tid),
+                "name": segs.joined(separator: "/"),
+                "totalBytes": 0,
+                "sentBytes": 0,
+                "isUpload": false,
+                "completed": true,
+                "ok": true,
+                "savedPath": "\(dirLabel)/\(segs.first ?? "")",
+                "error": "",
+            ])
+            return
+        }
+
         if tag == 1 {
             cleanupActiveDownload()
             guard data.count >= 14, data.count <= 525 else { return }
             let totalSize = UInt64(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 5, as: UInt64.self) })
             guard totalSize <= maxTotalBytes,
                   let rawName = String(data: data.subdata(in: 13..<data.count), encoding: .utf8),
-                  let sanitized = ZBMacLiveClient.sanitizeDownloadFilename(rawName) else { return }
+                  let segs = ZBMacLiveClient.sanitizeDownloadRelPath(rawName),
+                  let fileLeaf = segs.last else { return }
+            let relDisplay = segs.joined(separator: "/")
             stateLock.lock()
             let savedDir = pullDestDir
             stateLock.unlock()
-            guard let destDir = savedDir ?? resolveLocalPullDirectory() else { return }
+            guard let baseDir = savedDir ?? resolveLocalPullDirectory(fromEdgeDrag: false) else { return }
+            let parentSegs = segs.count > 1 ? Array(segs.dropLast()) : []
+            guard let destDir = ZBMacLiveClient.ensureSafeSubdirectory(baseDir: baseDir, segments: parentSegs) else { return }
             let tmpName = ".zb_dl_\(getpid())_\(tid)_\(Int(Date().timeIntervalSince1970 * 1000)).zbpart"
             let tmpURL = destDir.appendingPathComponent(tmpName, isDirectory: false)
             let tmpFd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
@@ -1174,7 +1361,7 @@ private final class ZBMacLiveClient {
             let fh = FileHandle(fileDescriptor: tmpFd, closeOnDealloc: true)
             let dl = IncomingDownloadState(
                 transferId: tid,
-                sanitizedName: sanitized,
+                sanitizedName: fileLeaf,
                 destDir: destDir,
                 tmpURL: tmpURL,
                 totalSize: totalSize,
@@ -1187,7 +1374,7 @@ private final class ZBMacLiveClient {
             stateLock.unlock()
             onFileTransfer([
                 "transferId": Int(tid),
-                "name": sanitized,
+                "name": relDisplay,
                 "totalBytes": Int64(totalSize),
                 "sentBytes": 0,
                 "isUpload": false,

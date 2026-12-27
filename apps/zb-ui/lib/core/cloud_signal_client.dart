@@ -431,10 +431,16 @@ class CloudSignalClient extends ChangeNotifier {
   int _signalRttMs = 35;
   bool _disposed = false;
 
-  // Track active incoming Host P2P sessions & pending prepared sockets by sessionId
+  // Track active incoming Host P2P sessions, pending prepared sockets, & reusable Cone sockets
   final Map<int, P2pPreparedSocket> _hostPreparedBySession = <int, P2pPreparedSocket>{};
+  final Map<int, String> _hostPeerBySession = <int, String>{};
+  final Map<String, ({P2pPreparedSocket prep, int savedAtMs, int lastSessionId})> _hostReusableConeByPeer =
+      <String, ({P2pPreparedSocket prep, int savedAtMs, int lastSessionId})>{};
   final Map<int, int> _activeHostSessionHandles = <int, int>{};
   final Map<int, Timer> _activeHostPollTimers = <int, Timer>{};
+
+  static bool _isConeNatType(String natType) =>
+      !natType.contains('symmetric') && natType != 'unknown';
 
   CloudAccountStore get account => _account;
   bool get connected => _connected;
@@ -800,11 +806,53 @@ class CloudSignalClient extends ChangeNotifier {
     }
 
     final skipPortMap = msg['skipPortMap'] == true;
-    final prepareParams = await _buildPrepareSocketParamsJson(
-      stunCsv,
-      skipPortMap: skipPortMap,
-    );
-    final prepared = await P2pFfi.prepareSocketAsync(prepareParams);
+    final fromDeviceId = (msg['fromDeviceId'] as String?) ?? '';
+    P2pPreparedSocket? prepared;
+
+    // On sequential retry phases (`skipPortMap == true`), if this Host is behind Cone NAT (NAT1/2/3),
+    // reuse the EXACT SAME warm socket & external port from Phase 0 so ALL prior 256*phase router
+    // pinholes remain simultaneously open (cumulative 256 -> 512 -> ... -> 2048 pinholes, 0ms STUN)!
+    if (skipPortMap && fromDeviceId.isNotEmpty) {
+      final cached = _hostReusableConeByPeer[fromDeviceId];
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (cached != null) {
+        if (nowMs - cached.savedAtMs <= 18000 && _isConeNatType(cached.prep.natType)) {
+          final prevHandle = _activeHostSessionHandles.remove(cached.lastSessionId);
+          _activeHostPollTimers.remove(cached.lastSessionId)?.cancel();
+          var prevConsumedSocket = false;
+          if (prevHandle != null) {
+            final preStop = P2pFfi.pollStatus(prevHandle);
+            if (preStop.state == 'handshaking' || preStop.state == 'connected') {
+              prevConsumedSocket = true;
+            }
+            P2pFfi.stopSession(prevHandle);
+            if (!prevConsumedSocket) {
+              // Wait briefly (< 120ms) for the stopped punching task to return v4_socket to warm_sockets.
+              for (var w = 0; w < 12; w++) {
+                final st = P2pFfi.pollStatus(prevHandle);
+                if (!st.ok || st.state != 'punching') break;
+                await Future<void>.delayed(const Duration(milliseconds: 10));
+              }
+            }
+          }
+          if (!prevConsumedSocket) {
+            prepared = cached.prep;
+          } else {
+            _hostReusableConeByPeer.remove(fromDeviceId);
+          }
+        } else {
+          _hostReusableConeByPeer.remove(fromDeviceId);
+        }
+      }
+    }
+
+    if (prepared == null) {
+      final prepareParams = await _buildPrepareSocketParamsJson(
+        stunCsv,
+        skipPortMap: skipPortMap,
+      );
+      prepared = await P2pFfi.prepareSocketAsync(prepareParams);
+    }
     if (prepared == null) {
       ws.add(jsonEncode(<String, Object>{
         'type': 'punch_reject',
@@ -814,6 +862,18 @@ class CloudSignalClient extends ChangeNotifier {
       return;
     }
     _hostPreparedBySession[sessionId] = prepared;
+    if (fromDeviceId.isNotEmpty) {
+      _hostPeerBySession[sessionId] = fromDeviceId;
+      if (_isConeNatType(prepared.natType)) {
+        _hostReusableConeByPeer[fromDeviceId] = (
+          prep: prepared,
+          savedAtMs: DateTime.now().millisecondsSinceEpoch,
+          lastSessionId: sessionId,
+        );
+      } else {
+        _hostReusableConeByPeer.remove(fromDeviceId);
+      }
+    }
 
     try {
       ws.add(jsonEncode(<String, Object>{
@@ -835,8 +895,10 @@ class CloudSignalClient extends ChangeNotifier {
   Future<void> _handleHostPunchGo(Map<String, Object?> msg) async {
     final sessionId = (msg['sessionId'] as num?)?.toInt() ?? 0;
     final prepared = _hostPreparedBySession.remove(sessionId);
+    final peerDevId = _hostPeerBySession.remove(sessionId) ?? '';
     if (sessionId == 0 || prepared == null) return;
 
+    final punchPhase = (msg['punchPhase'] as num?)?.toInt() ?? 0;
     final started = P2pFfi.startSession(<String, Object?>{
       'preparedHandle': prepared.handle,
       'isHost': true,
@@ -846,7 +908,7 @@ class CloudSignalClient extends ChangeNotifier {
       'punchStartUnixMs': (msg['punchStartUnixMs'] as num?)?.toInt() ?? 0,
       'serverUnixMs': (msg['serverUnixMs'] as num?)?.toInt() ?? 0,
       'punchDelayMs': (msg['punchDelayMs'] as num?)?.toInt() ?? -1,
-      'punchPhase': (msg['punchPhase'] as num?)?.toInt() ?? 0,
+      'punchPhase': punchPhase,
       'peerX25519PubHex': (msg['peerX25519PubHex'] as String?) ?? '',
       'peerEd25519PubHex': (msg['peerEd25519PubHex'] as String?) ?? '',
       'peerNatType': (msg['peerNatType'] as String?) ?? 'unknown',
@@ -854,6 +916,7 @@ class CloudSignalClient extends ChangeNotifier {
       'peerCandidates': msg['peerCandidates'] ?? const <Object>[],
       'hostTargetPort': 47990,
       'allowRelay': false,
+      'reuseWarmOnFail': _isConeNatType(prepared.natType) && punchPhase < 7,
     });
     if (started == null) return;
 
@@ -865,6 +928,9 @@ class CloudSignalClient extends ChangeNotifier {
       const Duration(milliseconds: 150),
       (Timer timer) {
         final st = P2pFfi.pollStatus(handle);
+        if ((st.state == 'handshaking' || st.state == 'connected') && peerDevId.isNotEmpty) {
+          _hostReusableConeByPeer.remove(peerDevId);
+        }
         if (!st.ok || st.state == 'closed' || st.state == 'failed') {
           timer.cancel();
           _activeHostPollTimers.remove(sessionId);
@@ -937,6 +1003,8 @@ class CloudSignalClient extends ChangeNotifier {
     }
     _activeHostSessionHandles.clear();
     _hostPreparedBySession.clear();
+    _hostPeerBySession.clear();
+    _hostReusableConeByPeer.clear();
     unawaited(_disconnectWebSocket());
     super.dispose();
   }
@@ -1147,6 +1215,7 @@ class CloudSignalClient extends ChangeNotifier {
           'peerCandidates': goMsg['peerCandidates'] ?? const <Object>[],
           'hostTargetPort': 47990,
           'allowRelay': false,
+          'reuseWarmOnFail': _isConeNatType(activePrep.natType) && phase + 1 < maxPhases,
         });
         if (started == null) {
           lastError = '无法启动 P2P 加密通道';
@@ -1155,9 +1224,11 @@ class CloudSignalClient extends ChangeNotifier {
 
         final deadline = DateTime.now().add(const Duration(milliseconds: 4500));
         var phaseFailed = false;
+        var reachedHandshaking = false;
         while (DateTime.now().isBefore(deadline)) {
           final st = P2pFfi.pollStatus(started.sessionHandle);
           if (st.state == 'handshaking') {
+            reachedHandshaking = true;
             onProgress?.call('P2P 直连打通 (${st.linkBadge.label})，正在完成端到端加密握手...');
           } else if (st.state == 'connected') {
             connectedOk = true;
@@ -1175,6 +1246,14 @@ class CloudSignalClient extends ChangeNotifier {
             lastError = st.error.isNotEmpty ? st.error : 'P2P 直连打洞失败';
             P2pFfi.stopSession(started.sessionHandle);
             phaseFailed = true;
+            // Only reuse the Cone warm socket if it never entered `handshaking` (meaning
+            // `v4_socket` was returned to `warm_sockets` before transitioning to `failed`).
+            if (!reachedHandshaking &&
+                st.state == 'failed' &&
+                _isConeNatType(activePrep.natType) &&
+                phase + 1 < maxPhases) {
+              currentPrepared = activePrep;
+            }
             break;
           }
           await Future<void>.delayed(const Duration(milliseconds: 40));

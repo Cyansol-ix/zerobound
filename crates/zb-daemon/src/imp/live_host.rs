@@ -27,11 +27,15 @@ const FILE_SUB_CHUNK: u8 = 2;
 const FILE_SUB_FINISH: u8 = 3;
 const FILE_SUB_CANCEL: u8 = 4;
 const FILE_SUB_PULL_REQ: u8 = 5;
+const FILE_SUB_MKDIR: u8 = 6;
 const HOST_FILE_TAG_START: u8 = 1;
 const HOST_FILE_TAG_CHUNK: u8 = 2;
 const HOST_FILE_TAG_FINISH: u8 = 3;
 const HOST_FILE_TAG_CANCEL: u8 = 4;
 const HOST_FILE_TAG_EMPTY: u8 = 5;
+const HOST_FILE_TAG_MKDIR: u8 = 6;
+const MAX_TRANSFER_ENTRIES: usize = 2000;
+const MAX_TRANSFER_DEPTH: usize = 16;
 const MAX_FILE_CHUNK_BYTES: usize = 65_536;
 const MAX_FILE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB hard cap
 
@@ -565,6 +569,153 @@ pub(crate) fn sanitize_transfer_filename(raw: &str) -> Option<String> {
     Some(final_name)
 }
 
+/// Strictly sanitizes a multi-segment relative transfer path (e.g. `MyFolder/sub/file.txt`)
+/// while rejecting absolute/drive/UNC paths, `..`/`.` traversal, depth > 16, or UTF-8 > 480 bytes.
+pub(crate) fn sanitize_transfer_relpath(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 480 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+        return None;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let raw_segs: Vec<&str> = normalized.split('/').collect();
+    if raw_segs.is_empty() || raw_segs.len() > MAX_TRANSFER_DEPTH {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw_segs.len());
+    for seg in raw_segs {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        let clean = sanitize_transfer_filename(seg)?;
+        out.push(clean);
+    }
+    Some(out)
+}
+
+fn ensure_safe_subdir(base_dir: &std::path::Path, segments: &[String]) -> Option<std::path::PathBuf> {
+    let mut cur = base_dir.to_path_buf();
+    for seg in segments {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(_) => {
+                if std::fs::create_dir(&cur).is_err() {
+                    let meta = std::fs::symlink_metadata(&cur).ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(cur)
+}
+
+struct PullEntry {
+    local_path: std::path::PathBuf,
+    rel_path: String,
+    is_dir: bool,
+}
+
+fn collect_pull_entries(roots: &[std::path::PathBuf]) -> Vec<PullEntry> {
+    fn walk_dir(
+        dir: &std::path::Path,
+        rel_prefix: &str,
+        depth: usize,
+        out: &mut Vec<PullEntry>,
+    ) {
+        if out.len() >= MAX_TRANSFER_ENTRIES || depth > MAX_TRANSFER_DEPTH {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            out.push(PullEntry {
+                local_path: dir.to_path_buf(),
+                rel_path: rel_prefix.to_owned(),
+                is_dir: true,
+            });
+            return;
+        };
+        let mut added_child = false;
+        for entry in rd.flatten() {
+            if out.len() >= MAX_TRANSFER_ENTRIES {
+                break;
+            }
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let child_rel = format!("{rel_prefix}/{name}");
+            if child_rel.len() > 480 {
+                continue;
+            }
+            if meta.is_dir() {
+                added_child = true;
+                walk_dir(&p, &child_rel, depth + 1, out);
+            } else if meta.is_file() {
+                added_child = true;
+                out.push(PullEntry {
+                    local_path: p,
+                    rel_path: child_rel,
+                    is_dir: false,
+                });
+            }
+        }
+        if !added_child && out.len() < MAX_TRANSFER_ENTRIES {
+            out.push(PullEntry {
+                local_path: dir.to_path_buf(),
+                rel_path: rel_prefix.to_owned(),
+                is_dir: true,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    for root in roots {
+        if out.len() >= MAX_TRANSFER_ENTRIES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(root) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(base) = root.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if base.is_empty() || base.len() > 480 {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_dir(root, base, 1, &mut out);
+        } else if meta.is_file() {
+            out.push(PullEntry {
+                local_path: root.clone(),
+                rel_path: base.to_owned(),
+                is_dir: false,
+            });
+        }
+    }
+    out
+}
+
 fn default_file_drop_dir() -> Option<std::path::PathBuf> {
     // 1. Prefer the currently active / frontmost File Explorer folder on the host!
     if let Some(active_dir) = platform::active_drop_directory() {
@@ -597,46 +748,60 @@ fn stream_selected_host_files_to_client(
 ) {
     use std::io::Read;
     let selected = platform::selected_shell_files();
-    if selected.is_empty() {
+    let entries = collect_pull_entries(&selected);
+    if entries.is_empty() {
         let mut pkt = Vec::with_capacity(64);
         pkt.push(HOST_FILE_TAG_EMPTY);
-        pkt.extend_from_slice("远端未选中可传输的文件".as_bytes());
+        pkt.extend_from_slice("远端未选中可传输的文件或文件夹".as_bytes());
         let _ = tx.blocking_send(pkt);
         return;
     }
 
     let mut read_buf = vec![0u8; MAX_FILE_CHUNK_BYTES];
-    for path in selected {
+    for entry in entries {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Some(segs) = sanitize_transfer_relpath(&entry.rel_path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_FILE_TOTAL_BYTES {
+        let clean_rel = segs.join("/");
+        if clean_rel.len() > 480 {
             continue;
         }
-        let Some(raw_name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(sanitized) = sanitize_transfer_filename(raw_name) else {
-            continue;
-        };
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
 
         let mut tid = next_tid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if tid == 0 {
             tid = next_tid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let total_size = meta.len();
 
-        let mut start_pkt = Vec::with_capacity(13 + sanitized.len());
+        if entry.is_dir {
+            let mut mk_pkt = Vec::with_capacity(5 + clean_rel.len());
+            mk_pkt.push(HOST_FILE_TAG_MKDIR);
+            mk_pkt.extend_from_slice(&tid.to_le_bytes());
+            mk_pkt.extend_from_slice(clean_rel.as_bytes());
+            if tx.blocking_send(mk_pkt).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let Ok(meta) = std::fs::symlink_metadata(&entry.local_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_TOTAL_BYTES {
+            continue;
+        }
+        let Ok(mut file) = std::fs::File::open(&entry.local_path) else {
+            continue;
+        };
+
+        let total_size = meta.len();
+        let mut start_pkt = Vec::with_capacity(13 + clean_rel.len());
         start_pkt.push(HOST_FILE_TAG_START);
         start_pkt.extend_from_slice(&tid.to_le_bytes());
         start_pkt.extend_from_slice(&total_size.to_le_bytes());
-        start_pkt.extend_from_slice(sanitized.as_bytes());
+        start_pkt.extend_from_slice(clean_rel.as_bytes());
         if tx.blocking_send(start_pkt).is_err() {
             break;
         }
@@ -716,6 +881,68 @@ fn handle_incoming_file_packet(
 ) {
     use std::io::Write;
     match sub_kind {
+        FILE_SUB_MKDIR => {
+            if payload.is_empty() || payload.len() > 480 {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_dirname",
+                ));
+                return;
+            }
+            let Ok(raw_rel) = std::str::from_utf8(payload) else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_dirname_utf8",
+                ));
+                return;
+            };
+            let Some(segs) = sanitize_transfer_relpath(raw_rel) else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_dirname",
+                ));
+                return;
+            };
+            let Some(base_dir) = default_file_drop_dir() else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "dest_dir_unavailable",
+                ));
+                return;
+            };
+            if ensure_safe_subdir(&base_dir, &segs).is_none() {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "mkdir_failed",
+                ));
+                return;
+            }
+            let leaf = base_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let dir_label = if leaf.eq_ignore_ascii_case("Desktop") || leaf.is_empty() {
+                "桌面".to_owned()
+            } else if leaf.eq_ignore_ascii_case("ZeroBound") {
+                "下载/ZeroBound".to_owned()
+            } else {
+                leaf.to_owned()
+            };
+            let root_folder = segs.first().map(String::as_str).unwrap_or("");
+            let _ = ack_tx.try_send(encode_file_ack_json(
+                transfer_id,
+                true,
+                &format!("{dir_label}/{root_folder}"),
+                "",
+            ));
+        }
         FILE_SUB_START => {
             *active = None; // Cleanly drop any prior incomplete transfer
             if payload.len() < 9 || payload.len() > 512 {
@@ -752,7 +979,7 @@ fn handle_incoming_file_packet(
                     return;
                 }
             };
-            let Some(sanitized) = sanitize_transfer_filename(raw_name) else {
+            let Some(segs) = sanitize_transfer_relpath(raw_name) else {
                 let _ = ack_tx.try_send(encode_file_ack_json(
                     transfer_id,
                     false,
@@ -761,12 +988,31 @@ fn handle_incoming_file_packet(
                 ));
                 return;
             };
-            let Some(dest_dir) = default_file_drop_dir() else {
+            let Some(sanitized) = segs.last().cloned() else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_filename",
+                ));
+                return;
+            };
+            let Some(base_dir) = default_file_drop_dir() else {
                 let _ = ack_tx.try_send(encode_file_ack_json(
                     transfer_id,
                     false,
                     "",
                     "dest_dir_unavailable",
+                ));
+                return;
+            };
+            let parent_segs = &segs[..segs.len() - 1];
+            let Some(dest_dir) = ensure_safe_subdir(&base_dir, parent_segs) else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "mkdir_failed",
                 ));
                 return;
             };
@@ -1876,7 +2122,11 @@ mod platform {
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(std::path::PathBuf::from)
-            .filter(|p| p.is_file())
+            .filter(|p| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| !m.file_type().is_symlink() && (m.is_file() || m.is_dir()))
+                    .unwrap_or(false)
+            })
             .collect()
     }
 
@@ -2163,5 +2413,34 @@ mod file_transfer_tests {
         assert!(sanitize_transfer_filename("..").is_none());
         assert!(sanitize_transfer_filename(".").is_none());
         assert!(sanitize_transfer_filename("   ").is_none());
+    }
+
+    #[test]
+    fn sanitize_transfer_relpath_supports_nested_folders_and_blocks_traversal() {
+        assert_eq!(
+            sanitize_transfer_relpath("ProjectA/sub/report:1.pdf"),
+            Some(vec![
+                "ProjectA".to_owned(),
+                "sub".to_owned(),
+                "report_1.pdf".to_owned(),
+            ])
+        );
+        assert_eq!(
+            sanitize_transfer_relpath("ProjectA\\CON\\readme.txt"),
+            Some(vec![
+                "ProjectA".to_owned(),
+                "_CON".to_owned(),
+                "readme.txt".to_owned(),
+            ])
+        );
+        // Must strictly reject traversal, empty segments, absolute/drive paths, & excessive depth
+        assert!(sanitize_transfer_relpath("ProjectA/../evil.txt").is_none());
+        assert!(sanitize_transfer_relpath("ProjectA/./evil.txt").is_none());
+        assert!(sanitize_transfer_relpath("ProjectA//evil.txt").is_none());
+        assert!(sanitize_transfer_relpath("/etc/passwd").is_none());
+        assert!(sanitize_transfer_relpath("\\Windows\\win.ini").is_none());
+        assert!(sanitize_transfer_relpath("D:\\AI Agent\\a.txt").is_none());
+        let too_deep = (0..17).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+        assert!(sanitize_transfer_relpath(&too_deep).is_none());
     }
 }
