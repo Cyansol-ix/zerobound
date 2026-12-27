@@ -17,3 +17,13 @@ new_sqlite_classes = ["SignalHub"]
 
 [vars]
 STUN_SERVERS = "stun.cloudflare.com:3478,stun.miwifi.com:3478,stun.l.google.com:19302"
+
+[[routes]]
+pattern = "zb-signal.168211.xyz"
+custom_domain = true
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
