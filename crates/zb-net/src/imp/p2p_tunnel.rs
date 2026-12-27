@@ -555,6 +555,21 @@ fn windows_disable_udp_connreset(std_sock: &std::net::UdpSocket) {
     }
 }
 
+fn bind_dns_udp_v4_ip(bind_ip: Ipv4Addr) -> std::io::Result<std::net::UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(target_os = "macos")]
+    if !bind_ip.is_unspecified() && !bind_ip.is_loopback() {
+        if let Some(if_idx) = macos_find_ifindex_for_ip(IpAddr::V4(bind_ip)) {
+            let _ = sock.bind_device_by_index_v4(std::num::NonZeroU32::new(if_idx));
+        }
+    }
+    sock.bind(&SocketAddr::new(IpAddr::V4(bind_ip), 0).into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    #[cfg(target_os = "windows")]
+    windows_disable_udp_connreset(&std_sock);
+    Ok(std_sock)
+}
+
 fn bind_tuned_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
@@ -685,15 +700,13 @@ fn query_direct_dns_a(domain: &str, bind_ip: Option<Ipv4Addr>) -> Option<Ipv4Add
     query.push(0);
     query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
 
-    let bind_addr = SocketAddr::new(IpAddr::V4(bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)), 0);
-    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(320)));
+    let sock = bind_dns_udp_v4_ip(bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(220)));
     let mut resp = [0u8; 512];
 
     for dns_ip in [
         Ipv4Addr::new(223, 5, 5, 5),
         Ipv4Addr::new(119, 29, 29, 29),
-        Ipv4Addr::new(1, 1, 1, 1),
     ] {
         let dns_addr = SocketAddr::new(IpAddr::V4(dns_ip), 53);
         if sock.send_to(&query, dns_addr).is_err() {
@@ -712,23 +725,52 @@ fn query_direct_dns_a(domain: &str, bind_ip: Option<Ipv4Addr>) -> Option<Ipv4Add
     None
 }
 
+fn stun_dns_cache() -> &'static Mutex<HashMap<String, (SocketAddr, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (SocketAddr, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn resolve_stun_endpoint_v4(entry: &str, bind_ip: Option<Ipv4Addr>) -> Option<SocketAddr> {
     if let Ok(sock_addr) = entry.parse::<SocketAddr>() {
         return sock_addr.is_ipv4().then_some(sock_addr);
     }
-    let (host, port_str) = entry.rsplit_once(':')?;
-    let port: u16 = port_str.parse().ok()?;
-    if let Ok(addrs) = entry.to_socket_addrs() {
-        for addr in addrs {
-            if let SocketAddr::V4(v4_sa) = addr {
-                if !is_clash_fakeip(*v4_sa.ip()) && !v4_sa.ip().is_loopback() {
-                    return Some(SocketAddr::V4(v4_sa));
-                }
+    if let Ok(map) = stun_dns_cache().lock() {
+        if let Some(&(cached, ts)) = map.get(entry) {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return Some(cached);
             }
         }
     }
-    // System DNS returned Clash FakeIP (`198.18.0.0/15`) or failed: query real DNS directly!
-    query_direct_dns_a(host, bind_ip).map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+    let (host, port_str) = entry.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    // Prefer direct 220ms UDP DNS over physical NIC first (avoids slow Windows getaddrinfo
+    // stalls & Clash FakeIP); fall back to OS resolver only if direct UDP DNS fails.
+    let resolved = query_direct_dns_a(host, bind_ip)
+        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+        .or_else(|| {
+            entry.to_socket_addrs().ok().and_then(|addrs| {
+                addrs.into_iter().find_map(|addr| match addr {
+                    SocketAddr::V4(v4_sa)
+                        if !is_clash_fakeip(*v4_sa.ip()) && !v4_sa.ip().is_loopback() =>
+                    {
+                        Some(SocketAddr::V4(v4_sa))
+                    }
+                    _ => None,
+                })
+            })
+        });
+    if let Some(addr) = resolved {
+        if let Ok(mut map) = stun_dns_cache().lock() {
+            if map.len() >= 64 {
+                map.retain(|_, &mut (_, ts)| ts.elapsed() < Duration::from_secs(600));
+                if map.len() >= 64 {
+                    map.clear();
+                }
+            }
+            map.insert(entry.to_owned(), (addr, Instant::now()));
+        }
+    }
+    resolved
 }
 
 /// Opportunistic Tier 2 RFC 6886 NAT-PMP UDP mapping against the local `/24` gateway (`x.x.x.1:5351`).
@@ -1399,15 +1441,22 @@ pub fn prepare_p2p_socket(param: &str) -> Result<PreparedP2pSocket, String> {
             None
         };
 
+        let entries: Vec<&str> = raw_list
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .take(5)
+            .collect();
+        let dns_handles: Vec<_> = entries
+            .into_iter()
+            .map(|entry| s.spawn(move || resolve_stun_endpoint_v4(entry, bound_v4_ip)))
+            .collect();
         let mut resolved_stuns: Vec<SocketAddr> = Vec::new();
-        for entry in raw_list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            if let Some(v4_addr) = resolve_stun_endpoint_v4(entry, bound_v4_ip) {
+        for h in dns_handles {
+            if let Ok(Some(v4_addr)) = h.join() {
                 if !resolved_stuns.iter().any(|x| x.ip() == v4_addr.ip()) {
                     resolved_stuns.push(v4_addr);
                 }
-            }
-            if resolved_stuns.len() >= 5 {
-                break;
             }
         }
         let stuns = probe_multi_stun_sync(&v4_sock, &resolved_stuns, stun_timeout);

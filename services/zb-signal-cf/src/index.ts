@@ -300,7 +300,6 @@ export class SignalHub implements DurableObject {
   private readonly env: Env;
   private readonly sql: SqlStorage;
   private authSecretHex: string | null = null;
-  private readonly pendingPunches = new Map<number, PendingPunch>();
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
@@ -336,6 +335,12 @@ export class SignalHub implements DurableObject {
       CREATE TABLE IF NOT EXISTS relay_sessions (
         session_id INTEGER PRIMARY KEY,
         relay_token TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pending_punches (
+        session_id INTEGER PRIMARY KEY,
+        target_device_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
     `);
@@ -637,13 +642,39 @@ export class SignalHub implements DurableObject {
     }
   }
 
+  private savePendingPunch(pending: PendingPunch): void {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO pending_punches (session_id, target_device_id, payload_json, created_at_ms)
+       VALUES (?, ?, ?, ?)`,
+      pending.sessionId,
+      pending.targetDeviceId,
+      JSON.stringify(pending),
+      pending.createdAtMs,
+    );
+  }
+
+  private takePendingPunch(sessionId: number, targetDeviceId: string): PendingPunch | null {
+    const row = this.sql
+      .exec<{ payload_json: string; created_at_ms: number }>(
+        `SELECT payload_json, created_at_ms FROM pending_punches
+         WHERE session_id = ? AND target_device_id = ? LIMIT 1`,
+        sessionId,
+        targetDeviceId,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    this.sql.exec(`DELETE FROM pending_punches WHERE session_id = ?`, sessionId);
+    if (Date.now() - row.created_at_ms > 30_000) return null;
+    try {
+      return JSON.parse(row.payload_json) as PendingPunch;
+    } catch {
+      return null;
+    }
+  }
+
   private pruneExpiredPunchesAndRelays(): void {
     const now = Date.now();
-    for (const [sid, p] of this.pendingPunches.entries()) {
-      if (now - p.createdAtMs > 30_000) {
-        this.pendingPunches.delete(sid);
-      }
-    }
+    this.sql.exec(`DELETE FROM pending_punches WHERE created_at_ms < ?`, now - 30_000);
     this.sql.exec(`DELETE FROM relay_sessions WHERE created_at_ms < ?`, now - RELAY_ROOM_TTL_MS);
   }
 
@@ -932,7 +963,9 @@ export class SignalHub implements DurableObject {
     const relayToken = randomHex(24);
     const pinCode = typeof msg.pinCode === 'string' ? msg.pinCode.trim().slice(0, 12) : '';
 
-    this.pendingPunches.set(sessionId, {
+    // Persist pending punch in DO SQLite so `punch_request -> punch_accept` NEVER loses state
+    // when Cloudflare Hibernatable WebSockets puts this Durable Object to sleep between frames!
+    this.savePendingPunch({
       sessionId,
       sessionToken,
       punchKeyHex,
@@ -951,21 +984,41 @@ export class SignalHub implements DurableObject {
     });
 
     // Notify Host (`target`) with `punch_invite` so Host gathers fresh STUN/IPv6 candidates
-    // and replies with `punch_accept`.
-    target.ws.send(
-      JSON.stringify({
-        type: 'punch_invite',
-        sessionId,
-        sameAccount,
-        pinCode,
-        skipPortMap,
-        fromDeviceId: requesterMeta.deviceId,
-        fromHostname: requesterMeta.hostname,
-        fromOsTag: requesterMeta.osTag,
-        fromEd25519PubHex: requesterMeta.ed25519PubHex,
-        serverUnixMs: Date.now(),
-      }),
-    );
+    // and replies with `punch_accept`. If target WS is broken, fail fast instead of stalling 6s!
+    try {
+      target.ws.send(
+        JSON.stringify({
+          type: 'punch_invite',
+          sessionId,
+          sameAccount,
+          pinCode,
+          skipPortMap,
+          fromDeviceId: requesterMeta.deviceId,
+          fromHostname: requesterMeta.hostname,
+          fromOsTag: requesterMeta.osTag,
+          fromEd25519PubHex: requesterMeta.ed25519PubHex,
+          serverUnixMs: Date.now(),
+        }),
+      );
+    } catch {
+      this.sql.exec(`DELETE FROM pending_punches WHERE session_id = ?`, sessionId);
+      try {
+        target.ws.close(1011, 'send_failed');
+      } catch {
+        // Ignore already closed
+      }
+      if (target.meta.accountId) {
+        this.broadcastAccountDevices(target.meta.accountId, target.ws);
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'punch_error',
+          code: 'target_offline',
+          message: '目标设备信令连接已断开，请确认对方已打开 ZeroBound',
+        }),
+      );
+      return;
+    }
 
     ws.send(
       JSON.stringify({
@@ -983,9 +1036,8 @@ export class SignalHub implements DurableObject {
     const hostMeta = ws.deserializeAttachment() as DeviceSessionMeta | null;
     if (!hostMeta) return;
     const sessionId = typeof msg.sessionId === 'number' ? Math.trunc(msg.sessionId) : 0;
-    const pending = this.pendingPunches.get(sessionId);
-    if (!pending || pending.targetDeviceId !== hostMeta.deviceId) return;
-    this.pendingPunches.delete(sessionId);
+    const pending = this.takePendingPunch(sessionId, hostMeta.deviceId);
+    if (!pending) return;
 
     const requester = this.findOnlineByDeviceId(pending.requesterDeviceId);
     if (!requester) return;
@@ -1060,22 +1112,33 @@ export class SignalHub implements DurableObject {
     };
 
     // Dispatch both `punch_go` messages back-to-back in the same microtask turn
-    ws.send(JSON.stringify(hostGo));
-    requester.ws.send(JSON.stringify(clientGo));
+    try {
+      ws.send(JSON.stringify(hostGo));
+    } catch {
+      // Ignore closed host socket
+    }
+    try {
+      requester.ws.send(JSON.stringify(clientGo));
+    } catch {
+      // Ignore closed requester socket
+    }
   }
 
   private onWsPunchReject(ws: WebSocket, msg: Record<string, unknown>): void {
     const hostMeta = ws.deserializeAttachment() as DeviceSessionMeta | null;
     if (!hostMeta) return;
     const sessionId = typeof msg.sessionId === 'number' ? Math.trunc(msg.sessionId) : 0;
-    const pending = this.pendingPunches.get(sessionId);
-    if (!pending || pending.targetDeviceId !== hostMeta.deviceId) return;
-    this.pendingPunches.delete(sessionId);
+    const pending = this.takePendingPunch(sessionId, hostMeta.deviceId);
+    if (!pending) return;
 
     const requester = this.findOnlineByDeviceId(pending.requesterDeviceId);
     if (!requester) return;
     const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 120) : '被控端拒绝连接（密码错误或未授权）';
-    requester.ws.send(JSON.stringify({ type: 'punch_error', sessionId, code: 'rejected', message: reason }));
+    try {
+      requester.ws.send(JSON.stringify({ type: 'punch_error', sessionId, code: 'rejected', message: reason }));
+    } catch {
+      // Ignore closed requester socket
+    }
   }
 
   // ---- Cloudflare Media Relay Disabled (Signaling & P2P Coordination Only) ----

@@ -203,7 +203,9 @@ Future<WebSocket> _connectSignalWsWithRetry(String wsUrl) async {
   Object? lastErr;
   for (var attempt = 0; attempt < 2; attempt++) {
     try {
-      return await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 6));
+      final ws = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 6));
+      ws.pingInterval = const Duration(seconds: 25);
+      return ws;
     } on Object catch (err) {
       lastErr = err;
       if (attempt == 0) {
@@ -428,6 +430,7 @@ class CloudSignalClient extends ChangeNotifier {
   int _reconnectBackoffSec = 2;
   int _pingSeq = 1;
   int _lastPingSentMs = 0;
+  int _lastWsRxMs = 0;
   int _signalRttMs = 35;
   bool _disposed = false;
 
@@ -606,6 +609,7 @@ class CloudSignalClient extends ChangeNotifier {
     notifyListeners();
     try {
       final ws = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 8));
+      ws.pingInterval = const Duration(seconds: 25);
       if (_disposed) {
         await ws.close();
         return;
@@ -615,25 +619,35 @@ class CloudSignalClient extends ChangeNotifier {
       _connecting = false;
       _lastError = null;
       _reconnectBackoffSec = 2;
+      _lastWsRxMs = DateTime.now().millisecondsSinceEpoch;
       notifyListeners();
 
       _wsSub = ws.listen(
-        _onWsMessage,
-        onDone: _onWsClosed,
-        onError: (Object _) => _onWsClosed(),
+        (Object? ev) {
+          if (identical(_ws, ws)) _onWsMessage(ev);
+        },
+        onDone: () => _onWsClosed(ws),
+        onError: (Object _) => _onWsClosed(ws),
       );
 
       _sendRegisterPayload(ws);
 
-      // 45-second low-power heartbeat aligned with AGENTS.md §1.3
+      // 45-second low-power heartbeat aligned with AGENTS.md §1.3 + half-open zombie watchdog
       _heartbeatTimer?.cancel();
       _heartbeatTimer = Timer.periodic(const Duration(seconds: 45), (_) {
         if (_ws != null && _connected) {
-          _lastPingSentMs = DateTime.now().millisecondsSinceEpoch;
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (_lastWsRxMs > 0 && now - _lastWsRxMs > 95000) {
+            final stale = _ws;
+            _onWsClosed(stale);
+            unawaited(stale?.close().then<void>((_) {}, onError: (Object _) {}));
+            return;
+          }
+          _lastPingSentMs = now;
           try {
             _ws!.add(jsonEncode(<String, Object>{'type': 'ping', 'seq': _pingSeq++}));
           } on Object {
-            _onWsClosed();
+            _onWsClosed(_ws);
           }
         }
       });
@@ -642,10 +656,17 @@ class CloudSignalClient extends ChangeNotifier {
       _uiDeviceSyncTimer?.cancel();
       _uiDeviceSyncTimer = Timer.periodic(const Duration(seconds: 15), (_) {
         if (_ws != null && _connected && _account.isSignedIn) {
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (_lastWsRxMs > 0 && now - _lastWsRxMs > 65000) {
+            final stale = _ws;
+            _onWsClosed(stale);
+            unawaited(stale?.close().then<void>((_) {}, onError: (Object _) {}));
+            return;
+          }
           try {
             _ws!.add(jsonEncode(<String, Object>{'type': 'list_devices'}));
           } on Object {
-            _onWsClosed();
+            _onWsClosed(_ws);
           }
         }
       });
@@ -690,6 +711,7 @@ class CloudSignalClient extends ChangeNotifier {
 
   void _onWsMessage(Object? event) {
     if (event is! String || _disposed) return;
+    _lastWsRxMs = DateTime.now().millisecondsSinceEpoch;
     final Map<String, Object?> msg;
     try {
       final decoded = jsonDecode(event);
@@ -941,12 +963,19 @@ class CloudSignalClient extends ChangeNotifier {
     );
   }
 
-  void _onWsClosed() {
+  void _onWsClosed([WebSocket? expectedWs]) {
+    if (expectedWs != null && !identical(_ws, expectedWs)) {
+      return;
+    }
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _uiDeviceSyncTimer?.cancel();
     _uiDeviceSyncTimer = null;
+    final oldSub = _wsSub;
     _wsSub = null;
+    if (oldSub != null) {
+      unawaited(oldSub.cancel());
+    }
     _ws = null;
     _connected = false;
     _connecting = false;
@@ -1064,6 +1093,8 @@ class CloudSignalClient extends ChangeNotifier {
 
     final registeredCompleter = Completer<void>();
     Completer<Map<String, Object?>>? pendingGoCompleter;
+    int? activePendingSessionId;
+    final staleSessionIds = <int>{};
     var rttMs = 35;
     final pingSentAt = DateTime.now().millisecondsSinceEpoch;
 
@@ -1083,8 +1114,14 @@ class CloudSignalClient extends ChangeNotifier {
           rttMs = (DateTime.now().millisecondsSinceEpoch - pingSentAt).clamp(8, 400);
           if (!registeredCompleter.isCompleted) registeredCompleter.complete();
         } else if (type == 'punch_pending') {
+          final sid = (msg['sessionId'] as num?)?.toInt();
+          if (sid != null && sid > 0) activePendingSessionId = sid;
           onProgress?.call('已通知被控端，正在同步双端打洞时钟...');
         } else if (type == 'punch_go' && msg['role'] == 'client') {
+          final sid = (msg['sessionId'] as num?)?.toInt() ?? 0;
+          if (sid > 0 && staleSessionIds.contains(sid)) {
+            return;
+          }
           final c = pendingGoCompleter;
           if (c != null && !c.isCompleted) c.complete(msg);
         } else if (type == 'punch_error' || type == 'error') {
@@ -1157,29 +1194,43 @@ class CloudSignalClient extends ChangeNotifier {
           break;
         }
 
-        final goCompleter = Completer<Map<String, Object?>>();
-        pendingGoCompleter = goCompleter;
-        ws.add(jsonEncode(<String, Object?>{
-          'type': 'punch_request',
-          if (targetDeviceId.isNotEmpty) 'targetDeviceId': targetDeviceId,
-          if (targetCode9 >= 100000000) 'targetCode9': targetCode9,
-          'pinCode': pinCode,
-          'natType': activePrep.natType,
-          'natPortDelta': activePrep.natPortDelta,
-          'rttMs': rttMs,
-          'punchPhase': phase,
-          'skipPortMap': phase > 0,
-          'candidates': activePrep.candidates,
-        }));
+        Map<String, Object?>? goMsg;
+        for (var sigTry = 0; sigTry < 2; sigTry++) {
+          final goCompleter = Completer<Map<String, Object?>>();
+          pendingGoCompleter = goCompleter;
+          ws.add(jsonEncode(<String, Object?>{
+            'type': 'punch_request',
+            if (targetDeviceId.isNotEmpty) 'targetDeviceId': targetDeviceId,
+            if (targetCode9 >= 100000000) 'targetCode9': targetCode9,
+            'pinCode': pinCode,
+            'natType': activePrep.natType,
+            'natPortDelta': activePrep.natPortDelta,
+            'rttMs': rttMs,
+            'punchPhase': phase,
+            'skipPortMap': phase > 0 || sigTry > 0,
+            'candidates': activePrep.candidates,
+          }));
 
-        final Map<String, Object?> goMsg;
-        try {
-          goMsg = await goCompleter.future.timeout(
-            const Duration(seconds: 6),
-            onTimeout: () => throw StateError('等待被控端响应超时，请确认对方设备在线'),
-          );
-        } finally {
-          pendingGoCompleter = null;
+          try {
+            goMsg = await goCompleter.future.timeout(const Duration(seconds: 8));
+            activePendingSessionId = null;
+            break;
+          } on TimeoutException {
+            if (activePendingSessionId != null) {
+              staleSessionIds.add(activePendingSessionId!);
+              activePendingSessionId = null;
+            }
+            if (sigTry == 0) {
+              onProgress?.call('被控端响应较慢，正在自动重发打洞指令...');
+              continue;
+            }
+            throw StateError('等待被控端响应超时，请确认对方设备在线');
+          } finally {
+            pendingGoCompleter = null;
+          }
+        }
+        if (goMsg == null) {
+          throw StateError('等待被控端响应超时，请确认对方设备在线');
         }
 
         final sessionId = (goMsg['sessionId'] as num?)?.toInt() ?? 1;
