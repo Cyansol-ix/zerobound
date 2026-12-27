@@ -19,7 +19,15 @@ const FRAME_TYPE_JPEG: u8 = 0x01;
 #[cfg(target_os = "windows")]
 const FRAME_TYPE_H264: u8 = 0x02;
 const FRAME_TYPE_INPUT: u8 = 0x03;
+const FRAME_TYPE_FILE: u8 = 0x04;
 const FRAME_TYPE_PING: u8 = 0x05;
+
+const FILE_SUB_START: u8 = 1;
+const FILE_SUB_CHUNK: u8 = 2;
+const FILE_SUB_FINISH: u8 = 3;
+const FILE_SUB_CANCEL: u8 = 4;
+const MAX_FILE_CHUNK_BYTES: usize = 65_536;
+const MAX_FILE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB hard cap
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_MOUSE_ABS: u8 = 1;
@@ -123,10 +131,13 @@ async fn handle_live_client(
     let cfg_q = Arc::clone(&target_quality);
     let cfg_super = Arc::clone(&super_screen_enabled);
     let cfg_idr = Arc::clone(&force_idr);
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
 
-    // 2. Spawn real-time input injection & live config reader task
+    // 2. Spawn real-time input injection, live config & 0x04 file transfer receiver task
     let input_task = tokio::spawn(async move {
         let mut hdr = [0u8; 10];
+        let mut active_file: Option<ActiveIncomingFile> = None;
+        let mut file_buf: Vec<u8> = Vec::new();
         loop {
             if reader.read_exact(&mut hdr).await.is_err() {
                 break;
@@ -180,12 +191,39 @@ async fn handle_live_client(
                         platform::inject_input(kind, a, b, cur_w, cur_h);
                     }
                 }
+                FRAME_TYPE_FILE => {
+                    let sub_kind = hdr[1];
+                    let transfer_id = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+                    let payload_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+                    if payload_len > MAX_FILE_CHUNK_BYTES {
+                        active_file = None;
+                        let _ = ack_tx.try_send(encode_file_ack_json(
+                            transfer_id,
+                            false,
+                            "",
+                            "chunk_too_large",
+                        ));
+                        break;
+                    }
+                    file_buf.resize(payload_len, 0);
+                    if payload_len > 0 && reader.read_exact(&mut file_buf).await.is_err() {
+                        break;
+                    }
+                    handle_incoming_file_packet(
+                        sub_kind,
+                        transfer_id,
+                        &file_buf[..payload_len],
+                        &mut active_file,
+                        &ack_tx,
+                    );
+                }
                 FRAME_TYPE_PING => {
                     // Keepalive ping from client
                 }
                 _ => break,
             }
         }
+        drop(active_file);
     });
 
     // 3. Hardware H.264 stream (Windows DXGI + MediaFoundation via zb_live_h264.dll) when client
@@ -278,18 +316,30 @@ async fn handle_live_client(
         if input_task.is_finished() {
             break;
         }
-        let next_frame = tokio::select! {
-            f = frame_rx.recv() => f,
+        enum OutPacket {
+            ControlAck(Vec<u8>),
+            VideoFrame(u64, u8, Vec<u8>),
+        }
+        let next_out = tokio::select! {
+            biased;
+            Some(ack_bytes) = ack_rx.recv() => Some(OutPacket::ControlAck(ack_bytes)),
+            f = frame_rx.recv() => f.map(|(seq, ftype, bytes)| OutPacket::VideoFrame(seq, ftype, bytes)),
             _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
         };
-        let Some((seq, ftype, bytes)) = next_frame else {
+        let Some(out_pkt) = next_out else {
             break;
         };
-        let prev = last_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
-        if seq <= prev {
-            continue;
-        }
-        last_sent_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+        let (ftype, bytes) = match out_pkt {
+            OutPacket::ControlAck(ack_bytes) => (FRAME_TYPE_FILE, ack_bytes),
+            OutPacket::VideoFrame(seq, ftype, bytes) => {
+                let prev = last_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
+                if seq <= prev {
+                    continue;
+                }
+                last_sent_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+                (ftype, bytes)
+            }
+        };
 
         let ts_us = session_start.elapsed().as_micros() as u64;
         let mut frame_hdr = [0u8; 13];
@@ -311,6 +361,412 @@ async fn handle_live_client(
 
     input_task.abort();
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Device Drag-and-Drop File Receiver (0x04, strict path-traversal defense)
+// ---------------------------------------------------------------------------
+
+struct ActiveIncomingFile {
+    transfer_id: u32,
+    sanitized_name: String,
+    dest_dir: std::path::PathBuf,
+    tmp_path: std::path::PathBuf,
+    total_size: u64,
+    received: u64,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for ActiveIncomingFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.tmp_path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_file_ack_json(transfer_id: u32, ok: bool, saved_path: &str, error: &str) -> Vec<u8> {
+    format!(
+        "{{\"transferId\":{},\"ok\":{},\"savedPath\":\"{}\",\"error\":\"{}\"}}",
+        transfer_id,
+        if ok { "true" } else { "false" },
+        json_escape_str(saved_path),
+        json_escape_str(error),
+    )
+    .into_bytes()
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strictly sanitizes a remote drag-dropped filename per AGENTS.md §4.5:
+/// rejects `..` traversal, absolute/drive-prefixed paths, strips illegal cross-platform characters,
+/// guards Windows reserved device names, and bounds UTF-8 length to <= 200 bytes.
+pub(crate) fn sanitize_transfer_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    // Reject absolute Unix/UNC paths, drive-letter paths (e.g. `C:\...`), and ANY `..` segment.
+    let bytes = trimmed.as_bytes();
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+        return None;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return None;
+        }
+    }
+    // Never accept multi-segment relative paths either; senders must transmit a pure basename.
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+
+    let mut clean = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if (ch as u32) < 0x20 || ch == '\u{7F}' {
+            continue;
+        }
+        match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => clean.push('_'),
+            _ => clean.push(ch),
+        }
+    }
+    let clean = clean.trim().trim_end_matches(['.', ' ']).to_owned();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return None;
+    }
+
+    let mut final_name = if is_windows_reserved_device_name(&clean) {
+        format!("_{clean}")
+    } else {
+        clean
+    };
+
+    if final_name.len() > 200 {
+        // Preserve short extension when truncating long filenames on UTF-8 boundaries.
+        let ext = final_name
+            .rsplit_once('.')
+            .and_then(|(s, e)| (!s.is_empty() && e.len() <= 16).then_some(e));
+        if let Some(ext_str) = ext {
+            let max_stem = 200usize.saturating_sub(ext_str.len() + 1);
+            let mut stem_end = max_stem.min(final_name.len());
+            while stem_end > 0 && !final_name.is_char_boundary(stem_end) {
+                stem_end -= 1;
+            }
+            final_name = format!("{}.{}", &final_name[..stem_end], ext_str);
+        } else {
+            let mut end = 200;
+            while end > 0 && !final_name.is_char_boundary(end) {
+                end -= 1;
+            }
+            final_name.truncate(end);
+        }
+    }
+
+    let final_name = final_name.trim_end_matches(['.', ' ']).to_owned();
+    if final_name.is_empty() || final_name == "." || final_name == ".." {
+        return None;
+    }
+    Some(final_name)
+}
+
+fn default_file_drop_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)?;
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+
+    let desktop = base.join("Desktop");
+    if desktop.is_dir() {
+        return Some(desktop);
+    }
+    let dl = base.join("Downloads").join("ZeroBound");
+    if std::fs::create_dir_all(&dl).is_ok() {
+        return Some(dl);
+    }
+    None
+}
+
+fn allocate_unique_dest_path(dir: &std::path::Path, sanitized: &str) -> std::path::PathBuf {
+    let direct = dir.join(sanitized);
+    if !direct.exists() {
+        return direct;
+    }
+    let (stem, ext) = match sanitized.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && e.len() <= 20 => (s, Some(e)),
+        _ => (sanitized, None),
+    };
+    for idx in 1..=999u32 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let cand = dir.join(candidate_name);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    dir.join(format!("{ts}_{sanitized}"))
+}
+
+fn handle_incoming_file_packet(
+    sub_kind: u8,
+    transfer_id: u32,
+    payload: &[u8],
+    active: &mut Option<ActiveIncomingFile>,
+    ack_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    use std::io::Write;
+    match sub_kind {
+        FILE_SUB_START => {
+            *active = None; // Cleanly drop any prior incomplete transfer
+            if payload.len() < 9 || payload.len() > 512 {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_start_header",
+                ));
+                return;
+            }
+            let total_size = u64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+                payload[7],
+            ]);
+            if total_size > MAX_FILE_TOTAL_BYTES {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "file_too_large",
+                ));
+                return;
+            }
+            let raw_name = match std::str::from_utf8(&payload[8..]) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = ack_tx.try_send(encode_file_ack_json(
+                        transfer_id,
+                        false,
+                        "",
+                        "invalid_filename_utf8",
+                    ));
+                    return;
+                }
+            };
+            let Some(sanitized) = sanitize_transfer_filename(raw_name) else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_filename",
+                ));
+                return;
+            };
+            let Some(dest_dir) = default_file_drop_dir() else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "dest_dir_unavailable",
+                ));
+                return;
+            };
+            let tmp_name = format!(
+                ".zb_{}_{}_{}.zbpart",
+                std::process::id(),
+                transfer_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            let tmp_path = dest_dir.join(tmp_name);
+            let file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(f) => f,
+                Err(_) => {
+                    let _ = ack_tx.try_send(encode_file_ack_json(
+                        transfer_id,
+                        false,
+                        "",
+                        "create_temp_failed",
+                    ));
+                    return;
+                }
+            };
+            *active = Some(ActiveIncomingFile {
+                transfer_id,
+                sanitized_name: sanitized,
+                dest_dir,
+                tmp_path,
+                total_size,
+                received: 0,
+                file: Some(file),
+            });
+        }
+        FILE_SUB_CHUNK => {
+            let Some(cur) = active.as_mut() else {
+                return;
+            };
+            if cur.transfer_id != transfer_id {
+                return;
+            }
+            let next_total = cur.received.saturating_add(payload.len() as u64);
+            if next_total > cur.total_size || next_total > MAX_FILE_TOTAL_BYTES {
+                *active = None;
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "size_overflow",
+                ));
+                return;
+            }
+            if let Some(ref mut f) = cur.file {
+                if f.write_all(payload).is_err() {
+                    *active = None;
+                    let _ = ack_tx.try_send(encode_file_ack_json(
+                        transfer_id,
+                        false,
+                        "",
+                        "disk_write_failed",
+                    ));
+                    return;
+                }
+                cur.received = next_total;
+            }
+        }
+        FILE_SUB_FINISH => {
+            let Some(mut cur) = active.take() else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "no_active_transfer",
+                ));
+                return;
+            };
+            if cur.transfer_id != transfer_id || cur.received != cur.total_size {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "size_mismatch",
+                ));
+                return;
+            }
+            if let Some(mut f) = cur.file.take() {
+                if f.flush().is_err() {
+                    let _ = ack_tx.try_send(encode_file_ack_json(
+                        transfer_id,
+                        false,
+                        "",
+                        "flush_failed",
+                    ));
+                    return;
+                }
+            }
+            let dst_path = allocate_unique_dest_path(&cur.dest_dir, &cur.sanitized_name);
+            if dst_path.parent() != Some(cur.dest_dir.as_path()) {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "invalid_dest_parent",
+                ));
+                return;
+            }
+            if std::fs::rename(&cur.tmp_path, &dst_path).is_ok() {
+                cur.tmp_path.clear(); // Prevent Drop from deleting the finalized file
+                let final_name = dst_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&cur.sanitized_name);
+                let dir_label = if cur
+                    .dest_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Desktop"))
+                {
+                    "桌面"
+                } else {
+                    "下载/ZeroBound"
+                };
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    true,
+                    &format!("{dir_label}/{final_name}"),
+                    "",
+                ));
+            } else {
+                let _ = ack_tx.try_send(encode_file_ack_json(
+                    transfer_id,
+                    false,
+                    "",
+                    "rename_failed",
+                ));
+            }
+        }
+        FILE_SUB_CANCEL => {
+            *active = None;
+        }
+        _ => {}
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1448,5 +1904,39 @@ mod platform {
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
     ) -> Option<std::thread::JoinHandle<()>> {
         None
+    }
+}
+
+#[cfg(test)]
+mod file_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_transfer_filename_blocks_traversal_and_reserved_names() {
+        assert_eq!(
+            sanitize_transfer_filename("report_2026.pdf").as_deref(),
+            Some("report_2026.pdf")
+        );
+        assert_eq!(
+            sanitize_transfer_filename("截图:01?.png").as_deref(),
+            Some("截图_01_.png")
+        );
+        assert_eq!(
+            sanitize_transfer_filename("CON.txt").as_deref(),
+            Some("_CON.txt")
+        );
+        assert_eq!(
+            sanitize_transfer_filename("nul").as_deref(),
+            Some("_nul")
+        );
+        // Must strictly block traversal and absolute/drive paths
+        assert!(sanitize_transfer_filename("../evil.exe").is_none());
+        assert!(sanitize_transfer_filename("..\\evil.exe").is_none());
+        assert!(sanitize_transfer_filename("sub/file.txt").is_none());
+        assert!(sanitize_transfer_filename("/etc/passwd").is_none());
+        assert!(sanitize_transfer_filename("C:\\Windows\\system32\\cmd.exe").is_none());
+        assert!(sanitize_transfer_filename("..").is_none());
+        assert!(sanitize_transfer_filename(".").is_none());
+        assert!(sanitize_transfer_filename("   ").is_none());
     }
 }

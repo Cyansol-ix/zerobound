@@ -38,6 +38,7 @@ test('src/index.ts implements PBKDF2 auth, HMAC tokens, real-time presence, punc
     'punch_invite',
     'punch_go',
     'punchStartUnixMs',
+    'punchPhase',
     'relay_disabled',
     'excludeWs',
   ]) {

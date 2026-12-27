@@ -83,6 +83,16 @@ typedef _GetErrorDart = int Function(
   ffi.Pointer<ffi.Uint8>,
   int,
 );
+typedef _PollTransferNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Uint32,
+);
+typedef _PollTransferDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  int,
+);
 
 typedef _OpenMenuNative = ffi.Int32 Function(
   ffi.Pointer<ffi.Void>,
@@ -202,6 +212,7 @@ class WinNativeViewer {
     required _ReleaseAllDart releaseAllFn,
     required _PollDart pollFn,
     required _GetErrorDart getErrorFn,
+    _PollTransferDart? pollTransferFn,
     required _OpenMenuDart openMenuFn,
     required _SetTopInsetDart setTopInsetFn,
     required _SetFullscreenDart setFullscreenFn,
@@ -213,6 +224,7 @@ class WinNativeViewer {
     required ffi.Pointer<ffi.Uint32> scratchU32,
     required ffi.Pointer<ffi.Int32> scratchI32,
     required ffi.Pointer<ffi.Uint8> errBuf,
+    required ffi.Pointer<ffi.Uint8> transferBuf,
   })  : _showFn = showFn,
         _sendInputFn = sendInputFn,
         _setFillFn = setFillFn,
@@ -220,6 +232,7 @@ class WinNativeViewer {
         _releaseAllFn = releaseAllFn,
         _pollFn = pollFn,
         _getErrorFn = getErrorFn,
+        _pollTransferFn = pollTransferFn,
         _openMenuFn = openMenuFn,
         _setTopInsetFn = setTopInsetFn,
         _setFullscreenFn = setFullscreenFn,
@@ -230,7 +243,8 @@ class WinNativeViewer {
         _handle = handle,
         _scratchU32 = scratchU32,
         _scratchI32 = scratchI32,
-        _errBuf = errBuf;
+        _errBuf = errBuf,
+        _transferBuf = transferBuf;
 
   final _ShowDart _showFn;
   final _SendInputDart _sendInputFn;
@@ -239,6 +253,7 @@ class WinNativeViewer {
   final _ReleaseAllDart _releaseAllFn;
   final _PollDart _pollFn;
   final _GetErrorDart _getErrorFn;
+  final _PollTransferDart? _pollTransferFn;
   final _OpenMenuDart _openMenuFn;
   final _SetTopInsetDart _setTopInsetFn;
   final _SetFullscreenDart _setFullscreenFn;
@@ -251,6 +266,7 @@ class WinNativeViewer {
   ffi.Pointer<ffi.Uint32> _scratchU32;
   ffi.Pointer<ffi.Int32> _scratchI32;
   ffi.Pointer<ffi.Uint8> _errBuf;
+  ffi.Pointer<ffi.Uint8> _transferBuf;
   bool _disposed = false;
 
   static ffi.Pointer<ffi.Uint8> _allocCString(_MallocDart mallocFn, String s) {
@@ -343,6 +359,14 @@ class WinNativeViewer {
       final pollFn = lib.lookupFunction<_PollNative, _PollDart>('zb_win_viewer_poll');
       final getErrorFn =
           lib.lookupFunction<_GetErrorNative, _GetErrorDart>('zb_win_viewer_get_error');
+      _PollTransferDart? pollTransferFn;
+      try {
+        pollTransferFn = lib.lookupFunction<_PollTransferNative, _PollTransferDart>(
+          'zb_win_viewer_poll_transfer',
+        );
+      } on Object {
+        pollTransferFn = null;
+      }
       final openMenuFn =
           lib.lookupFunction<_OpenMenuNative, _OpenMenuDart>('zb_win_viewer_open_menu');
       final setTopInsetFn =
@@ -380,10 +404,15 @@ class WinNativeViewer {
       final scratchU32 = mallocFn(7 * 4).cast<ffi.Uint32>();
       final scratchI32 = mallocFn(4 * 4).cast<ffi.Int32>();
       final errBuf = mallocFn(512).cast<ffi.Uint8>();
-      if (scratchU32 == ffi.nullptr || scratchI32 == ffi.nullptr || errBuf == ffi.nullptr) {
+      final transferBuf = mallocFn(1024).cast<ffi.Uint8>();
+      if (scratchU32 == ffi.nullptr ||
+          scratchI32 == ffi.nullptr ||
+          errBuf == ffi.nullptr ||
+          transferBuf == ffi.nullptr) {
         if (scratchU32 != ffi.nullptr) freeFn(scratchU32.cast());
         if (scratchI32 != ffi.nullptr) freeFn(scratchI32.cast());
         if (errBuf != ffi.nullptr) freeFn(errBuf.cast());
+        if (transferBuf != ffi.nullptr) freeFn(transferBuf.cast());
         destroyFn(handle);
         return null;
       }
@@ -396,6 +425,7 @@ class WinNativeViewer {
         releaseAllFn: releaseAllFn,
         pollFn: pollFn,
         getErrorFn: getErrorFn,
+        pollTransferFn: pollTransferFn,
         openMenuFn: openMenuFn,
         setTopInsetFn: setTopInsetFn,
         setFullscreenFn: setFullscreenFn,
@@ -407,6 +437,7 @@ class WinNativeViewer {
         scratchU32: scratchU32,
         scratchI32: scratchI32,
         errBuf: errBuf,
+        transferBuf: transferBuf,
       );
     } on Object {
       return null;
@@ -553,6 +584,21 @@ class WinNativeViewer {
     return utf8.decode(_errBuf.asTypedList(n), allowMalformed: true);
   }
 
+  /// Polls active/recent Windows drag-and-drop file transfer state JSON (empty when idle).
+  Map<String, Object?>? pollTransferStatus() {
+    final fn = _pollTransferFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return null;
+    final n = fn(_handle, _transferBuf, 1024);
+    if (n <= 0) return null;
+    try {
+      final raw = utf8.decode(_transferBuf.asTypedList(n), allowMalformed: true);
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, Object?> ? decoded : null;
+    } on Object {
+      return null;
+    }
+  }
+
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -571,6 +617,10 @@ class WinNativeViewer {
     if (_errBuf != ffi.nullptr) {
       _freeFn(_errBuf.cast());
       _errBuf = ffi.nullptr;
+    }
+    if (_transferBuf != ffi.nullptr) {
+      _freeFn(_transferBuf.cast());
+      _transferBuf = ffi.nullptr;
     }
   }
 }

@@ -741,8 +741,22 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let txQueueLock = NSLock()
     private let netSendQueue = DispatchQueue(label: "com.zerobound.livehost.netsend", qos: .userInteractive)
     private var pendingFrames: [(frameType: UInt8, payload: Data, isKey: Bool)] = []
+    private var pendingControlFrames: [(frameType: UInt8, payload: Data)] = []
     private var netSendScheduled = false
     private var waitingForKeyFrame = false
+
+    // Cross-device drag-and-drop file receiver state (0x04)
+    private struct IncomingFileTransfer {
+        let transferId: UInt32
+        let sanitizedName: String
+        let destDir: URL
+        let tmpURL: URL
+        let totalSize: UInt64
+        var received: UInt64
+        var handle: FileHandle?
+    }
+    private let fileTransferLock = NSLock()
+    private var activeFileTransfer: IncomingFileTransfer? = nil
     private let vtLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
@@ -910,10 +924,33 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         // 3. Start GPU ScreenCaptureKit stream using cached SCDisplay whenever available.
         startScreenCaptureStream()
 
-        // 3. Read 10B real-time input & dynamic config packets
+        // 3. Read 10B real-time input, dynamic config & 0x04 drag-drop file transfer packets
         var pkt = [UInt8](repeating: 0, count: 10)
+        var filePayloadBuf = [UInt8]()
         while !isSessionClosed() && readExact(&pkt, count: 10) {
             if pkt[0] == 0x05 { continue } // Ping
+            if pkt[0] == 0x04 {
+                let subKind = pkt[1]
+                let transferId = UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self) })
+                let payloadLen = Int(UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt32.self) }))
+                if payloadLen < 0 || payloadLen > 65_536 {
+                    cleanupActiveFileTransfer()
+                    sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "chunk_too_large")
+                    break
+                }
+                if payloadLen > 0 {
+                    if filePayloadBuf.count < payloadLen {
+                        filePayloadBuf = [UInt8](repeating: 0, count: payloadLen)
+                    }
+                    guard readExact(&filePayloadBuf, count: payloadLen) else { break }
+                }
+                handleIncomingFilePacket(
+                    subKind: subKind,
+                    transferId: transferId,
+                    payload: payloadLen > 0 ? Data(bytes: filePayloadBuf, count: payloadLen) : Data()
+                )
+                continue
+            }
             guard pkt[0] == 0x03 else { break }
             let kind = pkt[1]
             let a = Int32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: Int32.self) })
@@ -1329,16 +1366,38 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func enqueueControlFrame(frameType: UInt8, payload: Data) {
+        if isSessionClosed() { return }
+        txQueueLock.lock()
+        pendingControlFrames.append((frameType, payload))
+        let shouldSchedule = !netSendScheduled
+        if shouldSchedule { netSendScheduled = true }
+        txQueueLock.unlock()
+
+        if shouldSchedule {
+            netSendQueue.async { [weak self] in
+                self?.drainNetSendQueue()
+            }
+        }
+    }
+
     private func drainNetSendQueue() {
         while true {
             txQueueLock.lock()
-            if pendingFrames.isEmpty || isSessionClosed() {
+            if isSessionClosed() || (pendingControlFrames.isEmpty && pendingFrames.isEmpty) {
+                pendingControlFrames.removeAll(keepingCapacity: false)
                 pendingFrames.removeAll(keepingCapacity: false)
                 netSendScheduled = false
                 txQueueLock.unlock()
                 return
             }
-            let item = pendingFrames.removeFirst()
+            let item: (frameType: UInt8, payload: Data)
+            if !pendingControlFrames.isEmpty {
+                item = pendingControlFrames.removeFirst()
+            } else {
+                let vf = pendingFrames.removeFirst()
+                item = (vf.frameType, vf.payload)
+            }
             txQueueLock.unlock()
 
             let tsUs = UInt64(max(0, (CFAbsoluteTimeGetCurrent() - startTime) * 1_000_000.0))
@@ -1358,12 +1417,264 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             sendLock.unlock()
             if !ok2 {
                 txQueueLock.lock()
+                pendingControlFrames.removeAll(keepingCapacity: false)
                 pendingFrames.removeAll(keepingCapacity: false)
                 netSendScheduled = false
                 txQueueLock.unlock()
                 closeSession()
                 return
             }
+        }
+    }
+
+    // ---- Cross-Device Drag-and-Drop File Receiver (0x04) ----
+
+    private static func jsonEscape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s {
+            switch ch {
+            case "\"": out.append("\\\"")
+            case "\\": out.append("\\\\")
+            case "\n": out.append("\\n")
+            case "\r": out.append("\\r")
+            case "\t": out.append("\\t")
+            default:
+                if let ascii = ch.asciiValue, ascii < 0x20 { continue }
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private static func sanitizeTransferFilename(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 512 else { return nil }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("\\") { return nil }
+        let scalars = Array(trimmed.unicodeScalars)
+        if scalars.count >= 2 &&
+           ((scalars[0].value >= 65 && scalars[0].value <= 90) || (scalars[0].value >= 97 && scalars[0].value <= 122)) &&
+           scalars[1] == ":" {
+            return nil
+        }
+        if trimmed.contains("/") || trimmed.contains("\\") { return nil }
+        if trimmed == "." || trimmed == ".." { return nil }
+
+        let illegal: Set<Character> = ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"]
+        var cleaned = ""
+        cleaned.reserveCapacity(trimmed.count)
+        for ch in trimmed {
+            if let ascii = ch.asciiValue, ascii < 0x20 || ascii == 0x7F { continue }
+            cleaned.append(illegal.contains(ch) ? "_" : ch)
+        }
+        while cleaned.hasSuffix(".") || cleaned.hasSuffix(" ") {
+            cleaned.removeLast()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
+
+        let stemUpper = (cleaned.split(separator: ".", maxSplits: 1).first.map(String.init) ?? cleaned).uppercased()
+        let reserved: Set<String> = [
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ]
+        var finalName = reserved.contains(stemUpper) ? "_\(cleaned)" : cleaned
+        if finalName.utf8.count > 200 {
+            let ext = (finalName as NSString).pathExtension
+            if !ext.isEmpty && ext.utf8.count <= 16 {
+                let maxStem = max(1, 200 - ext.utf8.count - 1)
+                let base = (finalName as NSString).deletingPathExtension
+                var truncated = ""
+                for ch in base {
+                    if truncated.utf8.count + String(ch).utf8.count > maxStem { break }
+                    truncated.append(ch)
+                }
+                finalName = "\(truncated).\(ext)"
+            } else {
+                var truncated = ""
+                for ch in finalName {
+                    if truncated.utf8.count + String(ch).utf8.count > 200 { break }
+                    truncated.append(ch)
+                }
+                finalName = truncated
+            }
+        }
+        while finalName.hasSuffix(".") || finalName.hasSuffix(" ") {
+            finalName.removeLast()
+        }
+        guard !finalName.isEmpty, finalName != ".", finalName != ".." else { return nil }
+        return finalName
+    }
+
+    private func sendFileAck(transferId: UInt32, ok: Bool, savedPath: String, error: String) {
+        let json = "{\"transferId\":\(transferId),\"ok\":\(ok ? "true" : "false"),\"savedPath\":\"\(MacLiveSession.jsonEscape(savedPath))\",\"error\":\"\(MacLiveSession.jsonEscape(error))\"}"
+        if let data = json.data(using: .utf8) {
+            enqueueControlFrame(frameType: 0x04, payload: data)
+        }
+    }
+
+    private func cleanupActiveFileTransfer() {
+        fileTransferLock.lock()
+        let cur = activeFileTransfer
+        activeFileTransfer = nil
+        fileTransferLock.unlock()
+        if let cur = cur {
+            try? cur.handle?.close()
+            try? FileManager.default.removeItem(at: cur.tmpURL)
+        }
+    }
+
+    private func defaultFileDropDir() -> URL? {
+        let fm = FileManager.default
+        if let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask).first {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: desktop.path, isDirectory: &isDir), isDir.boolValue {
+                return desktop
+            }
+        }
+        if let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            let dir = downloads.appendingPathComponent("ZeroBound", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        return nil
+    }
+
+    private func allocateUniqueDestURL(dir: URL, sanitizedName: String) -> URL {
+        let fm = FileManager.default
+        let direct = dir.appendingPathComponent(sanitizedName, isDirectory: false)
+        if !fm.fileExists(atPath: direct.path) {
+            return direct
+        }
+        let ns = sanitizedName as NSString
+        let ext = ns.pathExtension
+        let stem = ext.isEmpty ? sanitizedName : ns.deletingPathExtension
+        for idx in 1...999 {
+            let candName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            let cand = dir.appendingPathComponent(candName, isDirectory: false)
+            if !fm.fileExists(atPath: cand.path) {
+                return cand
+            }
+        }
+        let ts = Int(Date().timeIntervalSince1970)
+        return dir.appendingPathComponent("\(ts)_\(sanitizedName)", isDirectory: false)
+    }
+
+    private func handleIncomingFilePacket(subKind: UInt8, transferId: UInt32, payload: Data) {
+        let maxTotalBytes: UInt64 = 4 * 1024 * 1024 * 1024
+        switch subKind {
+        case 1: // FILE_START
+            cleanupActiveFileTransfer()
+            guard payload.count >= 9, payload.count <= 512 else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "invalid_start_header")
+                return
+            }
+            let totalSize = UInt64(littleEndian: payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) })
+            guard totalSize <= maxTotalBytes else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "file_too_large")
+                return
+            }
+            guard let rawName = String(data: payload.subdata(in: 8..<payload.count), encoding: .utf8),
+                  let sanitized = MacLiveSession.sanitizeTransferFilename(rawName) else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "invalid_filename")
+                return
+            }
+            guard let destDir = defaultFileDropDir() else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "dest_dir_unavailable")
+                return
+            }
+            let tmpName = ".zb_\(getpid())_\(transferId)_\(Int(Date().timeIntervalSince1970 * 1000)).zbpart"
+            let tmpURL = destDir.appendingPathComponent(tmpName, isDirectory: false)
+            let tmpFd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard tmpFd >= 0 else {
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "create_temp_failed")
+                return
+            }
+            let fh = FileHandle(fileDescriptor: tmpFd, closeOnDealloc: true)
+            fileTransferLock.lock()
+            activeFileTransfer = IncomingFileTransfer(
+                transferId: transferId,
+                sanitizedName: sanitized,
+                destDir: destDir,
+                tmpURL: tmpURL,
+                totalSize: totalSize,
+                received: 0,
+                handle: fh
+            )
+            fileTransferLock.unlock()
+
+        case 2: // FILE_CHUNK
+            fileTransferLock.lock()
+            guard var cur = activeFileTransfer, cur.transferId == transferId else {
+                fileTransferLock.unlock()
+                return
+            }
+            let nextTotal = cur.received &+ UInt64(payload.count)
+            if nextTotal < cur.received || nextTotal > cur.totalSize || nextTotal > maxTotalBytes {
+                activeFileTransfer = nil
+                fileTransferLock.unlock()
+                try? cur.handle?.close()
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "size_overflow")
+                return
+            }
+            do {
+                try cur.handle?.write(contentsOf: payload)
+                cur.received = nextTotal
+                activeFileTransfer = cur
+                fileTransferLock.unlock()
+            } catch {
+                activeFileTransfer = nil
+                fileTransferLock.unlock()
+                try? cur.handle?.close()
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "disk_write_failed")
+            }
+
+        case 3: // FILE_FINISH
+            fileTransferLock.lock()
+            let taken = activeFileTransfer
+            activeFileTransfer = nil
+            fileTransferLock.unlock()
+            guard let cur = taken, cur.transferId == transferId, cur.received == cur.totalSize else {
+                if let cur = taken {
+                    try? cur.handle?.close()
+                    try? FileManager.default.removeItem(at: cur.tmpURL)
+                }
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "size_mismatch")
+                return
+            }
+            do {
+                try cur.handle?.synchronize()
+                try cur.handle?.close()
+            } catch {
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "flush_failed")
+                return
+            }
+            let dstURL = allocateUniqueDestURL(dir: cur.destDir, sanitizedName: cur.sanitizedName)
+            guard dstURL.deletingLastPathComponent().standardizedFileURL == cur.destDir.standardizedFileURL else {
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "invalid_dest_parent")
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: cur.tmpURL, to: dstURL)
+                let dirLabel = cur.destDir.lastPathComponent.caseInsensitiveCompare("Desktop") == .orderedSame
+                    ? "桌面"
+                    : "下载/ZeroBound"
+                sendFileAck(transferId: transferId, ok: true, savedPath: "\(dirLabel)/\(dstURL.lastPathComponent)", error: "")
+            } catch {
+                try? FileManager.default.removeItem(at: cur.tmpURL)
+                sendFileAck(transferId: transferId, ok: false, savedPath: "", error: "rename_failed")
+            }
+
+        case 4: // FILE_CANCEL
+            cleanupActiveFileTransfer()
+
+        default:
+            break
         }
     }
 
@@ -2153,7 +2464,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.unlock()
 
         releaseHeldInputs()
+        cleanupActiveFileTransfer()
         txQueueLock.lock()
+        pendingControlFrames.removeAll(keepingCapacity: false)
         pendingFrames.removeAll(keepingCapacity: false)
         txQueueLock.unlock()
         scToStop?.stopCapture { _ in }

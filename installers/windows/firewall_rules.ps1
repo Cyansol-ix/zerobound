@@ -32,7 +32,9 @@ $RuleNames = @(
     'ZeroBound-Service-UDP-In',
     'ZeroBound-Service-UDP-Out',
     'ZeroBound-Agent-UDP-In',
-    'ZeroBound-Agent-UDP-Out'
+    'ZeroBound-Agent-UDP-Out',
+    'ZeroBound-UI-UDP-In',
+    'ZeroBound-UI-UDP-Out'
 )
 
 function Test-NetSecurityAvailable {
@@ -60,6 +62,7 @@ function Install-ZeroBoundFirewallRules {
     $normalizedDir = $BaseDir.TrimEnd('\')
     $serviceExe = Join-Path $normalizedDir 'zb-service.exe'
     $agentExe = Join-Path $normalizedDir 'zb-agent.exe'
+    $uiExe = Join-Path $normalizedDir 'zb_ui.exe'
 
     # Idempotency: remove stale rules before creating clean rules
     Remove-ZeroBoundFirewallRules
@@ -152,6 +155,28 @@ function Install-ZeroBoundFirewallRules {
             -Program $agentExe `
             -Profile Domain,Private,Public `
             -Enabled True | Out-Null
+
+        New-NetFirewallRule `
+            -DisplayName 'ZeroBound-UI-UDP-In' `
+            -Group $RuleGroup `
+            -Description 'Allow ZeroBound UI (zb_ui.exe) UDP inbound for cross-network P2P hole punching.' `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol UDP `
+            -Program $uiExe `
+            -Profile Domain,Private,Public `
+            -Enabled True | Out-Null
+
+        New-NetFirewallRule `
+            -DisplayName 'ZeroBound-UI-UDP-Out' `
+            -Group $RuleGroup `
+            -Description 'Allow ZeroBound UI (zb_ui.exe) UDP outbound for cross-network P2P hole punching.' `
+            -Direction Outbound `
+            -Action Allow `
+            -Protocol UDP `
+            -Program $uiExe `
+            -Profile Domain,Private,Public `
+            -Enabled True | Out-Null
     } else {
         & netsh advfirewall firewall add rule name="ZeroBound-Discovery-UDP-47988-In" dir=in action=allow protocol=UDP localport=47988 profile=domain,private,public enable=yes | Out-Null
         & netsh advfirewall firewall add rule name="ZeroBound-Discovery-UDP-47988-Out" dir=out action=allow protocol=UDP remoteport=47988 profile=domain,private,public enable=yes | Out-Null
@@ -161,6 +186,8 @@ function Install-ZeroBoundFirewallRules {
         & netsh advfirewall firewall add rule name="ZeroBound-Service-UDP-Out" dir=out action=allow protocol=UDP program="$serviceExe" profile=domain,private,public enable=yes | Out-Null
         & netsh advfirewall firewall add rule name="ZeroBound-Agent-UDP-In" dir=in action=allow protocol=UDP program="$agentExe" profile=domain,private,public enable=yes | Out-Null
         & netsh advfirewall firewall add rule name="ZeroBound-Agent-UDP-Out" dir=out action=allow protocol=UDP program="$agentExe" profile=domain,private,public enable=yes | Out-Null
+        & netsh advfirewall firewall add rule name="ZeroBound-UI-UDP-In" dir=in action=allow protocol=UDP program="$uiExe" profile=domain,private,public enable=yes | Out-Null
+        & netsh advfirewall firewall add rule name="ZeroBound-UI-UDP-Out" dir=out action=allow protocol=UDP program="$uiExe" profile=domain,private,public enable=yes | Out-Null
     }
 }
 

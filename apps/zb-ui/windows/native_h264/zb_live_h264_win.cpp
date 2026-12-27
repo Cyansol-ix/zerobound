@@ -17,6 +17,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <timeapi.h>
 #include <setupapi.h>
 #include <d3d11_1.h>
@@ -448,6 +449,28 @@ struct ZbWindowStateManager {
 
     static void ApplyModernWindowFrame(HWND target) {
         if (!target || !IsWindow(target)) return;
+
+        // Explicitly bind crisp 16x16 (ICON_SMALL) & 32x32 (ICON_BIG) ZeroBound icons from
+        // `IDI_APP_ICON` (101) so Task Manager, Taskbar, and Titlebar never fall back to a
+        // cached or generic icon, and refresh the Windows Shell icon cache once per process.
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        const int big_cx = GetSystemMetrics(SM_CXICON);
+        const int big_cy = GetSystemMetrics(SM_CYICON);
+        const int sm_cx = GetSystemMetrics(SM_CXSMICON);
+        const int sm_cy = GetSystemMetrics(SM_CYSMICON);
+        HICON hbig = static_cast<HICON>(LoadImageW(
+            hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, big_cx, big_cy, LR_DEFAULTCOLOR | LR_SHARED));
+        HICON hsm = static_cast<HICON>(LoadImageW(
+            hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, sm_cx, sm_cy, LR_DEFAULTCOLOR | LR_SHARED));
+        if (hbig) {
+            SendMessageW(target, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hbig));
+            SetClassLongPtrW(target, GCLP_HICON, reinterpret_cast<LONG_PTR>(hbig));
+        }
+        if (hsm) {
+            SendMessageW(target, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hsm));
+            SetClassLongPtrW(target, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(hsm));
+        }
+
         HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
         if (!dwm) return;
         using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
@@ -1785,6 +1808,7 @@ struct ZbWinNativeViewer {
     HWND parent_hwnd = nullptr;
     HWND video_hwnd = nullptr;
     HWND stats_hwnd = nullptr;
+    HWND transfer_hwnd = nullptr;
     WNDPROC orig_parent_proc = nullptr;
     int32_t top_inset_dip = 34;
     bool popover_open = false;
@@ -1795,6 +1819,8 @@ struct ZbWinNativeViewer {
     WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
     int last_stats_w = 0;
     int last_stats_h = 0;
+    int last_transfer_w = 0;
+    int last_transfer_h = 0;
 
     // Network config
     std::string host;
@@ -1815,6 +1841,7 @@ struct ZbWinNativeViewer {
     };
     std::mutex send_mu;
     SOCKET sock = INVALID_SOCKET;
+    std::atomic<SOCKET> active_sock{INVALID_SOCKET};
     std::mutex input_q_mu;
     std::condition_variable input_q_cv;
     bool has_pending_move = false;
@@ -1825,6 +1852,28 @@ struct ZbWinNativeViewer {
     std::set<uint16_t> pressed_keys;
     std::set<int32_t> pressed_btns;
     std::thread input_worker;
+
+    // Cross-device drag-and-drop file transfer queue & status (0x04)
+    struct TransferUiState {
+        uint64_t version = 0;
+        uint32_t transfer_id = 0;
+        std::string name_utf8;
+        std::string saved_path_utf8;
+        std::string error_utf8;
+        uint64_t total_bytes = 0;
+        uint64_t sent_bytes = 0;
+        bool active = false;
+        bool completed = false;
+        bool ok = true;
+        std::chrono::steady_clock::time_point hide_after_tp{};
+    };
+    std::mutex file_q_mu;
+    std::condition_variable file_q_cv;
+    std::deque<std::wstring> file_queue;
+    std::mutex transfer_mu;
+    TransferUiState transfer_state;
+    uint32_t next_transfer_id = 1;
+    std::thread file_worker;
 
     // D3D11 + DXGI SwapChain + D3D11VA MFT (owned strictly by worker thread)
     ComPtr<ID3D11Device> device;
@@ -1867,8 +1916,369 @@ struct ZbWinNativeViewer {
 
     static constexpr const wchar_t* kVideoWndClass = L"ZeroBoundNativeVideoChildWnd";
     static constexpr const wchar_t* kStatsHudClass = L"ZeroBoundStatsOverlayHud";
+    static constexpr const wchar_t* kTransferHudClass = L"ZeroBoundTransferOverlayHud";
     static constexpr const wchar_t* kParentProp = L"ZB_NATIVE_VIEWER_PTR";
     static constexpr UINT kMsgRefreshStats = WM_APP + 11;
+    static constexpr UINT kMsgRefreshTransfer = WM_APP + 12;
+
+    static std::string WideToUtf8(const std::wstring& ws) {
+        if (ws.empty()) return std::string();
+        int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) return std::string();
+        std::string out(static_cast<size_t>(needed), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+        return out;
+    }
+
+    static std::wstring Utf8ToWide(const std::string& s) {
+        if (s.empty()) return std::wstring();
+        int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (needed <= 0) return std::wstring();
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+        return out;
+    }
+
+    static std::string JsonEscape(const std::string& s) {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (unsigned char c : s) {
+            if (c == '"') out += "\\\"";
+            else if (c == '\\') out += "\\\\";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else if (c >= 0x20) out.push_back(static_cast<char>(c));
+        }
+        return out;
+    }
+
+    static std::string ExtractJsonStringField(const std::string& json, const char* key) {
+        std::string pat = std::string("\"") + key + "\"";
+        size_t pos = json.find(pat);
+        if (pos == std::string::npos) return "";
+        pos = json.find(':', pos + pat.size());
+        if (pos == std::string::npos) return "";
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+        if (pos >= json.size() || json[pos] != '"') return "";
+        ++pos;
+        std::string out;
+        while (pos < json.size()) {
+            char c = json[pos++];
+            if (c == '"') break;
+            if (c == '\\' && pos < json.size()) {
+                out.push_back(json[pos++]);
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+    static bool ExtractJsonBoolField(const std::string& json, const char* key, bool fallback) {
+        std::string pat = std::string("\"") + key + "\"";
+        size_t pos = json.find(pat);
+        if (pos == std::string::npos) return fallback;
+        pos = json.find(':', pos + pat.size());
+        if (pos == std::string::npos) return fallback;
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+        if (json.compare(pos, 4, "true") == 0) return true;
+        if (json.compare(pos, 5, "false") == 0) return false;
+        return fallback;
+    }
+
+    static void EnableUipiDragDrop(HWND h) {
+        if (!h) return;
+        // Critical: zb_ui.exe runs elevated (requireAdministrator), so Windows UIPI blocks
+        // WM_DROPFILES from non-elevated File Explorer unless explicitly allowlisted!
+        ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(h, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
+        DragAcceptFiles(h, TRUE);
+    }
+
+    void EnqueueDroppedFiles(const std::vector<std::wstring>& paths) {
+        if (paths.empty() || state.load(std::memory_order_acquire) != 1) return;
+        {
+            std::lock_guard<std::mutex> lk(file_q_mu);
+            for (const auto& p : paths) {
+                if (!p.empty()) file_queue.push_back(p);
+            }
+        }
+        file_q_cv.notify_one();
+    }
+
+    void HandleDropFilesMessage(HDROP hdrop) {
+        if (!hdrop) return;
+        const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::wstring> paths;
+        paths.reserve(std::min<UINT>(count, 64));
+        for (UINT i = 0; i < count && i < 64; ++i) {
+            const UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+            if (len > 0 && len < 32768) {
+                std::wstring buf(len + 1, L'\0');
+                if (DragQueryFileW(hdrop, i, buf.data(), len + 1) > 0) {
+                    buf.resize(wcslen(buf.c_str()));
+                    paths.push_back(std::move(buf));
+                }
+            }
+        }
+        DragFinish(hdrop);
+        EnqueueDroppedFiles(paths);
+    }
+
+    void NotifyTransferHudRefresh() {
+        if (transfer_hwnd) {
+            PostMessageW(transfer_hwnd, kMsgRefreshTransfer, 0, 0);
+        }
+    }
+
+    bool SendFileFrame(uint8_t sub_kind, uint32_t transfer_id, const uint8_t* data, uint32_t len) {
+        uint8_t hdr[10]{};
+        hdr[0] = 0x04;
+        hdr[1] = sub_kind;
+        std::memcpy(hdr + 2, &transfer_id, 4);
+        std::memcpy(hdr + 6, &len, 4);
+        std::lock_guard<std::mutex> lk(send_mu);
+        if (!SendPacketRawLocked(hdr, 10)) return false;
+        if (len > 0 && data) {
+            return SendPacketRawLocked(data, static_cast<int>(len));
+        }
+        return true;
+    }
+
+    void FileWorkerLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        constexpr uint64_t kMaxFileBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        std::vector<uint8_t> chunk_buf(65536);
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            std::wstring path;
+            {
+                std::unique_lock<std::mutex> lk(file_q_mu);
+                file_q_cv.wait(lk, [this]() {
+                    return stop_flag.load(std::memory_order_acquire) || !file_queue.empty();
+                });
+                if (stop_flag.load(std::memory_order_acquire)) break;
+                path = std::move(file_queue.front());
+                file_queue.pop_front();
+            }
+
+            size_t slash = path.find_last_of(L"\\/");
+            std::wstring base_w = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+            std::string name_utf8 = WideToUtf8(base_w);
+
+            DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                {
+                    std::lock_guard<std::mutex> lk(transfer_mu);
+                    transfer_state.version++;
+                    transfer_state.transfer_id = 0;
+                    transfer_state.name_utf8 = name_utf8;
+                    transfer_state.saved_path_utf8.clear();
+                    transfer_state.error_utf8 = "暂不支持直接拖拽文件夹，请拖入文件";
+                    transfer_state.total_bytes = 0;
+                    transfer_state.sent_bytes = 0;
+                    transfer_state.active = true;
+                    transfer_state.completed = true;
+                    transfer_state.ok = false;
+                    transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                }
+                NotifyTransferHudRefresh();
+                continue;
+            }
+
+            HANDLE hf = CreateFileW(
+                path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+
+            LARGE_INTEGER fsize{};
+            if (!GetFileSizeEx(hf, &fsize) || fsize.QuadPart < 0 ||
+                static_cast<uint64_t>(fsize.QuadPart) > kMaxFileBytes ||
+                name_utf8.empty() || name_utf8.size() > 480) {
+                CloseHandle(hf);
+                {
+                    std::lock_guard<std::mutex> lk(transfer_mu);
+                    transfer_state.version++;
+                    transfer_state.transfer_id = 0;
+                    transfer_state.name_utf8 = name_utf8;
+                    transfer_state.saved_path_utf8.clear();
+                    transfer_state.error_utf8 = "文件超过 4 GB 限制或文件名无效";
+                    transfer_state.total_bytes = 0;
+                    transfer_state.sent_bytes = 0;
+                    transfer_state.active = true;
+                    transfer_state.completed = true;
+                    transfer_state.ok = false;
+                    transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                }
+                NotifyTransferHudRefresh();
+                continue;
+            }
+
+            const uint64_t total_size = static_cast<uint64_t>(fsize.QuadPart);
+            uint32_t tid = 1;
+            {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                tid = next_transfer_id++;
+                if (next_transfer_id == 0) next_transfer_id = 1;
+                transfer_state.version++;
+                transfer_state.transfer_id = tid;
+                transfer_state.name_utf8 = name_utf8;
+                transfer_state.saved_path_utf8.clear();
+                transfer_state.error_utf8.clear();
+                transfer_state.total_bytes = total_size;
+                transfer_state.sent_bytes = 0;
+                transfer_state.active = true;
+                transfer_state.completed = false;
+                transfer_state.ok = true;
+            }
+            NotifyTransferHudRefresh();
+
+            std::vector<uint8_t> start_payload(8 + name_utf8.size());
+            std::memcpy(start_payload.data(), &total_size, 8);
+            std::memcpy(start_payload.data() + 8, name_utf8.data(), name_utf8.size());
+
+            bool failed = !SendFileFrame(1, tid, start_payload.data(), static_cast<uint32_t>(start_payload.size()));
+            uint64_t sent = 0;
+            auto last_ui_tp = std::chrono::steady_clock::now();
+
+            while (!failed && !stop_flag.load(std::memory_order_acquire)) {
+                DWORD got = 0;
+                if (!ReadFile(hf, chunk_buf.data(), static_cast<DWORD>(chunk_buf.size()), &got, nullptr)) {
+                    failed = true;
+                    break;
+                }
+                if (got == 0) break;
+                if (!SendFileFrame(2, tid, chunk_buf.data(), static_cast<uint32_t>(got))) {
+                    failed = true;
+                    break;
+                }
+                sent += got;
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_tp).count() >= 80 ||
+                    sent >= total_size) {
+                    last_ui_tp = now;
+                    {
+                        std::lock_guard<std::mutex> lk(transfer_mu);
+                        if (transfer_state.transfer_id == tid) {
+                            transfer_state.version++;
+                            transfer_state.sent_bytes = sent;
+                        }
+                    }
+                    NotifyTransferHudRefresh();
+                }
+                // Gentle 1ms pacing so 0x03 real-time input never stalls behind large files.
+                Sleep(1);
+            }
+            CloseHandle(hf);
+
+            if (failed || stop_flag.load(std::memory_order_acquire)) {
+                if (!stop_flag.load(std::memory_order_acquire)) {
+                    SendFileFrame(4, tid, nullptr, 0);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(transfer_mu);
+                    transfer_state.version++;
+                    transfer_state.completed = true;
+                    transfer_state.ok = false;
+                    transfer_state.error_utf8 = "文件传输中断";
+                    transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                }
+                NotifyTransferHudRefresh();
+                continue;
+            }
+
+            if (!SendFileFrame(3, tid, nullptr, 0)) {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                transfer_state.version++;
+                transfer_state.completed = true;
+                transfer_state.ok = false;
+                transfer_state.error_utf8 = "发送完成确认失败";
+                transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                NotifyTransferHudRefresh();
+            }
+        }
+    }
+
+    static uint32_t ExtractJsonU32Field(const std::string& json, const char* key) {
+        std::string pat = std::string("\"") + key + "\"";
+        size_t pos = json.find(pat);
+        if (pos == std::string::npos) return 0;
+        pos = json.find(':', pos + pat.size());
+        if (pos == std::string::npos) return 0;
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+        if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return 0;
+        return static_cast<uint32_t>(std::strtoul(json.c_str() + pos, nullptr, 10));
+    }
+
+    void HandleFileAckFrame(const uint8_t* data, size_t len) {
+        std::string json(reinterpret_cast<const char*>(data), len);
+        const uint32_t ack_tid = ExtractJsonU32Field(json, "transferId");
+        const bool ok = ExtractJsonBoolField(json, "ok", false);
+        const std::string saved = ExtractJsonStringField(json, "savedPath");
+        const std::string err = ExtractJsonStringField(json, "error");
+        {
+            std::lock_guard<std::mutex> lk(transfer_mu);
+            // Ignore late ACK for an earlier file if a newer file is already streaming.
+            if (ack_tid != 0 && transfer_state.transfer_id != 0 &&
+                !transfer_state.completed && ack_tid != transfer_state.transfer_id) {
+                return;
+            }
+            transfer_state.version++;
+            transfer_state.active = true;
+            transfer_state.completed = true;
+            transfer_state.ok = ok;
+            if (ok) {
+                transfer_state.sent_bytes = transfer_state.total_bytes;
+                transfer_state.saved_path_utf8 = saved;
+                transfer_state.error_utf8.clear();
+            } else {
+                transfer_state.error_utf8 = err.empty() ? "远端保存文件失败" : err;
+            }
+            transfer_state.hide_after_tp = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        }
+        NotifyTransferHudRefresh();
+    }
+
+    std::string GetTransferStatusJson() {
+        bool expired = false;
+        std::string out;
+        {
+            std::lock_guard<std::mutex> lk(transfer_mu);
+            if (!transfer_state.active) return "";
+            if (transfer_state.completed && std::chrono::steady_clock::now() >= transfer_state.hide_after_tp) {
+                transfer_state.active = false;
+                expired = true;
+            } else {
+                char buf[1024]{};
+                int n = std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"version\":%llu,\"transferId\":%u,\"name\":\"%s\",\"totalBytes\":%llu,\"sentBytes\":%llu,\"completed\":%s,\"ok\":%s,\"savedPath\":\"%s\",\"error\":\"%s\"}",
+                    static_cast<unsigned long long>(transfer_state.version),
+                    transfer_state.transfer_id,
+                    JsonEscape(transfer_state.name_utf8).c_str(),
+                    static_cast<unsigned long long>(transfer_state.total_bytes),
+                    static_cast<unsigned long long>(transfer_state.sent_bytes),
+                    transfer_state.completed ? "true" : "false",
+                    transfer_state.ok ? "true" : "false",
+                    JsonEscape(transfer_state.saved_path_utf8).c_str(),
+                    JsonEscape(transfer_state.error_utf8).c_str());
+                if (n > 0) {
+                    out.assign(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+                }
+            }
+        }
+        if (expired) {
+            NotifyTransferHudRefresh();
+            return "";
+        }
+        return out;
+    }
 
     void SetError(const std::string& msg, int32_t st = 2) {
         {
@@ -1921,6 +2331,43 @@ struct ZbWinNativeViewer {
                 InvalidateRect(stats_hwnd, nullptr, FALSE);
             } else {
                 ShowWindow(stats_hwnd, SW_HIDE);
+            }
+        }
+
+        // Bottom-center dark translucent drag-and-drop file transfer toast
+        if (transfer_hwnd) {
+            bool show_tr = false;
+            {
+                std::lock_guard<std::mutex> lk(transfer_mu);
+                if (transfer_state.active) {
+                    if (transfer_state.completed &&
+                        std::chrono::steady_clock::now() >= transfer_state.hide_after_tp) {
+                        transfer_state.active = false;
+                    } else {
+                        show_tr = true;
+                    }
+                }
+            }
+            if (!minimized && show_tr && state.load(std::memory_order_relaxed) == 1) {
+                const int tw = DipToPx(340);
+                const int th = DipToPx(44);
+                const int margin = DipToPx(16);
+                POINT pt{std::max(0, (cw - tw) / 2), std::max(0, ch - th - margin)};
+                ClientToScreen(parent_hwnd, &pt);
+                SetWindowPos(
+                    transfer_hwnd, nullptr, pt.x, pt.y, tw, th,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if (tw != last_transfer_w || th != last_transfer_h) {
+                    HRGN rgn = CreateRoundRectRgn(0, 0, tw + 1, th + 1, DipToPx(10), DipToPx(10));
+                    if (rgn && !SetWindowRgn(transfer_hwnd, rgn, TRUE)) {
+                        DeleteObject(rgn);
+                    }
+                    last_transfer_w = tw;
+                    last_transfer_h = th;
+                }
+                InvalidateRect(transfer_hwnd, nullptr, FALSE);
+            } else {
+                ShowWindow(transfer_hwnd, SW_HIDE);
             }
         }
     }
@@ -2329,6 +2776,94 @@ struct ZbWinNativeViewer {
             case WM_KILLFOCUS:
                 self->ReleaseAllHeld();
                 return 0;
+            case WM_DROPFILES:
+                self->HandleDropFilesMessage(reinterpret_cast<HDROP>(wp));
+                return 0;
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    static LRESULT CALLBACK TransferHudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case kMsgRefreshTransfer:
+                self->UpdateFloatingOverlays();
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH bg = CreateSolidBrush(RGB(22, 29, 41));
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg);
+
+                std::wstring line;
+                double pct = 0.0;
+                bool done = false;
+                bool ok = true;
+                {
+                    std::lock_guard<std::mutex> lk(self->transfer_mu);
+                    done = self->transfer_state.completed;
+                    ok = self->transfer_state.ok;
+                    if (self->transfer_state.total_bytes > 0) {
+                        pct = std::clamp(
+                            static_cast<double>(self->transfer_state.sent_bytes) /
+                                static_cast<double>(self->transfer_state.total_bytes),
+                            0.0, 1.0);
+                    } else if (done && ok) {
+                        pct = 1.0;
+                    }
+                    if (!done) {
+                        line = L"正在传输 " + Utf8ToWide(self->transfer_state.name_utf8) +
+                               L"  " + std::to_wstring(static_cast<int>(std::lround(pct * 100.0))) + L"%";
+                    } else if (ok) {
+                        std::string dst = self->transfer_state.saved_path_utf8.empty()
+                            ? self->transfer_state.name_utf8
+                            : self->transfer_state.saved_path_utf8;
+                        line = L"✓ 已保存至远端：" + Utf8ToWide(dst);
+                    } else {
+                        line = L"✕ 传输失败：" + Utf8ToWide(self->transfer_state.error_utf8);
+                    }
+                }
+
+                const int font_h = -self->DipToPx(12);
+                HFONT font = CreateFontW(
+                    font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+                HGDIOBJ old_font = SelectObject(hdc, font);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, !done ? RGB(236, 242, 248) : (ok ? RGB(134, 239, 172) : RGB(252, 165, 165)));
+                RECT trc = rc;
+                const int pad = self->DipToPx(12);
+                trc.left += pad;
+                trc.right -= pad;
+                trc.top += self->DipToPx(7);
+                trc.bottom = rc.bottom - self->DipToPx(12);
+                DrawTextW(hdc, line.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(hdc, old_font);
+                DeleteObject(font);
+
+                // Slim bottom progress bar
+                RECT bar_bg{pad, rc.bottom - self->DipToPx(8), rc.right - pad, rc.bottom - self->DipToPx(5)};
+                HBRUSH br_track = CreateSolidBrush(RGB(51, 65, 85));
+                FillRect(hdc, &bar_bg, br_track);
+                DeleteObject(br_track);
+                RECT bar_fg = bar_bg;
+                bar_fg.right = bar_bg.left + static_cast<LONG>(std::lround((bar_bg.right - bar_bg.left) * pct));
+                HBRUSH br_fill = CreateSolidBrush(!done ? RGB(37, 99, 235) : (ok ? RGB(34, 197, 94) : RGB(239, 68, 68)));
+                FillRect(hdc, &bar_fg, br_fill);
+                DeleteObject(br_fill);
+
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             default:
                 break;
         }
@@ -2402,6 +2937,10 @@ struct ZbWinNativeViewer {
 
     static LRESULT CALLBACK ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetPropW(hwnd, kParentProp));
+        if (self && msg == WM_DROPFILES) {
+            self->HandleDropFilesMessage(reinterpret_cast<HDROP>(wp));
+            return 0;
+        }
         WNDPROC orig = self ? self->orig_parent_proc : nullptr;
         LRESULT res = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
         if (self) {
@@ -2441,6 +2980,14 @@ struct ZbWinNativeViewer {
         swc.lpszClassName = kStatsHudClass;
         RegisterClassExW(&swc);
 
+        WNDCLASSEXW twc{};
+        twc.cbSize = sizeof(twc);
+        twc.style = CS_HREDRAW | CS_VREDRAW;
+        twc.lpfnWndProc = TransferHudWndProc;
+        twc.hInstance = GetModuleHandleW(nullptr);
+        twc.lpszClassName = kTransferHudClass;
+        RegisterClassExW(&twc);
+
         RECT prc{};
         GetClientRect(parent_hwnd, &prc);
         const int top_px = TopBarPx();
@@ -2465,11 +3012,24 @@ struct ZbWinNativeViewer {
             SetLayeredWindowAttributes(stats_hwnd, 0, 198, LWA_ALPHA);
         }
 
+        transfer_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kTransferHudClass, L"",
+            WS_POPUP,
+            0, 0, 340, 44,
+            parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (transfer_hwnd) {
+            SetWindowLongPtrW(transfer_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            SetLayeredWindowAttributes(transfer_hwnd, 0, 232, LWA_ALPHA);
+        }
+
         EnumChildWindows(parent_hwnd, EnsureChildClipSiblingsProc, 0);
         SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         SetPropW(parent_hwnd, kParentProp, this);
         orig_parent_proc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ParentSubclassProc)));
+        EnableUipiDragDrop(parent_hwnd);
+        EnableUipiDragDrop(video_hwnd);
         return true;
     }
 
@@ -2492,6 +3052,11 @@ struct ZbWinNativeViewer {
             }
             RemovePropW(parent_hwnd, kParentProp);
             orig_parent_proc = nullptr;
+        }
+        if (transfer_hwnd) {
+            SetWindowLongPtrW(transfer_hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(transfer_hwnd);
+            transfer_hwnd = nullptr;
         }
         if (stats_hwnd) {
             SetWindowLongPtrW(stats_hwnd, GWLP_USERDATA, 0);
@@ -3041,6 +3606,7 @@ struct ZbWinNativeViewer {
         {
             std::lock_guard<std::mutex> lk(send_mu);
             sock = s;
+            active_sock.store(s, std::memory_order_release);
         }
 
         std::string pin6 = (pin.size() == 6) ? pin : "000000";
@@ -3050,6 +3616,7 @@ struct ZbWinNativeViewer {
             std::lock_guard<std::mutex> lk(send_mu);
             if (!SendPacketRawLocked(hello, 10)) {
                 SetError("握手发送失败");
+                active_sock.store(INVALID_SOCKET, std::memory_order_release);
                 closesocket(s);
                 sock = INVALID_SOCKET;
                 CoUninitialize();
@@ -3061,6 +3628,7 @@ struct ZbWinNativeViewer {
         if (!RecvExact(s, reply, 8)) {
             SetError("远端主机未响应握手");
             std::lock_guard<std::mutex> lk(send_mu);
+            active_sock.store(INVALID_SOCKET, std::memory_order_release);
             closesocket(s);
             sock = INVALID_SOCKET;
             CoUninitialize();
@@ -3069,6 +3637,7 @@ struct ZbWinNativeViewer {
         if (reply[0] == 'Z' && reply[1] == 'B' && reply[2] == 'P' && reply[3] == 'M') {
             SetError("Mac 被控端尚未完成「录屏与系统录音」授权（请在 Mac 端 ZeroBound 主界面点击授权后重启）", 3);
             std::lock_guard<std::mutex> lk(send_mu);
+            active_sock.store(INVALID_SOCKET, std::memory_order_release);
             closesocket(s);
             sock = INVALID_SOCKET;
             CoUninitialize();
@@ -3077,6 +3646,7 @@ struct ZbWinNativeViewer {
         if (reply[0] != 'Z' || reply[1] != 'B' || reply[2] != 'O' || reply[3] != 'K') {
             SetError("配对密码错误或被控端拒绝连接");
             std::lock_guard<std::mutex> lk(send_mu);
+            active_sock.store(INVALID_SOCKET, std::memory_order_release);
             closesocket(s);
             sock = INVALID_SOCKET;
             CoUninitialize();
@@ -3097,6 +3667,7 @@ struct ZbWinNativeViewer {
         if (!InitHardwareDecoder(host_w, host_h, static_cast<uint32_t>(std::max(15, init_fps)))) {
             SetError("初始化 Windows D3D11VA 硬件解码器失败");
             std::lock_guard<std::mutex> lk(send_mu);
+            active_sock.store(INVALID_SOCKET, std::memory_order_release);
             closesocket(s);
             sock = INVALID_SOCKET;
             CoUninitialize();
@@ -3174,6 +3745,10 @@ struct ZbWinNativeViewer {
             }
             rx_space_cv.notify_one();
 
+            if (frame.ftype == 0x04) {
+                HandleFileAckFrame(frame.data.data(), frame.data.size());
+                continue;
+            }
             if (frame.ftype == 0x02) {
                 if (DecodeAndPresentAnnexB(frame.data.data(), static_cast<uint32_t>(frame.data.size()))) {
                     frames_in_win++;
@@ -3191,6 +3766,7 @@ struct ZbWinNativeViewer {
                 if (stats_hwnd && stats_hud_visible.load(std::memory_order_relaxed)) {
                     PostMessageW(stats_hwnd, kMsgRefreshStats, 0, 0);
                 }
+                NotifyTransferHudRefresh();
                 frames_in_win = 0;
                 bytes_in_win = 0;
                 win_start = now;
@@ -3200,28 +3776,20 @@ struct ZbWinNativeViewer {
         if (!stop_flag.load(std::memory_order_acquire)) {
             SetError("远端连接已断开");
         }
-        // Unblock recv_worker cleanly under rx_mu + shutdown() BEFORE joining, and only call
-        // closesocket() AFTER recv_worker has exited (eliminates lost-wakeup deadlock & FD reuse!).
+        // Unblock recv_worker cleanly without risking lock contention on send_mu; defer final
+        // closesocket() to Shutdown() (after file_worker & input_worker have also exited!) or
+        // close cleanly here only if Shutdown() is not running.
         {
             std::lock_guard<std::mutex> lk(rx_mu);
             rx_eof = true;
         }
         rx_space_cv.notify_all();
-        {
-            std::lock_guard<std::mutex> lk(send_mu);
-            if (sock != INVALID_SOCKET) {
-                shutdown(sock, SD_BOTH);
-            }
+        SOCKET s_shut = active_sock.load(std::memory_order_acquire);
+        if (s_shut != INVALID_SOCKET) {
+            shutdown(s_shut, SD_BOTH);
         }
         if (recv_worker.joinable()) {
             recv_worker.join();
-        }
-        {
-            std::lock_guard<std::mutex> lk(send_mu);
-            if (sock != INVALID_SOCKET) {
-                closesocket(sock);
-                sock = INVALID_SOCKET;
-            }
         }
         dec_mft.Reset();
         sc_out_view.Reset();
@@ -3241,22 +3809,25 @@ struct ZbWinNativeViewer {
         {
             std::lock_guard<std::mutex> lk1(input_q_mu);
             std::lock_guard<std::mutex> lk2(rx_mu);
+            std::lock_guard<std::mutex> lk3(file_q_mu);
             stop_flag.store(true, std::memory_order_release);
             rx_eof = true;
         }
         input_q_cv.notify_all();
+        file_q_cv.notify_all();
         rx_cv.notify_all();
         rx_space_cv.notify_all();
+        // Immediately shutdown(SD_BOTH) via lock-free atomic socket handle BEFORE joining any
+        // worker so a stalled 64 KiB file upload in ::send() never deadlocks Shutdown()!
+        SOCKET s_shut = active_sock.load(std::memory_order_acquire);
+        if (s_shut != INVALID_SOCKET) {
+            shutdown(s_shut, SD_BOTH);
+        }
         if (input_worker.joinable()) {
             input_worker.join();
         }
-        ReleaseAllHeld();
-        // Only shutdown() here so worker joins recv_worker cleanly before closesocket()!
-        {
-            std::lock_guard<std::mutex> lk(send_mu);
-            if (sock != INVALID_SOCKET) {
-                shutdown(sock, SD_BOTH);
-            }
+        if (file_worker.joinable()) {
+            file_worker.join();
         }
         if (worker.joinable()) {
             worker.join();
@@ -3266,6 +3837,9 @@ struct ZbWinNativeViewer {
         }
         {
             std::lock_guard<std::mutex> lk(send_mu);
+            pressed_keys.clear();
+            pressed_btns.clear();
+            active_sock.store(INVALID_SOCKET, std::memory_order_release);
             if (sock != INVALID_SOCKET) {
                 closesocket(sock);
                 sock = INVALID_SOCKET;
@@ -3407,6 +3981,7 @@ __declspec(dllexport) ZbWinNativeViewer* zb_win_viewer_create(
         return nullptr;
     }
     v->input_worker = std::thread([v]() { v->InputWorkerLoop(); });
+    v->file_worker = std::thread([v]() { v->FileWorkerLoop(); });
     v->worker = std::thread([v]() { v->WorkerLoop(); });
     return v;
 }
@@ -3527,6 +4102,29 @@ __declspec(dllexport) int32_t zb_win_viewer_get_error(
     std::memcpy(out_buf, v->last_error.data(), n);
     out_buf[n] = '\0';
     return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_poll_transfer(
+    ZbWinNativeViewer* v, char* out_buf, uint32_t cap) {
+    if (!v || !out_buf || cap == 0) return 0;
+    std::string json = v->GetTransferStatusJson();
+    if (json.empty()) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    const size_t n = std::min<size_t>(json.size(), cap - 1);
+    std::memcpy(out_buf, json.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_send_file(
+    ZbWinNativeViewer* v, const char* utf8_path) {
+    if (!v || !utf8_path || !utf8_path[0]) return 0;
+    std::wstring wp = ZbWinNativeViewer::Utf8ToWide(std::string(utf8_path));
+    if (wp.empty()) return 0;
+    v->EnqueueDroppedFiles({wp});
+    return 1;
 }
 
 __declspec(dllexport) int32_t zb_win_window_state_init(int32_t is_viewer) {

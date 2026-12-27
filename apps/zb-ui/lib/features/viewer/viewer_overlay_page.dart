@@ -770,6 +770,29 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                       child: _buildBottomRightStatsHud(metrics),
                     ),
                   ),
+
+                // 7. Cross-Device Drag-and-Drop Hover Guide Overlay (macOS; non-blocking)
+                if (ctrl.fileDropHovering && !ctrl.isWinNativeViewerActive)
+                  Positioned.fill(
+                    top: videoTopPadding,
+                    child: IgnorePointer(
+                      child: _buildFileDropHoverOverlay(),
+                    ),
+                  ),
+
+                // 8. Bottom-Center Floating File Transfer Progress / Saved Toast (macOS)
+                //    (Windows displays a matching native WS_EX_LAYERED toast above D3D11 SwapChain.)
+                if (ctrl.activeDragTransfer != null && !ctrl.isWinNativeViewerActive)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 16,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: _buildDragTransferToast(ctrl.activeDragTransfer!),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -778,8 +801,138 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     );
   }
 
+  Widget _buildFileDropHoverOverlay() {
+    return Container(
+      color: const Color(0x331677FF),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+          decoration: BoxDecoration(
+            color: const Color(0xEC0F172A),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFF60A5FA), width: 1.5),
+            boxShadow: const <BoxShadow>[
+              BoxShadow(color: Color(0x55000000), blurRadius: 20, offset: Offset(0, 8)),
+            ],
+          ),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.file_upload_outlined, color: Color(0xFF60A5FA), size: 22),
+              SizedBox(width: 10),
+              Text(
+                '松开鼠标即可将文件传输到远端桌面',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDragTransferToast(ActiveDragTransferStatus tr) {
+    final pct = (tr.progress * 100).round();
+    final Color accent = !tr.completed
+        ? const Color(0xFF3B82F6)
+        : (tr.ok ? const Color(0xFF22C55E) : const Color(0xFFEF4444));
+    final String titleText;
+    if (!tr.completed) {
+      titleText = '正在传输 ${tr.fileName}  $pct%';
+    } else if (tr.ok) {
+      final dst = tr.savedPath.isNotEmpty ? tr.savedPath : tr.fileName;
+      titleText = '已保存至远端：$dst';
+    } else {
+      titleText = '传输失败：${tr.error.isNotEmpty ? tr.error : tr.fileName}';
+    }
+
+    return Container(
+      constraints: const BoxConstraints(minWidth: 260, maxWidth: 420),
+      padding: const EdgeInsets.fromLTRB(14, 9, 14, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xE8161D29),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: accent.withValues(alpha: 0.45)),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(color: Color(0x4D000000), blurRadius: 14, offset: Offset(0, 6)),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                !tr.completed
+                    ? Icons.upload_file_rounded
+                    : (tr.ok ? Icons.check_circle_rounded : Icons.error_outline_rounded),
+                size: 15,
+                color: accent,
+              ),
+              const SizedBox(width: 7),
+              Flexible(
+                child: Text(
+                  titleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFECF2F8),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(
+              value: tr.completed ? 1.0 : tr.progress,
+              minHeight: 3,
+              backgroundColor: const Color(0xFF334155),
+              valueColor: AlwaysStoppedAnimation<Color>(accent),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Crisp 34px UU Remote windowed top bar (Fig 4): ONLY hostname + active screen pill +
   /// green signal bars + elapsed timer on the left, and clean "控制中心" on the right.
+  Widget _buildTopBarTransferPill(ActiveDragTransferStatus tr) {
+    final pct = (tr.progress * 100).round();
+    final Color fg = !tr.completed
+        ? const Color(0xFF1677FF)
+        : (tr.ok ? const Color(0xFF15803D) : const Color(0xFFDC2626));
+    final String label = !tr.completed
+        ? '传文件中 $pct%'
+        : (tr.ok ? '✓ 已传至远端桌面' : '✕ 传输失败');
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: fg.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: fg.withValues(alpha: 0.30)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: fg,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
   Widget _buildUuTopControlBar(ZbSessionMetrics metrics, bool isMigrating) {
     final ctrl = widget.controller;
     final cfg = ctrl.streamConfig;
@@ -864,6 +1017,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
             ),
           ),
+          if (ctrl.activeDragTransfer != null) ...<Widget>[
+            const SizedBox(width: 10),
+            _buildTopBarTransferPill(ctrl.activeDragTransfer!),
+          ],
           Expanded(
             child: Listener(
               behavior: HitTestBehavior.translucent,

@@ -113,6 +113,32 @@ class FileTransferItem {
       totalBytes <= 0 ? 1.0 : (transferredBytes / totalBytes).clamp(0.0, 1.0);
 }
 
+/// Live cross-device drag-and-drop file transfer banner status shown inside the viewer window.
+class ActiveDragTransferStatus {
+  const ActiveDragTransferStatus({
+    required this.transferId,
+    required this.fileName,
+    required this.totalBytes,
+    required this.sentBytes,
+    required this.completed,
+    required this.ok,
+    this.savedPath = '',
+    this.error = '',
+  });
+
+  final int transferId;
+  final String fileName;
+  final int totalBytes;
+  final int sentBytes;
+  final bool completed;
+  final bool ok;
+  final String savedPath;
+  final String error;
+
+  double get progress =>
+      totalBytes <= 0 ? (completed && ok ? 1.0 : 0.0) : (sentBytes / totalBytes).clamp(0.0, 1.0);
+}
+
 /// Clipboard lazy-fetch synchronization status with loop-suppression sequence tracking.
 class ClipboardSyncState {
   const ClipboardSyncState({
@@ -267,6 +293,10 @@ class SessionController extends ChangeNotifier {
   bool _isFullscreen = false;
   bool _autoHideTopBar = false;
   bool _showStatsHud = true;
+  bool _fileDropHovering = false;
+  ActiveDragTransferStatus? _activeDragTransfer;
+  Timer? _dragTransferHideTimer;
+  int _lastWinTransferVersion = -1;
   WinH264Decoder? _winH264Decoder;
   Socket? _liveSocket;
   StreamSubscription<Uint8List>? _liveSub;
@@ -327,6 +357,8 @@ class SessionController extends ChangeNotifier {
   bool get isFullscreen => _isFullscreen;
   bool get autoHideTopBar => _autoHideTopBar;
   bool get showStatsHud => _showStatsHud;
+  bool get fileDropHovering => _fileDropHovering;
+  ActiveDragTransferStatus? get activeDragTransfer => _activeDragTransfer;
   set onNativeVideoClicked(VoidCallback? cb) => _onNativeVideoClicked = cb;
   set onWinTopEdgeHover(VoidCallback? cb) => _onWinTopEdgeHover = cb;
   set onWinCornerMenuRequested(VoidCallback? cb) => _onWinCornerMenuRequested = cb;
@@ -482,6 +514,7 @@ class SessionController extends ChangeNotifier {
     } else if (Platform.isWindows) {
       // Ensure any stale/non-elevated zb-agent.exe is replaced by this elevated build's zb-agent.exe.
       await _restartBundledWinAgent();
+      unawaited(_ensureWinFirewallRules());
       refreshWinSuperScreenStatus();
     }
     await refreshLocalDaemonStatus();
@@ -614,6 +647,46 @@ class SessionController extends ChangeNotifier {
       await refreshMacPermissions();
     } on Object {
       // Ignore if channel unavailable.
+    }
+  }
+
+  Future<void> _ensureWinFirewallRules() async {
+    if (!Platform.isWindows) return;
+    try {
+      final uiExe = Platform.resolvedExecutable;
+      final agentExe = p.join(p.dirname(uiExe), 'zb-agent.exe');
+      final rules = <({String name, String dir, String program})>[
+        (name: 'ZeroBound-UI-UDP-In', dir: 'in', program: uiExe),
+        (name: 'ZeroBound-UI-UDP-Out', dir: 'out', program: uiExe),
+        if (File(agentExe).existsSync()) ...<({String name, String dir, String program})>[
+          (name: 'ZeroBound-Agent-UDP-In', dir: 'in', program: agentExe),
+          (name: 'ZeroBound-Agent-UDP-Out', dir: 'out', program: agentExe),
+        ],
+      ];
+      for (final r in rules) {
+        await Process.run(
+          'netsh',
+          <String>['advfirewall', 'firewall', 'delete', 'rule', 'name=${r.name}'],
+        );
+        await Process.run(
+          'netsh',
+          <String>[
+            'advfirewall',
+            'firewall',
+            'add',
+            'rule',
+            'name=${r.name}',
+            'dir=${r.dir}',
+            'action=allow',
+            'protocol=UDP',
+            'program=${r.program}',
+            'profile=domain,private,public',
+            'enable=yes',
+          ],
+        );
+      }
+    } on Object {
+      // Non-fatal if user is running without Administrator privileges.
     }
   }
 
@@ -756,8 +829,10 @@ class SessionController extends ChangeNotifier {
   static bool _isVirtualAdapterName(String lowerName) {
     const virtualKeywords = <String>[
       'utun', 'awdl', 'llw', 'anpi', 'bridge', 'lo0', 'loopback',
-      'docker', 'vethernet', 'wsl', 'hyper-v', 'vmware', 'virtual',
-      'vbox', 'tailscale', 'zerotier', 'clash', 'mihomo', 'singbox',
+      'docker', 'vethernet', 'wsl', 'hyper-v', 'vmware', 'virtual', '虚拟',
+      'vbox', 'tailscale', 'zerotier', 'clash', 'mihomo', 'flclash', 'singbox',
+      'sing-box', 'sing-tun', 'wintun', 'v2ray', 'xray', 'nekobox',
+      'bluetooth', '蓝牙', 'teredo', 'isatap', 'pseudo',
       'tun', 'tap', 'wg', 'nordlynx', 'npcap', 'hamachi', 'radmin', 'meta',
     ];
     for (final kw in virtualKeywords) {
@@ -790,6 +865,12 @@ class SessionController extends ChangeNotifier {
     if (o0 < 0 || o1 < 0 || o2 < 0 || o3 < 0) return -1000;
     if (o0 == 198 && (o1 == 18 || o1 == 19)) return -900;
     if (o0 == 100 && o1 >= 64 && o1 <= 127) return -800;
+    if (ip == '172.18.0.1' ||
+        ip == '172.19.0.1' ||
+        ip == '192.168.56.1' ||
+        ip == '192.168.137.1') {
+      return -500;
+    }
 
     final lowerName = ifaceName.toLowerCase();
     if (_isVirtualAdapterName(lowerName)) return -500;
@@ -1474,6 +1555,15 @@ class SessionController extends ChangeNotifier {
               _isFullscreen = fs;
               notifyListeners();
             }
+          } else if (call.method == 'onFileDropHover' && call.arguments is Map) {
+            final map = call.arguments as Map<Object?, Object?>;
+            final hovering = (map['hovering'] as bool?) ?? false;
+            if (_fileDropHovering != hovering) {
+              _fileDropHovering = hovering;
+              notifyListeners();
+            }
+          } else if (call.method == 'onFileTransferProgress' && call.arguments is Map) {
+            _applyDragTransferEvent(call.arguments as Map<Object?, Object?>);
           } else if (call.method == 'onWindowBlur') {
             releaseAllKeys();
           } else if (call.method == 'onDisconnected') {
@@ -1911,6 +2001,17 @@ class SessionController extends ChangeNotifier {
         unawaited(disconnect());
         return;
       }
+      final tr = v.pollTransferStatus();
+      if (tr != null) {
+        final ver = (tr['version'] as num?)?.toInt() ?? -1;
+        if (ver != _lastWinTransferVersion) {
+          _lastWinTransferVersion = ver;
+          _applyDragTransferEvent(tr);
+        }
+      } else if (_activeDragTransfer != null && _activeDragTransfer!.completed) {
+        _activeDragTransfer = null;
+        notifyListeners();
+      }
       final nextBadge = snap.decodeBadge;
       final changed = snap.remoteWidth != _remoteScreenWidth ||
           snap.remoteHeight != _remoteScreenHeight ||
@@ -1967,7 +2068,73 @@ class SessionController extends ChangeNotifier {
     }
   }
 
+  void _applyDragTransferEvent(Map<Object?, Object?> map) {
+    if (_disposed) return;
+    final tid = (map['transferId'] as num?)?.toInt() ?? 0;
+    final name = (map['name'] as String?) ?? '文件';
+    final total = (map['totalBytes'] as num?)?.toInt() ?? 0;
+    final sent = (map['sentBytes'] as num?)?.toInt() ?? 0;
+    final completed = (map['completed'] as bool?) ?? false;
+    final ok = (map['ok'] as bool?) ?? false;
+    final savedPath = (map['savedPath'] as String?) ?? '';
+    final err = (map['error'] as String?) ?? '';
+
+    final cur = _activeDragTransfer;
+    if (cur != null && !cur.completed && tid > 0 && cur.transferId > 0 && tid != cur.transferId && completed) {
+      // Ignore late ACK for an earlier file while a newer file is already uploading.
+      return;
+    }
+
+    _activeDragTransfer = ActiveDragTransferStatus(
+      transferId: tid,
+      fileName: name,
+      totalBytes: total,
+      sentBytes: sent,
+      completed: completed,
+      ok: ok,
+      savedPath: savedPath,
+      error: err,
+    );
+
+    if (tid > 0) {
+      final item = FileTransferItem(
+        transferId: tid,
+        sanitizedName: name,
+        totalBytes: total,
+        transferredBytes: ok && completed ? total : sent,
+        speedBytesPerSec: 0,
+        isUpload: true,
+        resumedFromBitmap: false,
+        completed: completed,
+        errorMessage: (!ok && completed) ? (err.isNotEmpty ? err : '传输失败') : null,
+      );
+      final idx = _transfers.indexWhere((FileTransferItem t) => t.transferId == tid);
+      if (idx >= 0) {
+        _transfers[idx] = item;
+      } else {
+        _transfers.insert(0, item);
+        if (_transfers.length > 50) _transfers.removeLast();
+      }
+    }
+
+    _dragTransferHideTimer?.cancel();
+    if (completed) {
+      _dragTransferHideTimer = Timer(const Duration(seconds: 4), () {
+        if (!_disposed && _activeDragTransfer?.transferId == tid && _activeDragTransfer?.completed == true) {
+          _activeDragTransfer = null;
+          notifyListeners();
+        }
+      });
+    }
+    notifyListeners();
+  }
+
   Future<void> _closeLiveSocket() async {
+    _dragTransferHideTimer?.cancel();
+    _dragTransferHideTimer = null;
+    _fileDropHovering = false;
+    _activeDragTransfer = null;
+    _lastWinTransferVersion = -1;
     _winViewerPollTimer?.cancel();
     _winViewerPollTimer = null;
     final winV = _winNativeViewer;
@@ -2317,6 +2484,7 @@ class SessionController extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _dragTransferHideTimer?.cancel();
     _metricsTimer?.cancel();
     _lanScanTimer?.cancel();
     _lanSocket?.close();

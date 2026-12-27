@@ -60,8 +60,16 @@ bool _isVirtualAdapterName(String name) {
     'tap',
     'clash',
     'mihomo',
+    'flclash',
     'meta',
+    'sing-box',
+    'sing-tun',
+    'wintun',
+    'v2ray',
+    'xray',
+    'nekobox',
     'vethernet',
+    'hyper-v',
     'wsl',
     'vmware',
     'vmnet',
@@ -71,6 +79,16 @@ bool _isVirtualAdapterName(String name) {
     'tailscale',
     'zerotier',
     'wireguard',
+    'radmin',
+    'hamachi',
+    'bluetooth',
+    '蓝牙',
+    'teredo',
+    'isatap',
+    'pseudo',
+    'npcap',
+    'virtual',
+    '虚拟',
     'awdl',
     'llw',
     'anpi',
@@ -94,6 +112,13 @@ bool _isUsablePhysicalIpv4(String ip) {
   if (a == 198 && (b == 18 || b == 19)) return false;
   // CGNAT / Tailscale overlay (100.64.0.0/10)
   if (a == 100 && (b & 0xC0) == 64) return false;
+  // Exclude virtual host-only / sing-box / v2rayN / Docker / Windows ICS gateway IPs
+  if (ip == '172.18.0.1' ||
+      ip == '172.19.0.1' ||
+      ip == '192.168.56.1' ||
+      ip == '192.168.137.1') {
+    return false;
+  }
   return true;
 }
 
@@ -106,7 +131,11 @@ bool _isGlobalUnicastIpv6(String rawIp) {
       ip.startsWith('feb') ||
       ip.startsWith('fc') ||
       ip.startsWith('fd') ||
-      ip.startsWith('ff')) {
+      ip.startsWith('ff') ||
+      ip.startsWith('2001:0:') ||
+      ip.startsWith('2001:0000:') ||
+      ip.startsWith('2001::') ||
+      ip.startsWith('2002:')) {
     return false;
   }
   // RFC 4291 Global Unicast IPv6 (`2000::/3`: first hex digit `2` or `3`)
@@ -126,11 +155,10 @@ int _scorePhysicalIpv4(String ip) {
 }
 
 /// Enumerates physical NIC LAN IPv4 and global public IPv6 directly via OS interfaces
-/// (`NetworkInterface.list`), bypassing Clash/VPN TUN default routes (`utun` / `fd00::` / `198.18.0.1`).
+/// (`NetworkInterface.list`), bypassing Clash/v2rayN/VPN TUN default routes.
 Future<String> _buildPrepareSocketParamsJson(String stunCsv) async {
-  String? bestV4;
-  var bestV4Score = -1;
-  String? bestV6;
+  final v4Candidates = <MapEntry<int, String>>[];
+  final v6Candidates = <String>[];
   try {
     final interfaces = await NetworkInterface.list(
       includeLoopback: false,
@@ -141,18 +169,14 @@ Future<String> _buildPrepareSocketParamsJson(String stunCsv) async {
       for (final addr in iface.addresses) {
         if (addr.type == InternetAddressType.IPv4) {
           final ip = addr.address;
-          if (_isUsablePhysicalIpv4(ip)) {
-            final score = _scorePhysicalIpv4(ip);
-            if (score > bestV4Score) {
-              bestV4Score = score;
-              bestV4 = ip;
-            }
+          if (_isUsablePhysicalIpv4(ip) &&
+              !v4Candidates.any((MapEntry<int, String> e) => e.value == ip)) {
+            v4Candidates.add(MapEntry<int, String>(_scorePhysicalIpv4(ip), ip));
           }
         } else if (addr.type == InternetAddressType.IPv6) {
           final ip = addr.address.split('%').first.trim();
-          if (_isGlobalUnicastIpv6(ip)) {
-            // Prefer first global unicast address on physical adapter (secured/primary on macOS/Windows)
-            bestV6 ??= ip;
+          if (_isGlobalUnicastIpv6(ip) && !v6Candidates.contains(ip) && v6Candidates.length < 4) {
+            v6Candidates.add(ip);
           }
         }
       }
@@ -160,10 +184,14 @@ Future<String> _buildPrepareSocketParamsJson(String stunCsv) async {
   } on Object {
     // Non-fatal: Rust fallback route detection will still run.
   }
+  v4Candidates.sort((MapEntry<int, String> a, MapEntry<int, String> b) => b.key.compareTo(a.key));
+  final orderedV4 = v4Candidates.map((MapEntry<int, String> e) => e.value).toList();
   return jsonEncode(<String, String>{
     'stunCsv': stunCsv,
-    if (bestV4 != null) 'localIpv4': bestV4,
-    if (bestV6 != null) 'localIpv6': bestV6,
+    if (orderedV4.isNotEmpty) 'localIpv4': orderedV4.first,
+    if (orderedV4.isNotEmpty) 'localIpv4s': orderedV4.join(','),
+    if (v6Candidates.isNotEmpty) 'localIpv6': v6Candidates.first,
+    if (v6Candidates.isNotEmpty) 'localIpv6s': v6Candidates.join(','),
   });
 }
 
@@ -795,6 +823,7 @@ class CloudSignalClient extends ChangeNotifier {
       'punchStartUnixMs': (msg['punchStartUnixMs'] as num?)?.toInt() ?? 0,
       'serverUnixMs': (msg['serverUnixMs'] as num?)?.toInt() ?? 0,
       'punchDelayMs': (msg['punchDelayMs'] as num?)?.toInt() ?? -1,
+      'punchPhase': (msg['punchPhase'] as num?)?.toInt() ?? 0,
       'peerX25519PubHex': (msg['peerX25519PubHex'] as String?) ?? '',
       'peerEd25519PubHex': (msg['peerEd25519PubHex'] as String?) ?? '',
       'peerNatType': (msg['peerNatType'] as String?) ?? 'unknown',
@@ -925,12 +954,12 @@ class CloudSignalClient extends ChangeNotifier {
 
     onProgress?.call('正在连接 Cloudflare 信令服务器协调打洞...');
     final ws = await WebSocket.connect('$wsBase/ws').timeout(const Duration(seconds: 8));
-    final completer = Completer<Map<String, Object?>>();
-    late final StreamSubscription<Object?> sub;
+    final registeredCompleter = Completer<void>();
+    Completer<Map<String, Object?>>? pendingGoCompleter;
     var rttMs = 35;
     final pingSentAt = DateTime.now().millisecondsSinceEpoch;
 
-    sub = ws.listen(
+    final sub = ws.listen(
       (Object? event) {
         if (event is! String) return;
         final Map<String, Object?> msg;
@@ -944,31 +973,32 @@ class CloudSignalClient extends ChangeNotifier {
         final type = msg['type'] as String? ?? '';
         if (type == 'registered') {
           rttMs = (DateTime.now().millisecondsSinceEpoch - pingSentAt).clamp(8, 400);
-          // Immediately dispatch `punch_request` targeting same-account deviceId OR 9-digit code
-          ws.add(jsonEncode(<String, Object?>{
-            'type': 'punch_request',
-            if (targetDeviceId.isNotEmpty) 'targetDeviceId': targetDeviceId,
-            if (targetCode9 >= 100000000) 'targetCode9': targetCode9,
-            'pinCode': pinCode,
-            'natType': prepared.natType,
-            'natPortDelta': prepared.natPortDelta,
-            'rttMs': rttMs,
-            'candidates': prepared.candidates,
-          }));
+          if (!registeredCompleter.isCompleted) registeredCompleter.complete();
         } else if (type == 'punch_pending') {
           onProgress?.call('已通知被控端，正在同步双端打洞时钟...');
         } else if (type == 'punch_go' && msg['role'] == 'client') {
-          if (!completer.isCompleted) completer.complete(msg);
+          final c = pendingGoCompleter;
+          if (c != null && !c.isCompleted) c.complete(msg);
         } else if (type == 'punch_error' || type == 'error') {
           final reason = (msg['message'] as String?) ?? (msg['code'] as String?) ?? '信令协调失败';
-          if (!completer.isCompleted) completer.completeError(StateError(reason));
+          final c = pendingGoCompleter;
+          if (c != null && !c.isCompleted) c.completeError(StateError(reason));
+          if (!registeredCompleter.isCompleted) {
+            registeredCompleter.completeError(StateError(reason));
+          }
         }
       },
       onError: (Object err) {
-        if (!completer.isCompleted) completer.completeError(StateError('信令连接中断: $err'));
+        final e = StateError('信令连接中断: $err');
+        final c = pendingGoCompleter;
+        if (c != null && !c.isCompleted) c.completeError(e);
+        if (!registeredCompleter.isCompleted) registeredCompleter.completeError(e);
       },
       onDone: () {
-        if (!completer.isCompleted) completer.completeError(StateError('信令连接已关闭'));
+        final e = StateError('信令连接已关闭');
+        final c = pendingGoCompleter;
+        if (c != null && !c.isCompleted) c.completeError(e);
+        if (!registeredCompleter.isCompleted) registeredCompleter.completeError(e);
       },
     );
 
@@ -990,81 +1020,152 @@ class CloudSignalClient extends ChangeNotifier {
       'isViewer': true,
     }));
 
-    final Map<String, Object?> goMsg;
     try {
-      goMsg = await completer.future.timeout(
-        const Duration(seconds: 10),
-        onTimeout: () => throw StateError('等待被控端响应超时，请确认对方设备在线'),
+      await registeredCompleter.future.timeout(
+        const Duration(seconds: 8),
+        onTimeout: () => throw StateError('连接 Cloudflare 信令服务器超时'),
       );
     } catch (_) {
       await sub.cancel();
       await ws.close();
       rethrow;
     }
-    await sub.cancel();
 
-    final sessionId = (goMsg['sessionId'] as num?)?.toInt() ?? 1;
-    final peerName = (goMsg['peerHostname'] as String?) ?? fallbackDisplayName;
+    // Sequential multi-phase pure P2P punching (up to 4 disjoint phases for asymmetric NAT4<->NAT3).
+    // Reuses the already-open signaling WS; each phase binds a fresh warm socket and immediately
+    // cleans up previous sockets on miss, strictly obeying per-session Tier 4 budgets.
+    const maxPhases = 4;
+    String lastError = 'P2P 直连打洞失败';
+    P2pPreparedSocket? currentPrepared = prepared;
+    var connectedOk = false;
 
-    final hasLocalV6 = prepared.candidates.any((Map<String, Object> c) => c['kind'] == 'ipv6');
-    final natLabel = _formatNatTypeLabel(prepared.natType);
-    final hintParts = <String>[
-      if (hasLocalV6) 'IPv6 直连',
-      if (natLabel.isNotEmpty) natLabel,
-    ];
-    onProgress?.call(
-      hintParts.isEmpty
-          ? '正在执行纯 P2P 直连打洞...'
-          : '正在执行纯 P2P 直连打洞 (${hintParts.join(' · ')})...',
-    );
-    final started = P2pFfi.startSession(<String, Object?>{
-      'preparedHandle': prepared.handle,
-      'isHost': false,
-      'sessionId': sessionId,
-      'sessionToken': (goMsg['sessionToken'] as num?)?.toInt() ?? 1,
-      'punchKeyHex': (goMsg['punchKeyHex'] as String?) ?? '',
-      'punchStartUnixMs': (goMsg['punchStartUnixMs'] as num?)?.toInt() ?? 0,
-      'serverUnixMs': (goMsg['serverUnixMs'] as num?)?.toInt() ?? 0,
-      'punchDelayMs': (goMsg['punchDelayMs'] as num?)?.toInt() ?? -1,
-      'peerX25519PubHex': (goMsg['peerX25519PubHex'] as String?) ?? '',
-      'peerEd25519PubHex': (goMsg['peerEd25519PubHex'] as String?) ?? '',
-      'peerNatType': (goMsg['peerNatType'] as String?) ?? 'unknown',
-      'peerNatPortDelta': (goMsg['peerNatPortDelta'] as num?)?.toInt() ?? 0,
-      'peerCandidates': goMsg['peerCandidates'] ?? const <Object>[],
-      'hostTargetPort': 47990,
-      'allowRelay': false,
-    });
-    if (started == null) {
-      await ws.close();
-      throw StateError('无法启动 P2P 加密通道');
-    }
+    try {
+      for (var phase = 0; phase < maxPhases; phase++) {
+        final activePrep = currentPrepared ??
+            await P2pFfi.prepareSocketAsync(
+              await _buildPrepareSocketParamsJson(kDefaultStunServers.join(',')),
+            );
+        currentPrepared = null;
+        if (activePrep == null) {
+          lastError = '本地 UDP P2P 套接字初始化失败';
+          break;
+        }
 
-    final deadline = DateTime.now().add(const Duration(seconds: 12));
+        final goCompleter = Completer<Map<String, Object?>>();
+        pendingGoCompleter = goCompleter;
+        ws.add(jsonEncode(<String, Object?>{
+          'type': 'punch_request',
+          if (targetDeviceId.isNotEmpty) 'targetDeviceId': targetDeviceId,
+          if (targetCode9 >= 100000000) 'targetCode9': targetCode9,
+          'pinCode': pinCode,
+          'natType': activePrep.natType,
+          'natPortDelta': activePrep.natPortDelta,
+          'rttMs': rttMs,
+          'punchPhase': phase,
+          'candidates': activePrep.candidates,
+        }));
 
-    while (DateTime.now().isBefore(deadline)) {
-      final st = P2pFfi.pollStatus(started.sessionHandle);
-      if (st.state == 'handshaking') {
-        onProgress?.call('P2P 直连打通 (${st.linkBadge.label})，正在完成端到端加密握手...');
-      } else if (st.state == 'connected') {
-        return ClientP2pTunnel(
-          sessionHandle: started.sessionHandle,
-          localTunnelPort: started.localTunnelPort,
-          linkBadge: st.linkBadge,
-          rttMs: st.rttMs > 0 ? st.rttMs : rttMs.toDouble(),
-          peerAddr: st.peerAddr,
-          peerDisplayName: peerName,
-          signalWs: ws,
+        final Map<String, Object?> goMsg;
+        try {
+          goMsg = await goCompleter.future.timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => throw StateError('等待被控端响应超时，请确认对方设备在线'),
+          );
+        } finally {
+          pendingGoCompleter = null;
+        }
+
+        final sessionId = (goMsg['sessionId'] as num?)?.toInt() ?? 1;
+        final peerName = (goMsg['peerHostname'] as String?) ?? fallbackDisplayName;
+        final peerNat = (goMsg['peerNatType'] as String?) ?? 'unknown';
+        final hasLocalV6 = activePrep.candidates.any((Map<String, Object> c) => c['kind'] == 'ipv6');
+        final natLabel = _formatNatTypeLabel(activePrep.natType);
+        final hintParts = <String>[
+          if (hasLocalV6) 'IPv6 直连',
+          if (natLabel.isNotEmpty) natLabel,
+          if (phase > 0) '第 ${phase + 1}/$maxPhases 轮',
+        ];
+        onProgress?.call(
+          hintParts.isEmpty
+              ? '正在执行纯 P2P 直连打洞...'
+              : '正在执行纯 P2P 直连打洞 (${hintParts.join(' · ')})...',
         );
-      } else if (st.state == 'failed' || st.state == 'closed') {
-        P2pFfi.stopSession(started.sessionHandle);
-        await ws.close();
-        throw StateError(st.error.isNotEmpty ? st.error : 'P2P 直连打洞失败');
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-    }
 
-    P2pFfi.stopSession(started.sessionHandle);
-    await ws.close();
-    throw StateError('P2P 直连打洞与加密握手超时');
+        final started = P2pFfi.startSession(<String, Object?>{
+          'preparedHandle': activePrep.handle,
+          'isHost': false,
+          'sessionId': sessionId,
+          'sessionToken': (goMsg['sessionToken'] as num?)?.toInt() ?? 1,
+          'punchKeyHex': (goMsg['punchKeyHex'] as String?) ?? '',
+          'punchStartUnixMs': (goMsg['punchStartUnixMs'] as num?)?.toInt() ?? 0,
+          'serverUnixMs': (goMsg['serverUnixMs'] as num?)?.toInt() ?? 0,
+          'punchDelayMs': (goMsg['punchDelayMs'] as num?)?.toInt() ?? -1,
+          'punchPhase': (goMsg['punchPhase'] as num?)?.toInt() ?? phase,
+          'peerX25519PubHex': (goMsg['peerX25519PubHex'] as String?) ?? '',
+          'peerEd25519PubHex': (goMsg['peerEd25519PubHex'] as String?) ?? '',
+          'peerNatType': peerNat,
+          'peerNatPortDelta': (goMsg['peerNatPortDelta'] as num?)?.toInt() ?? 0,
+          'peerCandidates': goMsg['peerCandidates'] ?? const <Object>[],
+          'hostTargetPort': 47990,
+          'allowRelay': false,
+        });
+        if (started == null) {
+          lastError = '无法启动 P2P 加密通道';
+          break;
+        }
+
+        final deadline = DateTime.now().add(const Duration(seconds: 6));
+        var phaseFailed = false;
+        while (DateTime.now().isBefore(deadline)) {
+          final st = P2pFfi.pollStatus(started.sessionHandle);
+          if (st.state == 'handshaking') {
+            onProgress?.call('P2P 直连打通 (${st.linkBadge.label})，正在完成端到端加密握手...');
+          } else if (st.state == 'connected') {
+            connectedOk = true;
+            await sub.cancel();
+            return ClientP2pTunnel(
+              sessionHandle: started.sessionHandle,
+              localTunnelPort: started.localTunnelPort,
+              linkBadge: st.linkBadge,
+              rttMs: st.rttMs > 0 ? st.rttMs : rttMs.toDouble(),
+              peerAddr: st.peerAddr,
+              peerDisplayName: peerName,
+              signalWs: ws,
+            );
+          } else if (st.state == 'failed' || st.state == 'closed') {
+            lastError = st.error.isNotEmpty ? st.error : 'P2P 直连打洞失败';
+            P2pFfi.stopSession(started.sessionHandle);
+            phaseFailed = true;
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+        }
+
+        if (!phaseFailed) {
+          P2pFfi.stopSession(started.sessionHandle);
+          lastError = 'P2P 直连打洞与加密握手超时';
+        }
+
+        final involvesSymmetric =
+            activePrep.natType.contains('symmetric') ||
+            activePrep.natType == 'unknown' ||
+            peerNat.contains('symmetric') ||
+            peerNat == 'unknown';
+        if (!involvesSymmetric && phase >= 1) {
+          // Non-symmetric Cone<->Cone only needs 1 retry; stop early if UDP is blocked.
+          break;
+        }
+        if (phase + 1 < maxPhases) {
+          onProgress?.call('正在切换端口相位执行第 ${phase + 2}/$maxPhases 轮 P2P 穿洞...');
+        }
+      }
+
+      throw StateError(lastError);
+    } finally {
+      if (!connectedOk) {
+        await sub.cancel();
+        await ws.close();
+      }
+    }
   }
 }

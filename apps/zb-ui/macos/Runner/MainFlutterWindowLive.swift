@@ -7,12 +7,68 @@ import FlutterMacOS
 import Foundation
 import ImageIO
 
+/// Root container view that accepts macOS Finder drag-and-drop file URLs transparently
+/// over both the native video layer and Flutter HUD without breaking pointer events.
+private final class ZBRootDragView: NSView {
+    var canAcceptFileDrop: (() -> Bool)?
+    var onFileDropHover: ((Bool) -> Void)?
+    var onFilesDropped: (([URL]) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func extractFileURLs(_ sender: NSDraggingInfo) -> [URL] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let objs = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL] else {
+            return []
+        }
+        return objs.filter { $0.isFileURL }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAcceptFileDrop?() == true, !extractFileURLs(sender).isEmpty else {
+            return []
+        }
+        onFileDropHover?(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAcceptFileDrop?() == true else { return [] }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onFileDropHover?(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        onFileDropHover?(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onFileDropHover?(false)
+        guard canAcceptFileDrop?() == true else { return false }
+        let urls = extractFileURLs(sender)
+        guard !urls.isEmpty else { return false }
+        onFilesDropped?(urls)
+        return true
+    }
+}
+
 /// Container `NSViewController` that owns both the zero-copy `ZBVideoHostView` (bottom)
 /// and the transparent `FlutterViewController` (top) without ever detaching
 /// `window.contentViewController` or breaking AppKit's responder/mouse tracking chain.
 private final class ZBRootViewController: NSViewController {
     let videoHostView: ZBVideoHostView
     let flutterVC: FlutterViewController
+    let rootDragView = ZBRootDragView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
     private let baseBgColor: CGColor
 
     init(videoHostView: ZBVideoHostView, flutterVC: FlutterViewController, isViewerWindow: Bool) {
@@ -27,7 +83,7 @@ private final class ZBRootViewController: NSViewController {
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
+        let root = rootDragView
         root.autoresizingMask = [.width, .height]
         root.wantsLayer = true
         root.layer?.backgroundColor = baseBgColor
@@ -107,6 +163,17 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             isViewerWindow: self.isViewerWindow
         )
         self.rootVC = container
+        container.rootDragView.canAcceptFileDrop = { [weak self] in
+            self?.liveClient != nil
+        }
+        container.rootDragView.onFileDropHover = { [weak self] hovering in
+            DispatchQueue.main.async {
+                self?.videoChannel?.invokeMethod("onFileDropHover", arguments: ["hovering": hovering])
+            }
+        }
+        container.rootDragView.onFilesDropped = { [weak self] urls in
+            self?.liveClient?.sendFiles(urls)
+        }
 
         self.isRestorable = false
         self.minSize = self.isViewerWindow
@@ -386,6 +453,11 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                         self?.videoChannel?.invokeMethod("onMetrics", arguments: metrics)
                     }
                 },
+                onFileTransfer: { [weak self] info in
+                    DispatchQueue.main.async {
+                        self?.videoChannel?.invokeMethod("onFileTransferProgress", arguments: info)
+                    }
+                },
                 onClosed: { [weak self] reason in
                     DispatchQueue.main.async {
                         self?.videoChannel?.invokeMethod("onDisconnected", arguments: ["reason": reason ?? ""])
@@ -411,6 +483,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let a = Int32((args["a"] as? Int) ?? 0)
             let b = Int32((args["b"] as? Int) ?? 0)
             liveClient?.sendInput(kind: kind, a: a, b: b)
+            result(nil)
+
+        case "sendFiles":
+            if let paths = args["paths"] as? [String], !paths.isEmpty {
+                let urls = paths.map { URL(fileURLWithPath: $0) }
+                liveClient?.sendFiles(urls)
+            }
             result(nil)
 
         case "setFillViewport":
@@ -638,13 +717,17 @@ private final class ZBMacLiveClient {
     private let displayLayer: AVSampleBufferDisplayLayer
     private let fallbackLayer: CALayer
     private let onMetrics: ([String: Any]) -> Void
+    private let onFileTransfer: ([String: Any]) -> Void
     private let onClosed: (String?) -> Void
 
     private let ioQueue = DispatchQueue(label: "com.zerobound.liveclient.io", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "com.zerobound.liveclient.send", qos: .userInteractive)
+    private let fileSendQueue = DispatchQueue(label: "com.zerobound.liveclient.filesend", qos: .utility)
     private let stateLock = NSLock()
     private var fd: Int32 = -1
     private var stopped = false
+    private var nextTransferId: UInt32 = 1
+    private var transferMetaById: [UInt32: (name: String, totalBytes: Int64)] = [:]
 
     private var formatDesc: CMVideoFormatDescription?
     private var lastSps: Data?
@@ -660,11 +743,13 @@ private final class ZBMacLiveClient {
         displayLayer: AVSampleBufferDisplayLayer,
         fallbackLayer: CALayer,
         onMetrics: @escaping ([String: Any]) -> Void,
+        onFileTransfer: @escaping ([String: Any]) -> Void,
         onClosed: @escaping (String?) -> Void
     ) {
         self.displayLayer = displayLayer
         self.fallbackLayer = fallbackLayer
         self.onMetrics = onMetrics
+        self.onFileTransfer = onFileTransfer
         self.onClosed = onClosed
     }
 
@@ -755,6 +840,203 @@ private final class ZBMacLiveClient {
         }
     }
 
+    /// Streams one or more local files to the remote host over `0x04` (64 KiB paced chunks)
+    /// without ever starving real-time `0x03` input packets on `sendQueue`.
+    func sendFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        fileSendQueue.async { [weak self] in
+            guard let self = self else { return }
+            let maxFileSize: Int64 = 4 * 1024 * 1024 * 1024
+            let chunkSize = 65_536
+
+            for url in urls {
+                if self.isStopped() { break }
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+                let fileName = url.lastPathComponent
+                if isDir.boolValue {
+                    self.onFileTransfer([
+                        "transferId": 0,
+                        "name": fileName,
+                        "totalBytes": 0,
+                        "sentBytes": 0,
+                        "completed": true,
+                        "ok": false,
+                        "savedPath": "",
+                        "error": "暂不支持直接拖拽文件夹，请拖入文件",
+                    ])
+                    continue
+                }
+                guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                      let rawSize = attrs[.size] as? NSNumber else { continue }
+                let totalSize = rawSize.int64Value
+                if totalSize < 0 || totalSize > maxFileSize {
+                    self.onFileTransfer([
+                        "transferId": 0,
+                        "name": fileName,
+                        "totalBytes": totalSize,
+                        "sentBytes": 0,
+                        "completed": true,
+                        "ok": false,
+                        "savedPath": "",
+                        "error": "单个文件大小不能超过 4 GB",
+                    ])
+                    continue
+                }
+                guard let nameData = fileName.data(using: .utf8), !nameData.isEmpty, nameData.count <= 480 else {
+                    self.onFileTransfer([
+                        "transferId": 0,
+                        "name": fileName,
+                        "totalBytes": totalSize,
+                        "sentBytes": 0,
+                        "completed": true,
+                        "ok": false,
+                        "savedPath": "",
+                        "error": "文件名无效或过长",
+                    ])
+                    continue
+                }
+                guard let fh = try? FileHandle(forReadingFrom: url) else {
+                    self.onFileTransfer([
+                        "transferId": 0,
+                        "name": fileName,
+                        "totalBytes": totalSize,
+                        "sentBytes": 0,
+                        "completed": true,
+                        "ok": false,
+                        "savedPath": "",
+                        "error": "无法读取本地文件",
+                    ])
+                    continue
+                }
+                defer { try? fh.close() }
+
+                self.stateLock.lock()
+                let tid = self.nextTransferId
+                self.nextTransferId &+= 1
+                if self.nextTransferId == 0 { self.nextTransferId = 1 }
+                self.transferMetaById[tid] = (fileName, totalSize)
+                self.stateLock.unlock()
+
+                self.onFileTransfer([
+                    "transferId": Int(tid),
+                    "name": fileName,
+                    "totalBytes": totalSize,
+                    "sentBytes": 0,
+                    "completed": false,
+                    "ok": true,
+                    "savedPath": "",
+                    "error": "",
+                ])
+
+                // 1. Send FILE_START (subKind = 1)
+                var startPayload = Data(capacity: 8 + nameData.count)
+                var totalLe = UInt64(totalSize).littleEndian
+                withUnsafeBytes(of: &totalLe) { startPayload.append(contentsOf: $0) }
+                startPayload.append(nameData)
+                guard self.sendFileFrameSync(subKind: 1, transferId: tid, payload: startPayload) else {
+                    self.emitLocalTransferError(tid: tid, name: fileName, total: totalSize, sent: 0, error: "发送文件头失败")
+                    break
+                }
+
+                // 2. Stream 64 KiB chunks with 1ms pacing so 0x03 mouse/keyboard stays < 1ms
+                var sentBytes: Int64 = 0
+                var lastReportTime = CFAbsoluteTimeGetCurrent()
+                var writeFailed = false
+                while !self.isStopped() {
+                    let chunk: Data?
+                    do {
+                        chunk = try fh.read(upToCount: chunkSize)
+                    } catch {
+                        writeFailed = true
+                        break
+                    }
+                    guard let data = chunk, !data.isEmpty else { break }
+                    if !self.sendFileFrameSync(subKind: 2, transferId: tid, payload: data) {
+                        writeFailed = true
+                        break
+                    }
+                    sentBytes += Int64(data.count)
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastReportTime >= 0.08 || sentBytes >= totalSize {
+                        lastReportTime = now
+                        self.onFileTransfer([
+                            "transferId": Int(tid),
+                            "name": fileName,
+                            "totalBytes": totalSize,
+                            "sentBytes": sentBytes,
+                            "completed": false,
+                            "ok": true,
+                            "savedPath": "",
+                            "error": "",
+                        ])
+                    }
+                    usleep(1000)
+                }
+
+                if writeFailed || self.isStopped() {
+                    _ = self.sendFileFrameSync(subKind: 4, transferId: tid, payload: Data())
+                    self.emitLocalTransferError(tid: tid, name: fileName, total: totalSize, sent: sentBytes, error: "文件传输中断")
+                    break
+                }
+
+                // 3. Send FILE_FINISH (subKind = 3); host replies with 0x04 JSON ACK
+                if !self.sendFileFrameSync(subKind: 3, transferId: tid, payload: Data()) {
+                    self.emitLocalTransferError(tid: tid, name: fileName, total: totalSize, sent: sentBytes, error: "发送完成确认失败")
+                    break
+                }
+            }
+        }
+    }
+
+    private func emitLocalTransferError(tid: UInt32, name: String, total: Int64, sent: Int64, error: String) {
+        stateLock.lock()
+        transferMetaById.removeValue(forKey: tid)
+        stateLock.unlock()
+        onFileTransfer([
+            "transferId": Int(tid),
+            "name": name,
+            "totalBytes": total,
+            "sentBytes": sent,
+            "completed": true,
+            "ok": false,
+            "savedPath": "",
+            "error": error,
+        ])
+    }
+
+    private func sendFileFrameSync(subKind: UInt8, transferId: UInt32, payload: Data) -> Bool {
+        var ok = false
+        sendQueue.sync {
+            self.stateLock.lock()
+            let s = self.fd
+            let isStopped = self.stopped
+            self.stateLock.unlock()
+            guard s >= 0 && !isStopped else { return }
+
+            var tidLe = transferId.littleEndian
+            var lenLe = UInt32(payload.count).littleEndian
+            var hdr = [UInt8](repeating: 0, count: 10)
+            hdr[0] = 0x04
+            hdr[1] = subKind
+            withUnsafeBytes(of: &tidLe) { hdr.replaceSubrange(2..<6, with: $0) }
+            withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(6..<10, with: $0) }
+
+            let ok1 = self.writeAllDirect(sock: s, ptr: &hdr, count: 10)
+            if !ok1 { return }
+            if payload.isEmpty {
+                ok = true
+                return
+            }
+            ok = payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return self.writeAllDirect(sock: s, ptr: base, count: payload.count)
+            }
+        }
+        return ok
+    }
+
     func stop() {
         closeInternal(reason: nil)
     }
@@ -770,6 +1052,31 @@ private final class ZBMacLiveClient {
                 payloadBuf = [UInt8](repeating: 0, count: frameLen)
             }
             guard readExact(sock: sock, &payloadBuf, count: frameLen) else { break }
+
+            if ftype == 0x04 {
+                // Host file transfer completion ACK JSON (never count toward FPS!)
+                let ackData = Data(bytes: payloadBuf, count: frameLen)
+                if let obj = try? JSONSerialization.jsonObject(with: ackData) as? [String: Any] {
+                    let tid = UInt32((obj["transferId"] as? NSNumber)?.uint32Value ?? 0)
+                    let ok = (obj["ok"] as? Bool) ?? false
+                    let savedPath = (obj["savedPath"] as? String) ?? ""
+                    let errMsg = (obj["error"] as? String) ?? ""
+                    stateLock.lock()
+                    let meta = transferMetaById.removeValue(forKey: tid)
+                    stateLock.unlock()
+                    onFileTransfer([
+                        "transferId": Int(tid),
+                        "name": meta?.name ?? "文件",
+                        "totalBytes": meta?.totalBytes ?? 0,
+                        "sentBytes": ok ? (meta?.totalBytes ?? 0) : 0,
+                        "completed": true,
+                        "ok": ok,
+                        "savedPath": savedPath,
+                        "error": errMsg,
+                    ])
+                }
+                continue
+            }
 
             if ftype == 0x02 {
                 // Hardware H.264 Annex-B -> AVSampleBufferDisplayLayer zero-copy decode

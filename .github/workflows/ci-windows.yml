@@ -46,10 +46,17 @@ jobs:
             sha256sum -c .contract-lock.sha256
           fi
 
-      - name: Build Windows Rust release binaries (zb-service, zb-agent, zb-ffi)
-        shell: pwsh
+      - name: Build Windows Rust release binaries (zb-service, zb-agent, zb-ffi) with embedded ZeroBound icon
+        shell: cmd
         run: |
-          cargo build --release --target x86_64-pc-windows-msvc -p zb-daemon -p zb-ffi
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%i"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
+          if not exist target mkdir target
+          rc /nologo /i apps\zb-ui\windows\runner /fo "%CD%\target\zb_agent.res" apps\zb-ui\windows\runner\zerobound_agent.rc || exit /b 1
+          rc /nologo /i apps\zb-ui\windows\runner /fo "%CD%\target\zb_service.res" apps\zb-ui\windows\runner\zerobound_service.rc || exit /b 1
+          cargo rustc --release --target x86_64-pc-windows-msvc -p zb-daemon --bin zb-agent -- -C link-arg="%CD%\target\zb_agent.res" || exit /b 1
+          cargo rustc --release --target x86_64-pc-windows-msvc -p zb-daemon --bin zb-service -- -C link-arg="%CD%\target\zb_service.res" || exit /b 1
+          cargo build --release --target x86_64-pc-windows-msvc -p zb-ffi || exit /b 1
 
       - name: Run Clippy on Windows daemon & FFI crates
         shell: pwsh
@@ -146,10 +153,19 @@ jobs:
           Copy-Item -Force "apps/zb-ui/windows/runner/resources/app_icon.ico" "$workDir/windows/runner/resources/app_icon.ico"
 
           Push-Location $workDir
-          # Rename Windows app window title from zb_ui to ZeroBound
+          # Rename Windows app window title & VersionInfo metadata from zb_ui to ZeroBound
           $winMain = "$workDir/windows/runner/main.cpp"
           if (Test-Path $winMain) {
             (Get-Content -Raw $winMain) -replace 'L"zb_ui"', 'L"ZeroBound"' | Set-Content $winMain
+          }
+          $runnerRc = "$workDir/windows/runner/Runner.rc"
+          if (Test-Path $runnerRc) {
+            $rcText = Get-Content -Raw $runnerRc
+            $rcText = $rcText -replace 'VALUE "CompanyName", "[^"]*"', 'VALUE "CompanyName", "ZeroBound"'
+            $rcText = $rcText -replace 'VALUE "FileDescription", "[^"]*"', 'VALUE "FileDescription", "ZeroBound"'
+            $rcText = $rcText -replace 'VALUE "InternalName", "[^"]*"', 'VALUE "InternalName", "ZeroBound"'
+            $rcText = $rcText -replace 'VALUE "ProductName", "[^"]*"', 'VALUE "ProductName", "ZeroBound"'
+            Set-Content -NoNewline -Path $runnerRc -Value $rcText
           }
           # Embed requireAdministrator UAC via MSVC linker flag so zb_ui.exe + zb-agent.exe can control elevated windows (e.g. v2rayN, Task Manager) without Windows UIPI blocking SendInput
           $runnerCmake = "$workDir/windows/runner/CMakeLists.txt"
@@ -173,10 +189,19 @@ jobs:
           # Compile DXGI Desktop Duplication + Super Screen VDD + MediaFoundation Hardware H.264 + D3D11VA Zero-Copy Viewer DLL
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /utf-8 /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib ole32.lib gdi32.lib user32.lib ws2_32.lib winmm.lib setupapi.lib"
+          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /utf-8 /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib ole32.lib gdi32.lib user32.lib shell32.lib ws2_32.lib winmm.lib setupapi.lib"
           cmd /c $buildDllCmd
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile zb_live_h264.dll" }
           Remove-Item -Force -ErrorAction SilentlyContinue "zb_live_h264_win.obj", "$bundleDir\zb_live_h264.lib", "$bundleDir\zb_live_h264.exp"
+          # Verify all Windows executables embed the ZeroBound icon & VersionInfo (.rsrc section)
+          foreach ($exe in @("zb_ui.exe", "zb-agent.exe", "zb-service.exe")) {
+            $exePath = Join-Path $bundleDir $exe
+            $verifyCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && dumpbin /nologo /headers `"$exePath`" && echo ZB_RSRC_CHECK_DONE"
+            $hdrOut = cmd /c $verifyCmd | Out-String
+            if ($hdrOut -notmatch '\.rsrc') {
+              throw "Missing embedded .rsrc icon/version resource in $exe"
+            }
+          }
           Copy-Item -Force "installers/windows/firewall_rules.ps1" $bundleDir
           Copy-Item -Force "installers/windows/install_super_screen.ps1" $bundleDir
           Copy-Item -Recurse -Force "drivers/windows-idd" "$bundleDir/drivers-idd"

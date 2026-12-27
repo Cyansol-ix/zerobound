@@ -55,6 +55,7 @@ interface PendingPunch {
   requesterEd25519PubHex: string;
   requesterX25519PubHex: string;
   requesterRttMs: number;
+  punchPhase: number;
 }
 
 const MAX_USERNAME_LEN = 64;
@@ -919,6 +920,10 @@ export class SignalHub implements DurableObject {
       typeof msg.rttMs === 'number' && Number.isFinite(msg.rttMs)
         ? Math.max(5, Math.min(500, Math.trunc(msg.rttMs)))
         : 35;
+    const punchPhase =
+      typeof msg.punchPhase === 'number' && Number.isFinite(msg.punchPhase)
+        ? Math.max(0, Math.min(3, Math.trunc(msg.punchPhase)))
+        : 0;
 
     const sessionId = randomU32NonZero();
     const sessionToken = randomU32NonZero();
@@ -941,6 +946,7 @@ export class SignalHub implements DurableObject {
       requesterEd25519PubHex: requesterMeta.ed25519PubHex,
       requesterX25519PubHex: requesterMeta.x25519PubHex,
       requesterRttMs: reqRttMs,
+      punchPhase,
     });
 
     // Notify Host (`target`) with `punch_invite` so Host gathers fresh STUN/IPv6 candidates
@@ -1016,6 +1022,7 @@ export class SignalHub implements DurableObject {
       relayToken: pending.relayToken,
       punchStartUnixMs,
       punchDelayMs: hostDelayMs,
+      punchPhase: pending.punchPhase,
       serverUnixMs: nowMs,
       sameAccount: pending.sameAccount,
       peerDeviceId: requester.meta.deviceId,
@@ -1037,6 +1044,7 @@ export class SignalHub implements DurableObject {
       relayToken: pending.relayToken,
       punchStartUnixMs,
       punchDelayMs: clientDelayMs,
+      punchPhase: pending.punchPhase,
       serverUnixMs: nowMs,
       sameAccount: pending.sameAccount,
       peerDeviceId: hostMeta.deviceId,
