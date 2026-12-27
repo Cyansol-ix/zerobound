@@ -53,6 +53,17 @@ private final class ZBRootViewController: NSViewController {
     }
 }
 
+/// Persisted window geometry & mode saved independently per window role
+/// (`window_state_main.json` for main app vs `window_state_viewer.json` for remote viewer).
+private struct ZBWindowBoundsState: Codable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var zoomed: Bool
+    var fullScreen: Bool
+}
+
 /// macOS `MainFlutterWindow` hosting a native zero-copy `AVSampleBufferDisplayLayer`
 /// directly underneath the transparent `FlutterViewController` for true 60/90/120 FPS
 /// hardware H.264 decoding (`VideoToolbox` -> `IOSurface` -> WindowServer, zero `FlutterTexture`).
@@ -64,6 +75,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     private var videoChannel: FlutterMethodChannel?
     private var permChannel: FlutterMethodChannel?
     private var lastLeftMouseDownEvent: NSEvent?
+
+    // Independent per-role window geometry persistence
+    private var isViewerWindow: Bool = false
+    private var windowStateReady: Bool = false
+    private var isTransitioningFullScreen: Bool = false
+    private var lastNormalFrame: NSRect = .zero
+    private var pendingSaveWork: DispatchWorkItem?
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown {
@@ -83,9 +101,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         let container = ZBRootViewController(videoHostView: videoHostView, flutterVC: controller)
         self.rootVC = container
 
-        let windowFrame = self.frame
+        self.isViewerWindow = (ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1")
+        self.isRestorable = false
+        self.minSize = self.isViewerWindow
+            ? NSSize(width: 640, height: 420)
+            : NSSize(width: 860, height: 580)
+
         self.contentViewController = container
-        self.setFrame(windowFrame, display: true)
 
         // Keep the NSWindow itself opaque so macOS WindowServer NEVER passes mouse clicks
         // through alpha=0 regions of `flutterView` (only `flutterView` is transparent inside).
@@ -114,7 +136,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         }
 
         self.delegate = self
-        if ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1" {
+        if self.isViewerWindow {
             // Unified UU-style single titlebar: traffic lights integrate cleanly inside our 34pt
             // top bar (Fig 4) and slide away cleanly on fullscreen (Fig 3)!
             self.styleMask.insert(.fullSizeContentView)
@@ -130,7 +152,169 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             self.title = "ZeroBound"
         }
 
+        restoreSavedWindowState()
         super.awakeFromNib()
+    }
+
+    private func windowStateFileURL() -> URL? {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("ZeroBound", isDirectory: true)
+        let name = isViewerWindow ? "window_state_viewer.json" : "window_state_main.json"
+        return dir.appendingPathComponent(name)
+    }
+
+    private func clampedFrameToVisibleScreens(_ raw: NSRect) -> NSRect {
+        let minW = max(400.0, self.minSize.width)
+        let minH = max(300.0, self.minSize.height)
+        let screens = NSScreen.screens
+        var bestScreen = NSScreen.main ?? screens.first
+        var bestArea: CGFloat = 0
+        for s in screens {
+            let inter = s.visibleFrame.intersection(raw)
+            let area = inter.isNull ? 0 : (inter.width * inter.height)
+            if area > bestArea {
+                bestArea = area
+                bestScreen = s
+            }
+        }
+        guard let vis = bestScreen?.visibleFrame, vis.width > 100, vis.height > 100 else {
+            return NSRect(x: raw.origin.x, y: raw.origin.y, width: max(minW, raw.width), height: max(minH, raw.height))
+        }
+        let w = min(max(raw.width, minW), vis.width)
+        let h = min(max(raw.height, minH), vis.height)
+        var x = raw.origin.x
+        var y = raw.origin.y
+        if bestArea < 4000 {
+            x = vis.midX - w * 0.5
+            y = vis.midY - h * 0.5
+        } else {
+            x = min(max(x, vis.minX), vis.maxX - w)
+            y = min(max(y, vis.minY), vis.maxY - h)
+        }
+        return NSRect(x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded())
+    }
+
+    private func defaultWindowFrame() -> NSRect {
+        let defSize = isViewerWindow ? NSSize(width: 1280, height: 760) : NSSize(width: 1060, height: 700)
+        if let vis = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            let w = min(defSize.width, vis.width)
+            let h = min(defSize.height, vis.height)
+            return NSRect(
+                x: (vis.midX - w * 0.5).rounded(),
+                y: (vis.midY - h * 0.5).rounded(),
+                width: w.rounded(),
+                height: h.rounded()
+            )
+        }
+        return NSRect(origin: CGPoint(x: 120, y: 120), size: defSize)
+    }
+
+    private func restoreSavedWindowState() {
+        var restored = defaultWindowFrame()
+        var wantZoom = false
+        var wantFullScreen = false
+
+        if let url = windowStateFileURL(),
+           let data = try? Data(contentsOf: url),
+           let saved = try? JSONDecoder().decode(ZBWindowBoundsState.self, from: data),
+           saved.width.isFinite, saved.height.isFinite, saved.x.isFinite, saved.y.isFinite,
+           saved.width >= 320, saved.height >= 240 {
+            let raw = NSRect(x: saved.x, y: saved.y, width: saved.width, height: saved.height)
+            restored = clampedFrameToVisibleScreens(raw)
+            wantZoom = saved.zoomed
+            wantFullScreen = saved.fullScreen
+        }
+
+        lastNormalFrame = restored
+        self.setFrame(restored, display: true)
+
+        if wantFullScreen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self = self else { return }
+                if !self.isVisible {
+                    self.makeKeyAndOrderFront(nil)
+                }
+                if !self.styleMask.contains(.fullScreen) {
+                    self.toggleFullScreen(nil)
+                }
+                // Keep windowStateReady false during fullscreen enter transition so intermediate
+                // frames never overwrite saved state; fallback timer enables persistence if AppKit
+                // declines transition without invoking delegate callbacks.
+                if !self.isTransitioningFullScreen {
+                    self.windowStateReady = true
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self = self else { return }
+                        if !self.windowStateReady {
+                            self.isTransitioningFullScreen = false
+                            self.windowStateReady = true
+                        }
+                    }
+                }
+            }
+        } else if wantZoom {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if !self.isZoomed {
+                    self.zoom(nil)
+                }
+                self.windowStateReady = true
+            }
+        } else {
+            self.windowStateReady = true
+        }
+    }
+
+    private func scheduleSaveWindowState(immediate: Bool) {
+        guard windowStateReady else { return }
+        pendingSaveWork?.cancel()
+        pendingSaveWork = nil
+        if immediate {
+            persistWindowStateNow()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.persistWindowStateNow()
+        }
+        pendingSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func persistWindowStateNow() {
+        guard windowStateReady, !isTransitioningFullScreen else { return }
+        let isFs = self.styleMask.contains(.fullScreen)
+        let zoomed = !isFs && self.isZoomed
+        if !isFs && !zoomed {
+            let cur = self.frame
+            if cur.width >= self.minSize.width && cur.height >= self.minSize.height {
+                lastNormalFrame = cur
+            }
+        }
+        let base = (lastNormalFrame.width >= 320 && lastNormalFrame.height >= 240)
+            ? lastNormalFrame
+            : self.frame
+        let state = ZBWindowBoundsState(
+            x: Double(base.origin.x),
+            y: Double(base.origin.y),
+            width: Double(base.size.width),
+            height: Double(base.size.height),
+            zoomed: zoomed,
+            fullScreen: isFs
+        )
+        guard let url = windowStateFileURL() else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Non-fatal in read-only sandbox
+        }
     }
 
     private func handlePermissionsCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -259,6 +443,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             result(nil)
 
         case "stop":
+            scheduleSaveWindowState(immediate: true)
             liveClient?.stop()
             liveClient = nil
             videoHostView.flushAndHide()
@@ -269,20 +454,68 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         }
     }
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if !self.styleMask.contains(.fullScreen) && !self.isZoomed {
+            let cur = self.frame
+            if cur.width >= self.minSize.width && cur.height >= self.minSize.height {
+                lastNormalFrame = cur
+            }
+        }
+        isTransitioningFullScreen = true
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
+        isTransitioningFullScreen = false
+        windowStateReady = true
         self.acceptsMouseMovedEvents = true
         if let fv = self.flutterVC?.view {
             self.makeFirstResponder(fv)
         }
+        scheduleSaveWindowState(immediate: true)
         videoChannel?.invokeMethod("onFullScreenChanged", arguments: ["fullScreen": true])
     }
 
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        isTransitioningFullScreen = false
+        windowStateReady = true
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isTransitioningFullScreen = true
+    }
+
     func windowDidExitFullScreen(_ notification: Notification) {
+        isTransitioningFullScreen = false
+        windowStateReady = true
         self.acceptsMouseMovedEvents = true
         if let fv = self.flutterVC?.view {
             self.makeFirstResponder(fv)
         }
+        scheduleSaveWindowState(immediate: true)
         videoChannel?.invokeMethod("onFullScreenChanged", arguments: ["fullScreen": false])
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        isTransitioningFullScreen = false
+        windowStateReady = true
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if !isTransitioningFullScreen {
+            scheduleSaveWindowState(immediate: false)
+        }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if !isTransitioningFullScreen {
+            scheduleSaveWindowState(immediate: true)
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if !isTransitioningFullScreen {
+            scheduleSaveWindowState(immediate: false)
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -297,6 +530,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        scheduleSaveWindowState(immediate: true)
         liveClient?.stop()
         liveClient = nil
     }

@@ -143,6 +143,11 @@ typedef _SuperAvailDart = int Function();
 typedef _DestroyNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
 typedef _DestroyDart = void Function(ffi.Pointer<ffi.Void>);
 
+typedef _WindowStateInitNative = ffi.Int32 Function(ffi.Int32);
+typedef _WindowStateInitDart = int Function(int);
+typedef _WindowStateSaveNative = ffi.Void Function();
+typedef _WindowStateSaveDart = void Function();
+
 typedef _MallocNative = ffi.Pointer<ffi.Void> Function(ffi.Size);
 typedef _MallocDart = ffi.Pointer<ffi.Void> Function(int);
 typedef _FreeNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
@@ -256,6 +261,54 @@ class WinNativeViewer {
     view.setRange(0, bytes.length, bytes);
     view[bytes.length] = 0;
     return ptr;
+  }
+
+  static ffi.DynamicLibrary? _windowLib;
+  static _WindowStateInitDart? _windowStateInitFn;
+  static _WindowStateSaveDart? _windowStateSaveFn;
+
+  static void _ensureWindowStateFns() {
+    if (!Platform.isWindows || _windowStateInitFn != null) return;
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final dllPath = p.join(exeDir, 'zb_live_h264.dll');
+      if (!File(dllPath).existsSync()) return;
+      final lib = _windowLib ?? ffi.DynamicLibrary.open(dllPath);
+      _windowLib = lib;
+      _windowStateInitFn =
+          lib.lookupFunction<_WindowStateInitNative, _WindowStateInitDart>('zb_win_window_state_init');
+      _windowStateSaveFn =
+          lib.lookupFunction<_WindowStateSaveNative, _WindowStateSaveDart>('zb_win_window_state_save');
+    } on Object {
+      // Non-fatal if DLL is unavailable during desktop tests
+    }
+  }
+
+  /// Restores last saved window size/position independently for Main App vs Viewer Window on Windows
+  /// and hooks resize/move/close persistence. Returns `true` if Viewer Window should restore fullscreen.
+  static bool initWindowState({required bool isViewer}) {
+    if (!Platform.isWindows) return false;
+    _ensureWindowStateFns();
+    final fn = _windowStateInitFn;
+    if (fn == null) return false;
+    try {
+      return fn(isViewer ? 1 : 0) != 0;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Flushes current Windows window bounds/state immediately (used before `exit(0)`).
+  static void saveWindowState() {
+    if (!Platform.isWindows) return;
+    _ensureWindowStateFns();
+    final fn = _windowStateSaveFn;
+    if (fn == null) return;
+    try {
+      fn();
+    } on Object {
+      // Non-fatal
+    }
   }
 
   static WinNativeViewer? tryStart({

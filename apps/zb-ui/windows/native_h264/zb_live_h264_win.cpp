@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <deque>
@@ -278,6 +279,283 @@ HWND FindCurrentProcessMainHwnd() {
     EnumWindows(EnumProcessMainWindowProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.found;
 }
+
+// ============================================================================
+// Independent Per-Role Window Geometry Persistence (Main App vs Viewer Window)
+// Saves `%APPDATA%\ZeroBound\window_state_main.json` and
+// `%APPDATA%\ZeroBound\window_state_viewer.json` separately with atomic replace.
+// ============================================================================
+struct ZbWindowStateManager {
+    static constexpr const wchar_t* kPropName = L"ZB_WIN_STATE_MGR_PTR";
+
+    HWND hwnd = nullptr;
+    WNDPROC orig_proc = nullptr;
+    bool is_viewer = false;
+    bool initialized = false;
+    bool ready_to_save = false;
+    bool in_fullscreen = false;
+    bool pending_restore_fullscreen = false;
+    bool was_maximized = false;
+    RECT normal_rc{0, 0, 0, 0};
+
+    static std::wstring GetStateDir() {
+        wchar_t buf[MAX_PATH * 2]{};
+        const DWORD cap = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+        DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, cap);
+        if (n == 0 || n >= cap) {
+            n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, cap);
+        }
+        if (n == 0 || n >= cap) return L"";
+        std::wstring dir(buf, n);
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir.push_back(L'\\');
+        dir += L"ZeroBound";
+        return dir;
+    }
+
+    std::wstring GetStateFilePath() const {
+        std::wstring dir = GetStateDir();
+        if (dir.empty()) return L"";
+        return dir + (is_viewer ? L"\\window_state_viewer.json" : L"\\window_state_main.json");
+    }
+
+    static bool ParseIntField(const std::string& s, const char* key, int& out_val) {
+        std::string pat = std::string("\"") + key + "\"";
+        size_t pos = s.find(pat);
+        if (pos == std::string::npos) return false;
+        pos = s.find(':', pos + pat.size());
+        if (pos == std::string::npos) return false;
+        ++pos;
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+        if (pos >= s.size()) return false;
+        char* end_ptr = nullptr;
+        long v = std::strtol(s.c_str() + pos, &end_ptr, 10);
+        if (end_ptr == s.c_str() + pos) return false;
+        out_val = static_cast<int>(v);
+        return true;
+    }
+
+    void CaptureCurrentNormalRect() {
+        if (!hwnd || !IsWindow(hwnd) || in_fullscreen) return;
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(WINDOWPLACEMENT);
+        if (!GetWindowPlacement(hwnd, &wp)) return;
+        if (wp.showCmd == SW_SHOWMINIMIZED) return;
+        was_maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+        if (was_maximized) {
+            // WINDOWPLACEMENT.rcNormalPosition is in workspace coords; convert to screen coords
+            HMONITOR mon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(mon, &mi)) {
+                const int ox = mi.rcWork.left - mi.rcMonitor.left;
+                const int oy = mi.rcWork.top - mi.rcMonitor.top;
+                RECT scr{
+                    wp.rcNormalPosition.left + ox,
+                    wp.rcNormalPosition.top + oy,
+                    wp.rcNormalPosition.right + ox,
+                    wp.rcNormalPosition.bottom + oy
+                };
+                if ((scr.right - scr.left) >= 320 && (scr.bottom - scr.top) >= 240) {
+                    normal_rc = scr;
+                }
+            }
+        } else {
+            RECT wr{};
+            if (GetWindowRect(hwnd, &wr) && (wr.right - wr.left) >= 320 && (wr.bottom - wr.top) >= 240) {
+                normal_rc = wr;
+            }
+        }
+    }
+
+    void SaveNow() {
+        if (!initialized || !ready_to_save || !hwnd || !IsWindow(hwnd)) return;
+        CaptureCurrentNormalRect();
+        const int w = normal_rc.right - normal_rc.left;
+        const int h = normal_rc.bottom - normal_rc.top;
+        if (w < 320 || h < 240) return;
+
+        std::wstring dir = GetStateDir();
+        std::wstring dst = GetStateFilePath();
+        if (dir.empty() || dst.empty()) return;
+        CreateDirectoryW(dir.c_str(), nullptr);
+
+        char json[256]{};
+        int len = std::snprintf(
+            json, sizeof(json),
+            "{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"maximized\":%d,\"fullscreen\":%d}",
+            static_cast<int>(normal_rc.left),
+            static_cast<int>(normal_rc.top),
+            w, h,
+            was_maximized ? 1 : 0,
+            (in_fullscreen || pending_restore_fullscreen) ? 1 : 0);
+        if (len <= 0 || len >= static_cast<int>(sizeof(json))) return;
+
+        std::wstring tmp = dst + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
+                           L"." + std::to_wstring(GetTickCount64());
+        HANDLE hf = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        DWORD written = 0;
+        BOOL ok = WriteFile(hf, json, static_cast<DWORD>(len), &written, nullptr) &&
+                  (written == static_cast<DWORD>(len));
+        CloseHandle(hf);
+        if (ok) {
+            if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(tmp.c_str());
+            }
+        } else {
+            DeleteFileW(tmp.c_str());
+        }
+    }
+
+    void NotifyFullscreen(bool enable) {
+        if (!initialized) return;
+        pending_restore_fullscreen = false;
+        if (enable && !in_fullscreen) {
+            CaptureCurrentNormalRect();
+        }
+        in_fullscreen = enable;
+        SaveNow();
+    }
+
+    static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ZbWindowStateManager*>(GetPropW(hwnd, kPropName));
+        WNDPROC orig = self ? self->orig_proc : nullptr;
+        if (self && (msg == WM_CLOSE || msg == WM_DESTROY)) {
+            self->SaveNow();
+        }
+        LRESULT res = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+        if (self) {
+            if (msg == WM_EXITSIZEMOVE) {
+                if (!self->in_fullscreen) {
+                    self->pending_restore_fullscreen = false;
+                    self->SaveNow();
+                }
+            } else if (msg == WM_SIZE && (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED)) {
+                if (!self->in_fullscreen && !self->pending_restore_fullscreen) {
+                    self->SaveNow();
+                }
+            } else if (msg == WM_NCDESTROY) {
+                RemovePropW(hwnd, kPropName);
+                self->hwnd = nullptr;
+                self->orig_proc = nullptr;
+                self->initialized = false;
+                self->ready_to_save = false;
+                self->in_fullscreen = false;
+                self->pending_restore_fullscreen = false;
+            }
+        }
+        return res;
+    }
+
+    int32_t InitForCurrentProcess(bool viewer_mode) {
+        if (initialized && hwnd && IsWindow(hwnd)) {
+            return (in_fullscreen || pending_restore_fullscreen) ? 1 : 0;
+        }
+        is_viewer = viewer_mode;
+        HWND target = nullptr;
+        for (int attempt = 0; attempt < 20 && !target; ++attempt) {
+            target = FindCurrentProcessMainHwnd();
+            if (!target) Sleep(20);
+        }
+        if (!target) return 0;
+
+        hwnd = target;
+        ready_to_save = false;
+        in_fullscreen = false;
+        pending_restore_fullscreen = false;
+        was_maximized = false;
+
+        int sx = 0, sy = 0, sw = 0, sh = 0, smax = 0, sfs = 0;
+        bool has_saved = false;
+        std::wstring path = GetStateFilePath();
+        if (!path.empty()) {
+            HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                char buf[512]{};
+                DWORD read_bytes = 0;
+                if (ReadFile(hf, buf, sizeof(buf) - 1, &read_bytes, nullptr) && read_bytes > 0) {
+                    std::string text(buf, read_bytes);
+                    if (ParseIntField(text, "x", sx) &&
+                        ParseIntField(text, "y", sy) &&
+                        ParseIntField(text, "w", sw) &&
+                        ParseIntField(text, "h", sh) &&
+                        sw >= 320 && sh >= 240) {
+                        ParseIntField(text, "maximized", smax);
+                        ParseIntField(text, "fullscreen", sfs);
+                        has_saved = true;
+                    }
+                }
+                CloseHandle(hf);
+            }
+        }
+
+        const UINT dpi = QueryWindowDpi(hwnd);
+        const int min_w = static_cast<int>(std::lround((is_viewer ? 640 : 860) * (dpi / 96.0)));
+        const int min_h = static_cast<int>(std::lround((is_viewer ? 420 : 580) * (dpi / 96.0)));
+
+        if (has_saved) {
+            RECT probe{sx, sy, sx + sw, sy + sh};
+            HMONITOR mon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(mon, &mi)) {
+                const int work_w = std::max(320, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+                const int work_h = std::max(240, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+                const int eff_min_w = std::min(min_w, work_w);
+                const int eff_min_h = std::min(min_h, work_h);
+                sw = std::clamp(sw, eff_min_w, work_w);
+                sh = std::clamp(sh, eff_min_h, work_h);
+                RECT inter{};
+                if (!IntersectRect(&inter, &probe, &mi.rcWork) ||
+                    (inter.right - inter.left) < 80 || (inter.bottom - inter.top) < 80) {
+                    sx = mi.rcWork.left + (work_w - sw) / 2;
+                    sy = mi.rcWork.top + (work_h - sh) / 2;
+                } else {
+                    const int max_x = std::max(static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right - sw));
+                    const int max_y = std::max(static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom - sh));
+                    sx = std::clamp(sx, static_cast<int>(mi.rcWork.left), max_x);
+                    sy = std::clamp(sy, static_cast<int>(mi.rcWork.top), max_y);
+                }
+            }
+            normal_rc = RECT{sx, sy, sx + sw, sy + sh};
+            was_maximized = (smax != 0);
+            SetWindowPos(hwnd, nullptr, sx, sy, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (was_maximized && sfs == 0) {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        } else {
+            // Apply clean default size for first launch (1060x700 main, 1280x760 viewer)
+            int dw = static_cast<int>(std::lround((is_viewer ? 1280 : 1060) * (dpi / 96.0)));
+            int dh = static_cast<int>(std::lround((is_viewer ? 760 : 700) * (dpi / 96.0)));
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(mon, &mi)) {
+                const int work_w = std::max(320, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+                const int work_h = std::max(240, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+                const int eff_min_w = std::min(min_w, work_w);
+                const int eff_min_h = std::min(min_h, work_h);
+                dw = std::clamp(dw, eff_min_w, work_w);
+                dh = std::clamp(dh, eff_min_h, work_h);
+                const int dx = mi.rcWork.left + (work_w - dw) / 2;
+                const int dy = mi.rcWork.top + (work_h - dh) / 2;
+                normal_rc = RECT{dx, dy, dx + dw, dy + dh};
+                SetWindowPos(hwnd, nullptr, dx, dy, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                GetWindowRect(hwnd, &normal_rc);
+            }
+        }
+
+        SetPropW(hwnd, kPropName, this);
+        orig_proc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SubclassProc)));
+        initialized = true;
+        ready_to_save = true;
+        in_fullscreen = false;
+        pending_restore_fullscreen = (is_viewer && sfs != 0);
+        return pending_restore_fullscreen ? 1 : 0;
+    }
+};
+
+ZbWindowStateManager g_win_state_mgr;
 
 }  // namespace
 
@@ -1652,7 +1930,7 @@ struct ZbWinNativeViewer {
         UpdateVideoRectAndRegion();
     }
 
-    void SetFullscreen(bool enable) {
+    void SetFullscreen(bool enable, bool persist = true) {
         if (!parent_hwnd) return;
         const bool cur = is_fullscreen.load(std::memory_order_relaxed);
         if (cur == enable) return;
@@ -1664,6 +1942,9 @@ struct ZbWinNativeViewer {
             MONITORINFO mi{sizeof(MONITORINFO)};
             HMONITOR mon = MonitorFromWindow(parent_hwnd, MONITOR_DEFAULTTONEAREST);
             if (GetMonitorInfoW(mon, &mi)) {
+                if (persist) {
+                    g_win_state_mgr.NotifyFullscreen(true);
+                }
                 SetWindowLongW(
                     parent_hwnd,
                     GWL_STYLE,
@@ -1687,6 +1968,9 @@ struct ZbWinNativeViewer {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             }
             is_fullscreen.store(false, std::memory_order_release);
+            if (persist) {
+                g_win_state_mgr.NotifyFullscreen(false);
+            }
             UpdateVideoRectAndRegion();
         }
     }
@@ -2179,10 +2463,13 @@ struct ZbWinNativeViewer {
 
     void DetachFromParentWindow() {
         if (is_fullscreen.load(std::memory_order_relaxed)) {
-            SetFullscreen(false);
+            // Do NOT overwrite saved fullscreen preference during shutdown teardown!
+            SetFullscreen(false, false);
         }
         if (parent_hwnd && orig_parent_proc) {
-            SetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_parent_proc));
+            if (GetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(ParentSubclassProc)) {
+                SetWindowLongPtrW(parent_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_parent_proc));
+            }
             RemovePropW(parent_hwnd, kParentProp);
             orig_parent_proc = nullptr;
         }
@@ -3220,6 +3507,14 @@ __declspec(dllexport) int32_t zb_win_viewer_get_error(
     std::memcpy(out_buf, v->last_error.data(), n);
     out_buf[n] = '\0';
     return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) int32_t zb_win_window_state_init(int32_t is_viewer) {
+    return g_win_state_mgr.InitForCurrentProcess(is_viewer != 0);
+}
+
+__declspec(dllexport) void zb_win_window_state_save() {
+    g_win_state_mgr.SaveNow();
 }
 
 __declspec(dllexport) void zb_win_viewer_destroy(ZbWinNativeViewer* v) {

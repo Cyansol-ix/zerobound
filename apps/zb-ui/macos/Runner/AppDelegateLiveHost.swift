@@ -37,6 +37,7 @@ final class MacLiveHost: NSObject {
     private var cachedMainDisplay: SCDisplay?
     private let workspaceLock = NSLock()
     private var cachedFrontmostPid: pid_t = 0
+    private var frontmostEpoch: UInt64 = 0
     private var cachedDockPid: pid_t = 0
     private var cachedFinderPid: pid_t = 0
     private var cachedVisibleRectCG: CGRect = .zero
@@ -92,7 +93,10 @@ final class MacLiveHost: NSObject {
             )
         }
         workspaceLock.lock()
-        if frontPid > 0 { cachedFrontmostPid = frontPid }
+        if frontPid > 0 && frontPid != cachedFrontmostPid {
+            cachedFrontmostPid = frontPid
+            frontmostEpoch &+= 1
+        }
         if dockPid > 0 { cachedDockPid = dockPid }
         if finderPid > 0 { cachedFinderPid = finderPid }
         if visCG.width > 1 && visCG.height > 1 { cachedVisibleRectCG = visCG }
@@ -102,7 +106,10 @@ final class MacLiveHost: NSObject {
     fileprivate func setFrontmostPid(_ pid: pid_t) {
         guard pid > 0 else { return }
         workspaceLock.lock()
-        cachedFrontmostPid = pid
+        if pid != cachedFrontmostPid {
+            cachedFrontmostPid = pid
+            frontmostEpoch &+= 1
+        }
         workspaceLock.unlock()
     }
 
@@ -111,6 +118,13 @@ final class MacLiveHost: NSObject {
         let v = cachedFrontmostPid
         workspaceLock.unlock()
         return v
+    }
+
+    fileprivate func getFrontmostState() -> (pid: pid_t, epoch: UInt64) {
+        workspaceLock.lock()
+        let state = (cachedFrontmostPid, frontmostEpoch)
+        workspaceLock.unlock()
+        return state
     }
 
     fileprivate func getWorkspaceFallbackTargets() -> (dockPid: pid_t, finderPid: pid_t, visibleRectCG: CGRect) {
@@ -418,9 +432,13 @@ private enum MacInputBridge {
         let pid: pid_t
         let windowId: CGWindowID
         let layer: Int
+        var bounds: CGRect
+        let isWindowServer: Bool
     }
 
-    private static let ownPid: pid_t = getpid()
+    static let ownPid: pid_t = getpid()
+    // CoreGraphics CGEventField 51 maps directly to NSEvent.windowNumber across CGEventPostToPid.
+    static let windowNumberEventField = CGEventField(rawValue: 51)
     // RTLD_DEFAULT ((void *)-2) searches already-linked CoreGraphics & IOKit without leaking dlopen handles
     private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
 
@@ -503,7 +521,13 @@ private enum MacInputBridge {
                     continue
                 }
                 let wid = info[kCGWindowNumber as String] as? CGWindowID ?? 0
-                return HitWindow(pid: pid, windowId: wid, layer: layer)
+                return HitWindow(
+                    pid: pid,
+                    windowId: wid,
+                    layer: layer,
+                    bounds: rect,
+                    isWindowServer: (owner == "Window Server")
+                )
             }
         }
         // Pass 2: point is on the Dock strip or bare Finder desktop
@@ -515,16 +539,160 @@ private enum MacInputBridge {
             return pt.y >= (displayBounds.maxY - 76.0)
         }()
         if inDockStrip && fb.dockPid > 0 {
-            return HitWindow(pid: fb.dockPid, windowId: 0, layer: 20)
+            return HitWindow(pid: fb.dockPid, windowId: 0, layer: 20, bounds: .zero, isWindowServer: false)
         }
         if fb.finderPid > 0 {
-            return HitWindow(pid: fb.finderPid, windowId: 0, layer: -1)
+            return HitWindow(pid: fb.finderPid, windowId: 0, layer: -1, bounds: .zero, isWindowServer: false)
         }
         let frontPid = MacLiveHost.shared.getFrontmostPid()
         if frontPid > 0 {
-            return HitWindow(pid: frontPid, windowId: 0, layer: 0)
+            return HitWindow(pid: frontPid, windowId: 0, layer: 0, bounds: .zero, isWindowServer: false)
         }
         return nil
+    }
+
+    /// Queries the current live screen bounds of a single window (~0.18ms warm) so active window
+    /// titlebar/resize drags never suffer coordinate drift from stale mouseDown bounds.
+    static func liveBounds(forWindowId wid: CGWindowID) -> CGRect? {
+        guard wid != 0,
+              let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]],
+              let info = list.first,
+              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+              rect.width > 1.0, rect.height > 1.0 else {
+            return nil
+        }
+        return rect
+    }
+
+    static func isWindowOnScreen(_ wid: CGWindowID) -> Bool {
+        guard wid != 0,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .optionIncludingWindow], wid) as? [[String: Any]],
+              let info = list.first else {
+            return false
+        }
+        let alpha = info[kCGWindowAlpha as String] as? Double ?? 0.0
+        return alpha > 0.01
+    }
+
+    /// Finds the primary visible main window ID owned by `pid` (for keyboard delivery in `directPidMode`),
+    /// skipping 1x1 off-screen helper windows and menu-bar status-item windows (`layer >= 20`).
+    static func topWindowId(forPid pid: pid_t) -> CGWindowID {
+        guard pid > 0,
+              let list = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements],
+                  kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return 0
+        }
+        var fallbackNormalSmall: CGWindowID = 0
+        var fallbackPanelLarge: CGWindowID = 0
+        var fallbackPanelSmall: CGWindowID = 0
+        for info in list {
+            guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid else { continue }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 0.0
+            if alpha <= 0.01 { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width > 1.0, rect.height > 1.0 else {
+                continue
+            }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            if layer < 0 || layer >= 20 { continue }
+            guard let wid = info[kCGWindowNumber as String] as? CGWindowID, wid != 0 else { continue }
+            let isSubstantial = rect.width >= 50.0 && rect.height >= 50.0
+            if layer == 0 {
+                if isSubstantial { return wid }
+                if fallbackNormalSmall == 0 { fallbackNormalSmall = wid }
+            } else {
+                if isSubstantial && fallbackPanelLarge == 0 { fallbackPanelLarge = wid }
+                if fallbackPanelSmall == 0 { fallbackPanelSmall = wid }
+            }
+        }
+        if fallbackNormalSmall != 0 { return fallbackNormalSmall }
+        if fallbackPanelLarge != 0 { return fallbackPanelLarge }
+        return fallbackPanelSmall
+    }
+
+    private static func nsModifierFlags(from cg: CGEventFlags) -> NSEvent.ModifierFlags {
+        var out: NSEvent.ModifierFlags = []
+        if cg.contains(.maskControl) { out.insert(.control) }
+        if cg.contains(.maskShift) { out.insert(.shift) }
+        if cg.contains(.maskAlternate) { out.insert(.option) }
+        if cg.contains(.maskCommand) { out.insert(.command) }
+        return out
+    }
+
+    private static func nsEventType(from cg: CGEventType) -> NSEvent.EventType? {
+        switch cg {
+        case .mouseMoved: return .mouseMoved
+        case .leftMouseDown: return .leftMouseDown
+        case .leftMouseUp: return .leftMouseUp
+        case .leftMouseDragged: return .leftMouseDragged
+        case .rightMouseDown: return .rightMouseDown
+        case .rightMouseUp: return .rightMouseUp
+        case .rightMouseDragged: return .rightMouseDragged
+        case .otherMouseDown: return .otherMouseDown
+        case .otherMouseUp: return .otherMouseUp
+        case .otherMouseDragged: return .otherMouseDragged
+        default: return nil
+        }
+    }
+
+    /// Builds a `CGEvent` for direct `CGEventPostToPid` delivery carrying exact `windowNumber` and
+    /// window-local coordinates via public `NSEvent.mouseEvent` -> `.cgEvent` so the target app's
+    /// AppKit / Chromium / Electron view hierarchy resolves `event.window` and `locationInWindow`.
+    static func makeDirectMouseCGEvent(
+        cgType: CGEventType,
+        button: CGMouseButton,
+        globalPt: CGPoint,
+        hit: HitWindow?,
+        modifiers: CGEventFlags,
+        eventNum: Int64,
+        clickCount: Int64,
+        pressure: Float,
+        source: CGEventSource?
+    ) -> CGEvent? {
+        if let h = hit, h.windowId != 0, h.bounds.width > 1.0, h.bounds.height > 1.0,
+           let nsType = nsEventType(from: cgType) {
+            let encodedPt: NSPoint
+            if h.pid == ownPid {
+                encodedPt = NSPoint(
+                    x: globalPt.x - h.bounds.origin.x,
+                    y: h.bounds.maxY - globalPt.y
+                )
+            } else {
+                // External windows are not in our NSApp window table, so AppKit flips `location.y`
+                // against the primary display height; encoding `primaryH - (pt.y - bounds.minY)`
+                // makes the receiver reconstruct exact AppKit window-local `bounds.maxY - pt.y`.
+                let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+                encodedPt = NSPoint(
+                    x: globalPt.x - h.bounds.origin.x,
+                    y: primaryH - (globalPt.y - h.bounds.origin.y)
+                )
+            }
+            if let ns = NSEvent.mouseEvent(
+                with: nsType,
+                location: encodedPt,
+                modifierFlags: nsModifierFlags(from: modifiers),
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: Int(h.windowId),
+                context: nil,
+                eventNumber: Int(eventNum),
+                clickCount: Int(clickCount),
+                pressure: pressure
+            ), let cg = ns.cgEvent {
+                if cgType != .mouseMoved {
+                    cg.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
+                }
+                return cg
+            }
+        }
+        let fallback = CGEvent(mouseEventSource: source, mouseType: cgType, mouseCursorPosition: globalPt, mouseButton: button)
+        if let cg = fallback, cgType != .mouseMoved {
+            cg.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
+        }
+        return fallback
     }
 
     static func openHidSystemIfGranted() -> io_connect_t {
@@ -648,6 +816,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var cachedHitTime: CFAbsoluteTime = 0
     private var cachedHitPos: CGPoint = .zero
     private var dragTargetWindow: MacInputBridge.HitWindow? = nil
+    private var dragBoundsRefreshTime: CFAbsoluteTime = 0
+    private var lastFocusedWindow: MacInputBridge.HitWindow? = nil
+    private var lastFocusedEpoch: UInt64 = 0
+    private var lastKeyTarget: (pid: pid_t, wid: CGWindowID)? = nil
 
     init(clientFd: Int32, onClosed: @escaping (MacLiveSession) -> Void) {
         self.fd = clientFd
@@ -1460,11 +1632,32 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     CGMainDisplayID(),
                     CGPoint(x: x - displayBounds.origin.x, y: y - displayBounds.origin.y)
                 )
-                // Preserve latched drag target window across drags so cross-window drags never drop!
-                let hit = anyButtonDown
-                    ? (dragTargetWindow ?? cachedOrFreshHitWindow(at: pt, now: now, force: false))
-                    : cachedOrFreshHitWindow(at: pt, now: now, force: false)
-                if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
+                // Preserve latched drag target (pid/wid/layer) while refreshing live window bounds
+                // every 16ms so moving/resizing a window never drifts quadratically!
+                let hit: MacInputBridge.HitWindow?
+                if anyButtonDown, var drag = dragTargetWindow {
+                    if drag.windowId != 0 && (now - dragBoundsRefreshTime) >= 0.016 {
+                        dragBoundsRefreshTime = now
+                        if let updated = MacInputBridge.liveBounds(forWindowId: drag.windowId) {
+                            drag.bounds = updated
+                            dragTargetWindow = drag
+                        }
+                    }
+                    hit = drag
+                } else {
+                    hit = cachedOrFreshHitWindow(at: pt, now: now, force: false)
+                }
+                if let ev = MacInputBridge.makeDirectMouseCGEvent(
+                    cgType: evType,
+                    button: btn,
+                    globalPt: pt,
+                    hit: hit,
+                    modifiers: activeModifiers,
+                    eventNum: dragNum ?? 0,
+                    clickCount: anyButtonDown ? (leftDown ? clickCount : 1) : 0,
+                    pressure: anyButtonDown ? 1.0 : 0.0,
+                    source: eventSource
+                ) {
                     stampMouseEvent(ev, deltaX: dx, deltaY: dy, eventNum: dragNum)
                     annotateEvent(ev, hit: hit)
                     if let h = hit {
@@ -1536,10 +1729,25 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     let fresh = cachedOrFreshHitWindow(at: pt, now: now, force: true)
                     if !wasAnyButtonDown {
                         dragTargetWindow = fresh
+                        dragBoundsRefreshTime = now
+                    }
+                    // Never latch Window Server, Dock, Menu Bar, or popup menus (layer >= 20) as keyboard focus!
+                    if let f = fresh, f.windowId != 0, !f.isWindowServer, f.layer >= 0, f.layer < 20 {
+                        lastFocusedWindow = f
+                        lastFocusedEpoch = MacLiveHost.shared.getFrontmostState().epoch
+                    } else {
+                        lastFocusedWindow = nil
                     }
                     hit = dragTargetWindow ?? fresh
                 } else {
-                    hit = dragTargetWindow ?? cachedOrFreshHitWindow(at: pt, now: now, force: false)
+                    if var drag = dragTargetWindow {
+                        if drag.windowId != 0, let updated = MacInputBridge.liveBounds(forWindowId: drag.windowId) {
+                            drag.bounds = updated
+                        }
+                        hit = drag
+                    } else {
+                        hit = cachedOrFreshHitWindow(at: pt, now: now, force: false)
+                    }
                     if !nowAnyButtonDown {
                         dragTargetWindow = nil
                     }
@@ -1574,7 +1782,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
                 if pressed && (now - lastMoveEventTime) > 0.008 {
-                    if let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                    if let mv = MacInputBridge.makeDirectMouseCGEvent(
+                        cgType: .mouseMoved,
+                        button: .left,
+                        globalPt: pt,
+                        hit: hit,
+                        modifiers: activeModifiers,
+                        eventNum: 0,
+                        clickCount: 0,
+                        pressure: 0.0,
+                        source: eventSource
+                    ) {
                         stampMouseEvent(mv, deltaX: 0, deltaY: 0, eventNum: nil)
                         annotateEvent(mv, hit: hit)
                         if let h = hit {
@@ -1585,7 +1803,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                     lastMoveEventTime = now
                 }
-                if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
+                if let ev = MacInputBridge.makeDirectMouseCGEvent(
+                    cgType: evType,
+                    button: btn,
+                    globalPt: pt,
+                    hit: hit,
+                    modifiers: activeModifiers,
+                    eventNum: evNum,
+                    clickCount: evClickCount,
+                    pressure: pressed ? 1.0 : 0.0,
+                    source: eventSource
+                ) {
                     stampMouseEvent(ev, deltaX: 0, deltaY: 0, eventNum: evNum)
                     ev.setIntegerValueField(.mouseEventClickState, value: evClickCount)
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(a))
@@ -1661,10 +1889,29 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                     ev.flags = activeModifiers
                     if directPidMode {
-                        let frontPid = MacLiveHost.shared.getFrontmostPid()
-                        if frontPid > 0 {
-                            ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(frontPid))
-                            ev.postToPid(frontPid)
+                        let front = MacLiveHost.shared.getFrontmostState()
+                        let targetPid: pid_t
+                        let targetWid: CGWindowID
+                        if let focused = lastFocusedWindow, focused.windowId != 0, !focused.isWindowServer,
+                           (focused.pid == front.pid ||
+                            (focused.layer > 0 && focused.layer < 20 &&
+                             lastFocusedEpoch == front.epoch &&
+                             MacInputBridge.isWindowOnScreen(focused.windowId))) {
+                            targetPid = focused.pid
+                            targetWid = focused.windowId
+                        } else {
+                            targetPid = front.pid
+                            targetWid = MacInputBridge.topWindowId(forPid: front.pid)
+                        }
+                        if targetPid > 0 {
+                            if isDown {
+                                lastKeyTarget = (targetPid, targetWid)
+                            }
+                            ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(targetPid))
+                            if targetWid != 0, let wf = MacInputBridge.windowNumberEventField {
+                                ev.setIntegerValueField(wf, value: Int64(targetWid))
+                            }
+                            ev.postToPid(targetPid)
                         } else {
                             ev.post(tap: .cghidEventTap)
                         }
@@ -1707,19 +1954,41 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let relMiddle = middleDown
         let relKeys = pressedKeyCodes
         let relTarget = dragTargetWindow ?? cachedHitWindow
+        let relKeyTarget = lastKeyTarget
         leftDown = false
         rightDown = false
         middleDown = false
         activeModifiers = []
         pressedKeyCodes.removeAll(keepingCapacity: false)
         dragTargetWindow = nil
+        lastFocusedWindow = nil
+        lastKeyTarget = nil
         inputStateLock.unlock()
 
         let resolvedTarget: MacInputBridge.HitWindow? = useDirect
             ? (relTarget ?? MacInputBridge.hitTestWindow(at: pt, displayBounds: bounds))
             : nil
 
-        let postMouseRelease: (CGEvent) -> Void = { ev in
+        let makeAndPostMouseRelease: (CGEventType, CGMouseButton) -> Void = { evType, btn in
+            let ev: CGEvent?
+            if useDirect {
+                ev = MacInputBridge.makeDirectMouseCGEvent(
+                    cgType: evType,
+                    button: btn,
+                    globalPt: pt,
+                    hit: resolvedTarget,
+                    modifiers: [],
+                    eventNum: evNum,
+                    clickCount: 1,
+                    pressure: 0.0,
+                    source: self.eventSource
+                )
+            } else {
+                ev = CGEvent(mouseEventSource: self.eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn)
+            }
+            guard let ev = ev else { return }
+            ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            ev.setIntegerValueField(.mouseEventNumber, value: evNum)
             if useDirect, let h = resolvedTarget {
                 ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(h.pid))
                 if h.windowId != 0 {
@@ -1732,30 +2001,35 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
 
-        if relLeft, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-            ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            ev.setIntegerValueField(.mouseEventNumber, value: evNum)
-            postMouseRelease(ev)
-        }
-        if relRight, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
-            ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            ev.setIntegerValueField(.mouseEventNumber, value: evNum)
-            postMouseRelease(ev)
-        }
-        if relMiddle, let ev = CGEvent(mouseEventSource: eventSource, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center) {
-            ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            ev.setIntegerValueField(.mouseEventNumber, value: evNum)
-            postMouseRelease(ev)
-        }
+        if relLeft { makeAndPostMouseRelease(.leftMouseUp, .left) }
+        if relRight { makeAndPostMouseRelease(.rightMouseUp, .right) }
+        if relMiddle { makeAndPostMouseRelease(.otherMouseUp, .center) }
         // Release every held key/modifier cleanly on disconnect (AGENTS.md §4.5 anti-stuck-key rule)
-        let frontPid = useDirect ? MacLiveHost.shared.getFrontmostPid() : 0
+        let keyPid: pid_t
+        let keyWid: CGWindowID
+        if useDirect {
+            if let kt = relKeyTarget, kt.pid > 0 {
+                keyPid = kt.pid
+                keyWid = kt.wid
+            } else {
+                let fp = MacLiveHost.shared.getFrontmostPid()
+                keyPid = fp
+                keyWid = MacInputBridge.topWindowId(forPid: fp)
+            }
+        } else {
+            keyPid = 0
+            keyWid = 0
+        }
         for vk in relKeys {
             if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: false) {
                 ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 ev.flags = []
-                if useDirect && frontPid > 0 {
-                    ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(frontPid))
-                    ev.postToPid(frontPid)
+                if useDirect && keyPid > 0 {
+                    ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(keyPid))
+                    if keyWid != 0, let wf = MacInputBridge.windowNumberEventField {
+                        ev.setIntegerValueField(wf, value: Int64(keyWid))
+                    }
+                    ev.postToPid(keyPid)
                 } else {
                     ev.post(tap: .cghidEventTap)
                 }
@@ -1933,6 +2207,8 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
-    return true
+    // Window bounds & fullscreen state are persisted independently per window role
+    // (window_state_main.json vs window_state_viewer.json) so main app & viewer never cross-restore.
+    return false
   }
 }

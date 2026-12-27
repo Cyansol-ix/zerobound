@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'core/session_controller.dart';
+import 'core/win_native_viewer.dart';
 import 'features/discovery/discovery_page.dart';
 import 'features/settings/settings_page.dart';
 import 'features/viewer/viewer_overlay_page.dart';
@@ -92,11 +93,14 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
     with WidgetsBindingObserver {
   late final SessionController _controller;
   bool _connectFinished = false;
+  bool _restoreWinFullscreen = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Restore Windows viewer window geometry independently BEFORE native video child attaches!
+    _restoreWinFullscreen = WinNativeViewer.initWindowState(isViewer: true);
     // SessionController automatically loads persisted ViewerPrefs from disk so every new
     // remote window retains the user's saved resolution, FPS, quality, Super Screen & HUD!
     _controller = SessionController();
@@ -111,6 +115,10 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
       port: a.port,
     );
     await _controller.connectToHost(config: cfg, pinCode: a.pin);
+    if (_restoreWinFullscreen && _controller.isStreaming && mounted) {
+      _restoreWinFullscreen = false;
+      await _controller.setFullscreen(true);
+    }
     if (mounted) {
       setState(() => _connectFinished = true);
     }
@@ -128,6 +136,7 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
   }
 
   Future<void> _closeViewerWindow() async {
+    WinNativeViewer.saveWindowState();
     await _controller.disconnect();
     exit(0);
   }
@@ -207,7 +216,10 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: <Widget>[
                                 OutlinedButton(
-                                  onPressed: () => exit(0),
+                                  onPressed: () {
+                                    WinNativeViewer.saveWindowState();
+                                    exit(0);
+                                  },
                                   child: const Text('关闭窗口'),
                                 ),
                                 const SizedBox(width: 10),
@@ -250,6 +262,8 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Restore Windows main window geometry independently from remote viewer windows!
+    WinNativeViewer.initWindowState(isViewer: false);
     _controller = SessionController();
     unawaited(_controller.initializeDesktopServices());
   }
@@ -264,6 +278,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
         state == AppLifecycleState.hidden) {
       _controller.releaseAllKeys();
     } else if (state == AppLifecycleState.detached) {
+      WinNativeViewer.saveWindowState();
       unawaited(_controller.handleDesktopWindowClose());
     }
   }
