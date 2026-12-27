@@ -7,8 +7,8 @@
  *   with constant-time digest comparison; plaintext passwords are never persisted.
  * - Auth tokens are HMAC-SHA256 signed (using `env.ZB_AUTH_SECRET` or a per-DO random 32B secret
  *   auto-generated once inside SQLite).
- * - Tier 5 WebSocket blind relay (`/relay`) forwards raw E2E-encrypted AEAD ciphertext frames
- *   strictly in memory and NEVER possesses decryption keys or decrypts media/input payloads.
+ * - Cloudflare media relay (`/relay`) is intentionally disabled (`410 relay_disabled`) so Workers
+ *   strictly handles lightweight signaling, real-time presence, and P2P punch coordination.
  */
 
 export interface Env {
@@ -57,17 +57,12 @@ interface PendingPunch {
   requesterRttMs: number;
 }
 
-interface RelayAttachment {
-  sessionId: number;
-  role: 'host' | 'client';
-}
-
 const MAX_USERNAME_LEN = 64;
 const MAX_PASSWORD_LEN = 128;
 const MAX_HOSTNAME_LEN = 64;
 const MAX_CANDIDATES = 16;
 const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // 30 days
-const STALE_DEVICE_MS = 115_000; // > 2 missed 45s heartbeats + leeway
+const STALE_DEVICE_MS = 95_000; // > 2 missed 45s heartbeats + leeway
 const RELAY_ROOM_TTL_MS = 120_000; // unclaimed room expiry
 
 // ---------------------------------------------------------------------------
@@ -282,6 +277,7 @@ export default {
         service: 'zerobound-signal-cf',
         storage: 'durable-object-sqlite',
         r2: false,
+        relayEnabled: false,
         stunServers: stuns,
         serverUnixMs: Date.now(),
       });
@@ -541,10 +537,14 @@ export class SignalHub implements DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private getOnlineDeviceSockets(): Array<{ ws: WebSocket; meta: DeviceSessionMeta }> {
+  private getOnlineDeviceSockets(excludeWs?: WebSocket): Array<{ ws: WebSocket; meta: DeviceSessionMeta }> {
     const now = Date.now();
     const out: Array<{ ws: WebSocket; meta: DeviceSessionMeta }> = [];
     for (const ws of this.state.getWebSockets('signal')) {
+      if (excludeWs && ws === excludeWs) continue;
+      // Exclude sockets that are already CLOSING (2) or CLOSED (3) so disconnect broadcasts
+      // immediately reflect `online: false` in real time!
+      if (ws.readyState !== 1) continue;
       const att = ws.deserializeAttachment() as DeviceSessionMeta | null;
       if (att && att.deviceId && now - att.lastHeartbeatMs <= STALE_DEVICE_MS) {
         out.push({ ws, meta: att });
@@ -568,9 +568,12 @@ export class SignalHub implements DurableObject {
     return null;
   }
 
-  private buildAccountDeviceList(accountId: string): Array<Record<string, unknown>> {
+  private buildAccountDeviceList(
+    accountId: string,
+    excludeWs?: WebSocket,
+  ): Array<Record<string, unknown>> {
     const onlineMap = new Map<string, DeviceSessionMeta>();
-    for (const { meta } of this.getOnlineDeviceSockets()) {
+    for (const { meta } of this.getOnlineDeviceSockets(excludeWs)) {
       if (meta.accountId === accountId) {
         onlineMap.set(meta.deviceId, meta);
       }
@@ -614,15 +617,15 @@ export class SignalHub implements DurableObject {
     });
   }
 
-  private broadcastAccountDevices(accountId: string): void {
-    const devices = this.buildAccountDeviceList(accountId);
+  private broadcastAccountDevices(accountId: string, excludeWs?: WebSocket): void {
+    const devices = this.buildAccountDeviceList(accountId, excludeWs);
     const payload = JSON.stringify({
       type: 'account_devices',
       accountId,
       devices,
       serverUnixMs: Date.now(),
     });
-    for (const { ws, meta } of this.getOnlineDeviceSockets()) {
+    for (const { ws, meta } of this.getOnlineDeviceSockets(excludeWs)) {
       if (meta.accountId === accountId) {
         try {
           ws.send(payload);
@@ -683,6 +686,34 @@ export class SignalHub implements DurableObject {
           ws.serializeAttachment(meta);
         }
         ws.send(JSON.stringify({ type: 'pong', seq: msg.seq ?? 0, serverUnixMs: Date.now() }));
+        if (meta?.accountId) {
+          ws.send(
+            JSON.stringify({
+              type: 'account_devices',
+              accountId: meta.accountId,
+              devices: this.buildAccountDeviceList(meta.accountId),
+              serverUnixMs: Date.now(),
+            }),
+          );
+        }
+        return;
+      }
+      case 'list_devices': {
+        const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
+        if (meta) {
+          meta.lastHeartbeatMs = Date.now();
+          ws.serializeAttachment(meta);
+          if (meta.accountId) {
+            ws.send(
+              JSON.stringify({
+                type: 'account_devices',
+                accountId: meta.accountId,
+                devices: this.buildAccountDeviceList(meta.accountId),
+                serverUnixMs: Date.now(),
+              }),
+            );
+          }
+        }
         return;
       }
       case 'register':
@@ -774,6 +805,33 @@ export class SignalHub implements DurableObject {
     ws.serializeAttachment(meta);
 
     if (accountId && !isViewer) {
+      // Remove stale offline ghost rows for the same machine (hostname + os_tag) from earlier
+      // ephemeral deviceId runs so the same host never appears twice in the account list!
+      const liveIds = new Set(
+        this.getOnlineDeviceSockets()
+          .filter((e) => e.meta.accountId === accountId)
+          .map((e) => e.meta.deviceId),
+      );
+      const dupes = this.sql
+        .exec<{ device_id: string }>(
+          `SELECT device_id FROM account_devices
+           WHERE account_id = ? AND lower(hostname) = lower(?) AND lower(os_tag) = lower(?) AND device_id != ?`,
+          accountId,
+          hostname,
+          osTag,
+          deviceId,
+        )
+        .toArray();
+      for (const d of dupes) {
+        if (!liveIds.has(d.device_id)) {
+          this.sql.exec(
+            `DELETE FROM account_devices WHERE account_id = ? AND device_id = ?`,
+            accountId,
+            d.device_id,
+          );
+        }
+      }
+
       this.sql.exec(
         `INSERT OR REPLACE INTO account_devices
           (account_id, device_id, device_code_9, hostname, os_tag, ed25519_pub_hex, lan_ips_json, last_seen_ms)
@@ -1010,115 +1068,33 @@ export class SignalHub implements DurableObject {
     requester.ws.send(JSON.stringify({ type: 'punch_error', sessionId, code: 'rejected', message: reason }));
   }
 
-  // ---- Tier 5 E2E-Encrypted Binary Blind Relay (ZERO R2, ZERO Decryption, Hibernation-safe) ----
+  // ---- Cloudflare Media Relay Disabled (Signaling & P2P Coordination Only) ----
 
-  private async handleRelayWebSocket(request: Request): Promise<Response> {
-    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
-      return jsonResponse({ ok: false, error: 'expected_websocket' }, 426);
-    }
-    const url = new URL(request.url);
-    const sessionId = Number.parseInt(url.searchParams.get('session') ?? '', 10);
-    const token = url.searchParams.get('token') ?? '';
-    const role = url.searchParams.get('role') ?? '';
-    if (!Number.isFinite(sessionId) || (role !== 'host' && role !== 'client')) {
-      return jsonResponse({ ok: false, error: 'invalid_relay_params' }, 400);
-    }
-    const row = this.sql
-      .exec<{ relay_token: string }>(
-        `SELECT relay_token FROM relay_sessions WHERE session_id = ? LIMIT 1`,
-        sessionId,
-      )
-      .toArray()[0];
-    if (!row || !constantTimeEqual(hexToBytes(row.relay_token), hexToBytes(token))) {
-      return jsonResponse({ ok: false, error: 'invalid_relay_token' }, 403);
-    }
-
-    const roomTag = `rs:${sessionId}`;
-    // Evict any stale socket for the same role in this session
-    for (const existing of this.state.getWebSockets(roomTag)) {
-      const att = existing.deserializeAttachment() as RelayAttachment | null;
-      if (att?.role === role) {
-        try {
-          existing.close(1000, 'replaced');
-        } catch {
-          // Ignore
-        }
-      }
-    }
-
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
-    this.state.acceptWebSocket(server, ['relay', roomTag]);
-    server.serializeAttachment({ sessionId, role } as RelayAttachment);
-
-    // Pair with peer socket if already attached
-    const peers = this.state.getWebSockets(roomTag);
-    let peerWs: WebSocket | null = null;
-    for (const s of peers) {
-      if (s === server) continue;
-      const att = s.deserializeAttachment() as RelayAttachment | null;
-      if (att && att.role !== role) {
-        peerWs = s;
-        break;
-      }
-    }
-    if (peerWs) {
-      const ready = JSON.stringify({ type: 'relay_ready', sessionId });
-      try {
-        server.send(ready);
-        peerWs.send(ready);
-      } catch {
-        // Ignore transient close
-      }
-    }
-
-    return new Response(null, { status: 101, webSocket: client });
+  private async handleRelayWebSocket(_request: Request): Promise<Response> {
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'relay_disabled',
+        message: '已禁用 Cloudflare 中继转发（仅用于 P2P 信令与设备状态同步）',
+      },
+      410,
+    );
   }
 
-  private handleRelayFrame(ws: WebSocket, message: string | ArrayBuffer): void {
-    const att = ws.deserializeAttachment() as RelayAttachment | null;
-    if (!att) return;
-    const roomTag = `rs:${att.sessionId}`;
-    for (const peer of this.state.getWebSockets(roomTag)) {
-      if (peer === ws) continue;
-      // Blind forward untouched E2E ciphertext bytes
-      try {
-        peer.send(message);
-      } catch {
-        // Peer closed; handled by webSocketClose
-      }
-    }
+  private handleRelayFrame(_ws: WebSocket, _message: string | ArrayBuffer): void {
+    // Media relay intentionally disabled on Cloudflare Workers.
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
     const tags = this.state.getTags(ws);
     if (tags.includes('relay')) {
-      const att = ws.deserializeAttachment() as RelayAttachment | null;
-      if (att) {
-        const roomTag = `rs:${att.sessionId}`;
-        const remaining = this.state.getWebSockets(roomTag).filter((s) => s !== ws);
-        // If another live socket already replaced this role, do NOT tear down the room or peer!
-        const roleReplaced = remaining.some((s) => {
-          const otherAtt = s.deserializeAttachment() as RelayAttachment | null;
-          return otherAtt?.role === att.role;
-        });
-        if (!roleReplaced) {
-          for (const other of remaining) {
-            try {
-              other.close(1000, 'peer_closed');
-            } catch {
-              // Ignore
-            }
-          }
-          this.sql.exec(`DELETE FROM relay_sessions WHERE session_id = ?`, att.sessionId);
-        }
-      }
       return;
     }
 
     const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
     if (meta?.accountId) {
-      this.broadcastAccountDevices(meta.accountId);
+      // Pass `ws` as `excludeWs` so `buildAccountDeviceList` immediately marks this device offline!
+      this.broadcastAccountDevices(meta.accountId, ws);
     }
   }
 

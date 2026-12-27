@@ -245,6 +245,8 @@ class SessionController extends ChangeNotifier {
   String? _lastError;
   RawDatagramSocket? _lanSocket;
   Timer? _lanScanTimer;
+  final Map<String, int> _lanPeerLastSeenMs = <String, int>{};
+  final Map<String, CloudAccountDevice> _latestCloudDevicesById = <String, CloudAccountDevice>{};
 
   // Live desktop stream over TCP (matched to MacLiveHost/MainFlutterWindowLive & live_host.rs).
   static const MethodChannel _macVideoChannel = MethodChannel('com.zerobound/live_video');
@@ -926,11 +928,86 @@ class SessionController extends ChangeNotifier {
       triggerLanScan();
       _lanScanTimer?.cancel();
       _lanScanTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        _pruneStaleLanPeers();
         triggerLanScan();
       });
     } on Object {
       // Non-fatal if OS blocks UDP 47988.
     }
+  }
+
+  /// Refreshes LAN discovery, Cloudflare same-account live online status, local daemon status,
+  /// and OS permissions in one unified action.
+  Future<void> refreshAllDevices() async {
+    _pruneStaleLanPeers();
+    triggerLanScan();
+    unawaited(_cloudSignal.requestDeviceListRefresh());
+    unawaited(refreshLocalDaemonStatus());
+    unawaited(refreshMacPermissions());
+    refreshWinSuperScreenStatus();
+  }
+
+  /// Removes or transitions LAN peers that stopped replying to UDP `47988` discovery (> 10s),
+  /// so powering off a LAN machine or switching it to cellular/WAN updates status in real time.
+  void _pruneStaleLanPeers() {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    var changed = false;
+    final next = <DiscoveredHost>[];
+    for (final h in _discoveredHosts) {
+      if (h.isCloudPeer) {
+        next.add(h);
+        continue;
+      }
+      final lastSeen = _lanPeerLastSeenMs[h.hostId];
+      if (lastSeen != null && nowMs - lastSeen > 10000) {
+        _lanPeerLastSeenMs.remove(h.hostId);
+        changed = true;
+        final cid = h.cloudDeviceId;
+        final cloudDev = cid != null ? _latestCloudDevicesById[cid] : null;
+        if (cloudDev != null) {
+          next.add(
+            DiscoveredHost(
+              hostId: h.hostId,
+              displayName: cloudDev.hostname,
+              address: cloudDev.online ? '跨网 P2P' : '离线',
+              port: 47990,
+              osTag: cloudDev.osTag,
+              deviceCode9: cloudDev.deviceCode9 >= 100000000 ? cloudDev.deviceCode9 : h.deviceCode9,
+              rttHintMs: 25.0,
+              hasIpv6: h.hasIpv6,
+              isOnline: cloudDev.online,
+              isCloudPeer: true,
+              cloudDeviceId: cloudDev.deviceId,
+              sameAccount: true,
+              natType: cloudDev.natType,
+            ),
+          );
+        }
+        // LAN-only stale peer is dropped from the list.
+      } else {
+        next.add(h);
+      }
+    }
+    if (changed) {
+      _discoveredHosts
+        ..clear()
+        ..addAll(next);
+      _sortDiscoveredHosts();
+      notifyListeners();
+    }
+  }
+
+  void _sortDiscoveredHosts() {
+    _discoveredHosts.sort((DiscoveredHost a, DiscoveredHost b) {
+      int rank(DiscoveredHost h) {
+        if (!h.isOnline) return 2;
+        return h.isCloudPeer ? 1 : 0;
+      }
+
+      final r = rank(a).compareTo(rank(b));
+      if (r != 0) return r;
+      return a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
+    });
   }
 
   /// Sends UDP `47988` LAN discovery probes across both global broadcast and each physical LAN
@@ -1133,16 +1210,28 @@ class SessionController extends ChangeNotifier {
         sameAccount: host.sameAccount || existing.sameAccount,
         natType: host.natType ?? existing.natType,
       );
+      if (!host.isCloudPeer) {
+        _lanPeerLastSeenMs[existing.hostId] = DateTime.now().millisecondsSinceEpoch;
+      }
     } else {
       _discoveredHosts.add(host);
+      if (!host.isCloudPeer) {
+        _lanPeerLastSeenMs[host.hostId] = DateTime.now().millisecondsSinceEpoch;
+      }
     }
+    _sortDiscoveredHosts();
     notifyListeners();
   }
 
   /// Synchronizes same-account remote devices pushed by Cloudflare `SignalHub` while preserving
   /// Tier 0 LAN direct priority for devices reachable on the local subnet.
   void _mergeCloudAccountDevices(List<CloudAccountDevice> cloudDevices) {
-    final activeCloudIds = cloudDevices.map((CloudAccountDevice d) => d.deviceId).toSet();
+    _latestCloudDevicesById
+      ..clear()
+      ..addEntries(
+        cloudDevices.map((CloudAccountDevice d) => MapEntry<String, CloudAccountDevice>(d.deviceId, d)),
+      );
+    final activeCloudIds = _latestCloudDevicesById.keys.toSet();
     // Remove cloud-only entries that are no longer bound to the current account (e.g. logout).
     _discoveredHosts.removeWhere(
       (DiscoveredHost h) =>
@@ -1219,6 +1308,7 @@ class SessionController extends ChangeNotifier {
         );
       }
     }
+    _sortDiscoveredHosts();
     notifyListeners();
   }
 

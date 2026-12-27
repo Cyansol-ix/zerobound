@@ -823,8 +823,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
             onEnterDesktop: () => unawaited(_connectSelectedHost(selectedHost)),
             onOpenSettings: _openSettingsModal,
             onRefreshScan: () {
-              ctrl.triggerLanScan();
-              unawaited(ctrl.refreshLocalDaemonStatus());
+              unawaited(ctrl.refreshAllDevices());
             },
           );
         }

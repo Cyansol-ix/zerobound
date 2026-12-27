@@ -1,6 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show ContentType, File, HttpClient, Platform, Process, WebSocket;
+import 'dart:io'
+    show
+        ContentType,
+        File,
+        HttpClient,
+        InternetAddressType,
+        NetworkInterface,
+        Platform,
+        Process,
+        WebSocket;
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -40,6 +49,122 @@ String _formatNatTypeLabel(String natType) {
     default:
       return '';
   }
+}
+
+bool _isVirtualAdapterName(String name) {
+  final n = name.trim().toLowerCase();
+  if (n == 'lo' || n == 'lo0' || n.contains('loopback')) return true;
+  const blocked = <String>[
+    'utun',
+    'tun',
+    'tap',
+    'clash',
+    'mihomo',
+    'meta',
+    'vethernet',
+    'wsl',
+    'vmware',
+    'vmnet',
+    'virtualbox',
+    'vbox',
+    'docker',
+    'tailscale',
+    'zerotier',
+    'wireguard',
+    'awdl',
+    'llw',
+    'anpi',
+    'bridge',
+  ];
+  for (final k in blocked) {
+    if (n.contains(k)) return true;
+  }
+  return false;
+}
+
+bool _isUsablePhysicalIpv4(String ip) {
+  final parts = ip.split('.');
+  if (parts.length != 4) return false;
+  final a = int.tryParse(parts[0]) ?? -1;
+  final b = int.tryParse(parts[1]) ?? -1;
+  if (a < 1 || a > 223 || b < 0 || b > 255) return false;
+  if (a == 127) return false;
+  if (a == 169 && b == 254) return false;
+  // Clash / proxy TUN FakeIP (RFC 2544: 198.18.0.0/15)
+  if (a == 198 && (b == 18 || b == 19)) return false;
+  // CGNAT / Tailscale overlay (100.64.0.0/10)
+  if (a == 100 && (b & 0xC0) == 64) return false;
+  return true;
+}
+
+bool _isGlobalUnicastIpv6(String rawIp) {
+  final ip = rawIp.split('%').first.trim().toLowerCase();
+  if (ip.isEmpty || ip == '::1' || ip == '::') return false;
+  if (ip.startsWith('fe8') ||
+      ip.startsWith('fe9') ||
+      ip.startsWith('fea') ||
+      ip.startsWith('feb') ||
+      ip.startsWith('fc') ||
+      ip.startsWith('fd') ||
+      ip.startsWith('ff')) {
+    return false;
+  }
+  // RFC 4291 Global Unicast IPv6 (`2000::/3`: first hex digit `2` or `3`)
+  final first = ip.codeUnitAt(0);
+  return first == 0x32 || first == 0x33;
+}
+
+int _scorePhysicalIpv4(String ip) {
+  if (ip.startsWith('192.168.')) return 90;
+  if (ip.startsWith('10.')) return 85;
+  if (ip.startsWith('172.')) {
+    final parts = ip.split('.');
+    final b = parts.length >= 2 ? (int.tryParse(parts[1]) ?? 0) : 0;
+    if (b >= 16 && b <= 31) return 75;
+  }
+  return 60;
+}
+
+/// Enumerates physical NIC LAN IPv4 and global public IPv6 directly via OS interfaces
+/// (`NetworkInterface.list`), bypassing Clash/VPN TUN default routes (`utun` / `fd00::` / `198.18.0.1`).
+Future<String> _buildPrepareSocketParamsJson(String stunCsv) async {
+  String? bestV4;
+  var bestV4Score = -1;
+  String? bestV6;
+  try {
+    final interfaces = await NetworkInterface.list(
+      includeLoopback: false,
+      includeLinkLocal: false,
+    );
+    for (final iface in interfaces) {
+      if (_isVirtualAdapterName(iface.name)) continue;
+      for (final addr in iface.addresses) {
+        if (addr.type == InternetAddressType.IPv4) {
+          final ip = addr.address;
+          if (_isUsablePhysicalIpv4(ip)) {
+            final score = _scorePhysicalIpv4(ip);
+            if (score > bestV4Score) {
+              bestV4Score = score;
+              bestV4 = ip;
+            }
+          }
+        } else if (addr.type == InternetAddressType.IPv6) {
+          final ip = addr.address.split('%').first.trim();
+          if (_isGlobalUnicastIpv6(ip)) {
+            // Prefer first global unicast address on physical adapter (secured/primary on macOS/Windows)
+            bestV6 ??= ip;
+          }
+        }
+      }
+    }
+  } on Object {
+    // Non-fatal: Rust fallback route detection will still run.
+  }
+  return jsonEncode(<String, String>{
+    'stunCsv': stunCsv,
+    if (bestV4 != null) 'localIpv4': bestV4,
+    if (bestV6 != null) 'localIpv6': bestV6,
+  });
 }
 
 /// Persisted signaling & same-account credentials (`account.json`, `0600` on macOS).
@@ -251,6 +376,7 @@ class CloudSignalClient extends ChangeNotifier {
   WebSocket? _ws;
   StreamSubscription<Object?>? _wsSub;
   Timer? _heartbeatTimer;
+  Timer? _uiDeviceSyncTimer;
   Timer? _reconnectTimer;
   int _reconnectBackoffSec = 2;
   int _pingSeq = 1;
@@ -261,7 +387,6 @@ class CloudSignalClient extends ChangeNotifier {
   // Track active incoming Host P2P sessions & pending prepared sockets by sessionId
   final Map<int, P2pPreparedSocket> _hostPreparedBySession = <int, P2pPreparedSocket>{};
   final Map<int, int> _activeHostSessionHandles = <int, int>{};
-  final Map<int, RelayWebSocketBridge> _activeHostRelays = <int, RelayWebSocketBridge>{};
   final Map<int, Timer> _activeHostPollTimers = <int, Timer>{};
 
   CloudAccountStore get account => _account;
@@ -403,6 +528,22 @@ class CloudSignalClient extends ChangeNotifier {
     }
   }
 
+  /// Requests an immediate fresh same-account device online/offline snapshot from `SignalHub`.
+  /// Reconnects automatically if the signaling WebSocket dropped.
+  Future<void> requestDeviceListRefresh() async {
+    if (_disposed || !_account.hasSignalUrl) return;
+    final ws = _ws;
+    if (ws != null && _connected) {
+      try {
+        ws.add(jsonEncode(<String, Object>{'type': 'list_devices'}));
+        return;
+      } on Object {
+        _onWsClosed();
+      }
+    }
+    await reconnectNow();
+  }
+
   Future<void> _connectWebSocket() async {
     if (_connecting || _disposed || !_account.hasSignalUrl) return;
     final httpBase = normalizeSignalHttpBase(_account.signalUrl);
@@ -431,13 +572,25 @@ class CloudSignalClient extends ChangeNotifier {
 
       _sendRegisterPayload(ws);
 
-      // 45-second low-power standby heartbeat aligned with AGENTS.md §1.3
+      // 45-second low-power heartbeat aligned with AGENTS.md §1.3
       _heartbeatTimer?.cancel();
       _heartbeatTimer = Timer.periodic(const Duration(seconds: 45), (_) {
         if (_ws != null && _connected) {
           _lastPingSentMs = DateTime.now().millisecondsSinceEpoch;
           try {
             _ws!.add(jsonEncode(<String, Object>{'type': 'ping', 'seq': _pingSeq++}));
+          } on Object {
+            _onWsClosed();
+          }
+        }
+      });
+
+      // Active-UI presence refresh every 15s (only runs while main desktop UI window is open)
+      _uiDeviceSyncTimer?.cancel();
+      _uiDeviceSyncTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (_ws != null && _connected && _account.isSignedIn) {
+          try {
+            _ws!.add(jsonEncode(<String, Object>{'type': 'list_devices'}));
           } on Object {
             _onWsClosed();
           }
@@ -534,14 +687,25 @@ class CloudSignalClient extends ChangeNotifier {
     if (rawList is! List<Object?>) return;
     final myDeviceId = identity?.deviceId ?? '';
     final myCode = localCodeProvider();
+    final myHostNorm = Platform.localHostname.trim().toLowerCase();
+    final myOsNorm = Platform.isMacOS
+        ? 'macos'
+        : (Platform.isWindows ? 'windows' : (Platform.isAndroid ? 'android' : 'linux'));
     final parsed = <CloudAccountDevice>[];
     for (final item in rawList) {
       if (item is! Map<String, Object?>) continue;
       final devId = (item['deviceId'] as String?) ?? '';
       final code9 = (item['deviceCode9'] as num?)?.toInt() ?? 0;
+      final hostname = (item['hostname'] as String?) ?? 'ZeroBound-Device';
+      final osTag = (item['osTag'] as String?) ?? 'Desktop';
       if (devId.isEmpty) continue;
       if (myDeviceId.isNotEmpty && devId == myDeviceId) continue;
       if (myCode >= 100000000 && code9 == myCode) continue;
+      if (myHostNorm.isNotEmpty &&
+          hostname.trim().toLowerCase() == myHostNorm &&
+          osTag.trim().toLowerCase() == myOsNorm) {
+        continue;
+      }
 
       final rawLan = item['lanIps'];
       final lanIps = rawLan is List<Object?> ? rawLan.whereType<String>().toList() : <String>[];
@@ -549,8 +713,8 @@ class CloudSignalClient extends ChangeNotifier {
         CloudAccountDevice(
           deviceId: devId,
           deviceCode9: code9,
-          hostname: (item['hostname'] as String?) ?? 'ZeroBound-Device',
-          osTag: (item['osTag'] as String?) ?? 'Desktop',
+          hostname: hostname,
+          osTag: osTag,
           ed25519PubHex: (item['ed25519PubHex'] as String?) ?? '',
           x25519PubHex: (item['x25519PubHex'] as String?) ?? '',
           lanIps: lanIps,
@@ -588,7 +752,8 @@ class CloudSignalClient extends ChangeNotifier {
       return;
     }
 
-    final prepared = await P2pFfi.prepareSocketAsync(stunCsv);
+    final prepareParams = await _buildPrepareSocketParamsJson(stunCsv);
+    final prepared = await P2pFfi.prepareSocketAsync(prepareParams);
     if (prepared == null) {
       ws.add(jsonEncode(<String, Object>{
         'type': 'punch_reject',
@@ -613,13 +778,14 @@ class CloudSignalClient extends ChangeNotifier {
     }
   }
 
-  /// Host-side `punch_go`: starts Rust 6-tier P2P punch + Noise_IK + AEAD bridge to `127.0.0.1:47990`.
+  /// Host-side `punch_go`: starts pure P2P punch (Tier 0 LAN / Tier 1 IPv6 / Tier 2 NAT-PMP /
+  /// Tier 3 Cone / Tier 4 Asymmetric Symmetric) + Noise_IK + AEAD bridge to `127.0.0.1:47990`.
+  /// Cloudflare Workers relay is intentionally disabled to prevent high-latency forwarding.
   Future<void> _handleHostPunchGo(Map<String, Object?> msg) async {
     final sessionId = (msg['sessionId'] as num?)?.toInt() ?? 0;
     final prepared = _hostPreparedBySession.remove(sessionId);
     if (sessionId == 0 || prepared == null) return;
 
-    final relayToken = (msg['relayToken'] as String?) ?? '';
     final started = P2pFfi.startSession(<String, Object?>{
       'preparedHandle': prepared.handle,
       'isHost': true,
@@ -635,49 +801,23 @@ class CloudSignalClient extends ChangeNotifier {
       'peerNatPortDelta': (msg['peerNatPortDelta'] as num?)?.toInt() ?? 0,
       'peerCandidates': msg['peerCandidates'] ?? const <Object>[],
       'hostTargetPort': 47990,
+      'allowRelay': false,
     });
     if (started == null) return;
 
     final handle = started.sessionHandle;
     _activeHostSessionHandles[sessionId] = handle;
 
-    var relayAttached = false;
-    final httpBase = normalizeSignalHttpBase(_account.signalUrl);
-    final wsBase = toSignalWsBase(httpBase);
-
     _activeHostPollTimers[sessionId]?.cancel();
     _activeHostPollTimers[sessionId] = Timer.periodic(
-      const Duration(milliseconds: 120),
+      const Duration(milliseconds: 150),
       (Timer timer) {
         final st = P2pFfi.pollStatus(handle);
-        if (st.needRelay && !relayAttached && relayToken.isNotEmpty) {
-          relayAttached = true;
-          final relayUrl = '$wsBase/relay?session=$sessionId&token=$relayToken&role=host';
-          unawaited(
-            RelayWebSocketBridge.connect(
-              wsRelayUrl: relayUrl,
-              localRelayBridgePort: started.relayBridgePort,
-            ).then((RelayWebSocketBridge? bridge) {
-              if (bridge == null) return;
-              if (_disposed || !_activeHostSessionHandles.containsKey(sessionId)) {
-                unawaited(bridge.close());
-                return;
-              }
-              _activeHostRelays[sessionId] = bridge;
-            }),
-          );
-        }
-        if (st.upgradedToP2p && _activeHostRelays.containsKey(sessionId)) {
-          final oldRelay = _activeHostRelays.remove(sessionId);
-          unawaited(oldRelay?.close());
-        }
         if (!st.ok || st.state == 'closed' || st.state == 'failed') {
           timer.cancel();
           _activeHostPollTimers.remove(sessionId);
           _activeHostSessionHandles.remove(sessionId);
           P2pFfi.stopSession(handle);
-          final oldRelay = _activeHostRelays.remove(sessionId);
-          unawaited(oldRelay?.close());
         }
       },
     );
@@ -686,6 +826,8 @@ class CloudSignalClient extends ChangeNotifier {
   void _onWsClosed() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+    _uiDeviceSyncTimer?.cancel();
+    _uiDeviceSyncTimer = null;
     _wsSub = null;
     _ws = null;
     _connected = false;
@@ -709,6 +851,8 @@ class CloudSignalClient extends ChangeNotifier {
   Future<void> _disconnectWebSocket() async {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+    _uiDeviceSyncTimer?.cancel();
+    _uiDeviceSyncTimer = null;
     await _wsSub?.cancel();
     _wsSub = null;
     final ws = _ws;
@@ -732,6 +876,7 @@ class CloudSignalClient extends ChangeNotifier {
     _disposed = true;
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _uiDeviceSyncTimer?.cancel();
     for (final t in _activeHostPollTimers.values) {
       t.cancel();
     }
@@ -740,10 +885,6 @@ class CloudSignalClient extends ChangeNotifier {
     }
     _activeHostSessionHandles.clear();
     _hostPreparedBySession.clear();
-    for (final r in _activeHostRelays.values) {
-      unawaited(r.close());
-    }
-    _activeHostRelays.clear();
     unawaited(_disconnectWebSocket());
     super.dispose();
   }
@@ -775,8 +916,9 @@ class CloudSignalClient extends ChangeNotifier {
       throw StateError('无法加载本地 zb_ffi P2P 加密引擎');
     }
 
-    onProgress?.call('正在探测公网 NAT 类型与候选地址...');
-    final prepared = await P2pFfi.prepareSocketAsync(kDefaultStunServers.join(','));
+    onProgress?.call('正在探测物理网卡 IPv6 与公网 NAT 类型...');
+    final prepareParams = await _buildPrepareSocketParamsJson(kDefaultStunServers.join(','));
+    final prepared = await P2pFfi.prepareSocketAsync(prepareParams);
     if (prepared == null) {
       throw StateError('本地 UDP P2P 套接字初始化失败');
     }
@@ -862,12 +1004,18 @@ class CloudSignalClient extends ChangeNotifier {
     await sub.cancel();
 
     final sessionId = (goMsg['sessionId'] as num?)?.toInt() ?? 1;
-    final relayToken = (goMsg['relayToken'] as String?) ?? '';
     final peerName = (goMsg['peerHostname'] as String?) ?? fallbackDisplayName;
 
+    final hasLocalV6 = prepared.candidates.any((Map<String, Object> c) => c['kind'] == 'ipv6');
     final natLabel = _formatNatTypeLabel(prepared.natType);
+    final hintParts = <String>[
+      if (hasLocalV6) 'IPv6 直连',
+      if (natLabel.isNotEmpty) natLabel,
+    ];
     onProgress?.call(
-      natLabel.isEmpty ? '正在执行 P2P 打洞直连...' : '正在执行 P2P 打洞直连 ($natLabel)...',
+      hintParts.isEmpty
+          ? '正在执行纯 P2P 直连打洞...'
+          : '正在执行纯 P2P 直连打洞 (${hintParts.join(' · ')})...',
     );
     final started = P2pFfi.startSession(<String, Object?>{
       'preparedHandle': prepared.handle,
@@ -884,37 +1032,19 @@ class CloudSignalClient extends ChangeNotifier {
       'peerNatPortDelta': (goMsg['peerNatPortDelta'] as num?)?.toInt() ?? 0,
       'peerCandidates': goMsg['peerCandidates'] ?? const <Object>[],
       'hostTargetPort': 47990,
+      'allowRelay': false,
     });
     if (started == null) {
       await ws.close();
       throw StateError('无法启动 P2P 加密通道');
     }
 
-    RelayWebSocketBridge? relayBridge;
-    var relayAttempted = false;
     final deadline = DateTime.now().add(const Duration(seconds: 12));
 
     while (DateTime.now().isBefore(deadline)) {
       final st = P2pFfi.pollStatus(started.sessionHandle);
       if (st.state == 'handshaking') {
-        onProgress?.call(
-          st.linkBadge == ZbLinkBadge.relayFallback
-              ? '已切入加密微中继，正在完成 Noise_IK 端到端加密握手...'
-              : 'P2P 直连打通 (${st.linkBadge.label})，正在完成 Noise_IK 加密握手...',
-        );
-      } else if (st.needRelay && !relayAttempted) {
-        relayAttempted = true;
-        onProgress?.call('双端对称 NAT 穿透超时，正在切入 Cloudflare 端到端加密中继...');
-        final relayUrl = '$wsBase/relay?session=$sessionId&token=$relayToken&role=client';
-        relayBridge = await RelayWebSocketBridge.connect(
-          wsRelayUrl: relayUrl,
-          localRelayBridgePort: started.relayBridgePort,
-        );
-        if (relayBridge == null) {
-          P2pFfi.stopSession(started.sessionHandle);
-          await ws.close();
-          throw StateError('无法建立加密中继通道');
-        }
+        onProgress?.call('P2P 直连打通 (${st.linkBadge.label})，正在完成端到端加密握手...');
       } else if (st.state == 'connected') {
         return ClientP2pTunnel(
           sessionHandle: started.sessionHandle,
@@ -923,21 +1053,18 @@ class CloudSignalClient extends ChangeNotifier {
           rttMs: st.rttMs > 0 ? st.rttMs : rttMs.toDouble(),
           peerAddr: st.peerAddr,
           peerDisplayName: peerName,
-          relayBridge: relayBridge,
           signalWs: ws,
         );
       } else if (st.state == 'failed' || st.state == 'closed') {
         P2pFfi.stopSession(started.sessionHandle);
-        await relayBridge?.close();
         await ws.close();
-        throw StateError(st.error.isNotEmpty ? st.error : 'P2P 建连失败');
+        throw StateError(st.error.isNotEmpty ? st.error : 'P2P 直连打洞失败');
       }
       await Future<void>.delayed(const Duration(milliseconds: 80));
     }
 
     P2pFfi.stopSession(started.sessionHandle);
-    await relayBridge?.close();
     await ws.close();
-    throw StateError('P2P 打洞与 Noise_IK 加密握手超时');
+    throw StateError('P2P 直连打洞与加密握手超时');
   }
 }

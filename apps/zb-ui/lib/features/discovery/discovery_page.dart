@@ -186,10 +186,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                     ),
                     onPressed: () {
-                      ctrl.triggerLanScan();
-                      unawaited(ctrl.refreshLocalDaemonStatus());
-                      unawaited(ctrl.refreshMacPermissions());
-                      ctrl.refreshWinSuperScreenStatus();
+                      unawaited(ctrl.refreshAllDevices());
                     },
                     icon: const Icon(Icons.refresh_rounded, size: 15.5),
                     label: const Text('刷新状态', style: TextStyle(fontSize: 12.5)),

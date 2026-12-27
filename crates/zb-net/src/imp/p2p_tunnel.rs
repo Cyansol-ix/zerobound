@@ -54,6 +54,7 @@ const MAX_INFLIGHT_PACKETS: usize = 256;
 const CGNAT_KEEPALIVE_SECS: u64 = 15;
 const RELAY_UPGRADE_INTERVAL_SECS: u64 = 30;
 const HANDSHAKE_TIMEOUT_MS: u64 = 3_500;
+const PURE_P2P_PUNCH_TIMEOUT_MS: u64 = 4_000;
 
 const TUNNEL_CH_DATA: u8 = ChannelId::ReliableControl as u8; // 0x04
 const TUNNEL_CH_ACK: u8 = ChannelId::ProbeHeartbeat as u8; // 0x05
@@ -107,6 +108,9 @@ pub struct P2pSessionLaunchConfig {
     pub peer_nat_delta: i16,
     pub peer_candidates: Vec<TunnelCandidate>,
     pub host_target_port: u16,
+    /// When `false` (default for Cloudflare signaling), never falls back to slow TCP/WSS relay;
+    /// runs pure P2P waterfall and reports exact NAT/IPv6 diagnostics if unreachable.
+    pub allow_relay: bool,
 }
 
 /// Live observable state for UI / FFI status polling.
@@ -126,6 +130,7 @@ pub struct P2pSessionStatus {
 struct WarmSocketEntry {
     v4_socket: std::net::UdpSocket,
     v6_socket: Option<std::net::UdpSocket>,
+    bind_v4_ip: Option<Ipv4Addr>,
     nat_type: NatBehaviorType,
     created_at: Instant,
 }
@@ -153,6 +158,72 @@ struct P2pRegistry {
     sessions: Mutex<HashMap<u64, ActiveSessionEntry>>,
 }
 
+fn persistent_identity_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        let mut p = std::path::PathBuf::from(home);
+        p.push("Library");
+        p.push("Application Support");
+        p.push("ZeroBound");
+        p.push("device_key.bin");
+        Some(p)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let app_data = std::env::var_os("APPDATA")?;
+        let mut p = std::path::PathBuf::from(app_data);
+        p.push("ZeroBound");
+        p.push("device_key.bin");
+        Some(p)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let home = std::env::var_os("HOME")?;
+        let mut p = std::path::PathBuf::from(home);
+        p.push(".config");
+        p.push("zerobound");
+        p.push("device_key.bin");
+        Some(p)
+    }
+}
+
+fn load_or_create_persistent_identity() -> LocalDeviceKeypair {
+    if let Some(path) = persistent_identity_path() {
+        if let Ok(mut bytes) = std::fs::read(&path) {
+            if bytes.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&bytes);
+                bytes.fill(0);
+                return LocalDeviceKeypair::from_ed25519_seed(seed);
+            }
+            bytes.fill(0);
+        }
+        let mut seed = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        let write_ok = {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp).and_then(|mut f| f.write_all(&seed)).is_ok()
+        };
+        if write_ok {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        return LocalDeviceKeypair::from_ed25519_seed(seed);
+    }
+    LocalDeviceKeypair::generate()
+}
+
 static REGISTRY: OnceLock<P2pRegistry> = OnceLock::new();
 
 fn registry() -> &'static P2pRegistry {
@@ -165,7 +236,7 @@ fn registry() -> &'static P2pRegistry {
             .expect("failed to initialize zb-p2p tokio runtime");
         P2pRegistry {
             runtime,
-            identity: LocalDeviceKeypair::generate(),
+            identity: load_or_create_persistent_identity(),
             next_handle: AtomicU64::new(1),
             warm_sockets: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -340,27 +411,204 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
     mapped_fallback
 }
 
-fn bind_tuned_udp_v4(port: u16) -> std::io::Result<std::net::UdpSocket> {
+fn bind_tuned_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
     let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
-    sock.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port).into())?;
+    sock.bind(&SocketAddr::new(IpAddr::V4(bind_ip), port).into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     std_sock.set_nonblocking(true)?;
     Ok(std_sock)
 }
 
-fn bind_tuned_udp_v6(port: u16) -> std::io::Result<std::net::UdpSocket> {
+fn bind_tuned_udp_v4(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    bind_tuned_udp_v4_ip(Ipv4Addr::UNSPECIFIED, port)
+}
+
+fn bind_tuned_udp_v6_ip(bind_ip: Ipv6Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_only_v6(true);
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
     let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
-    sock.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).into())?;
+    sock.bind(&SocketAddr::new(IpAddr::V6(bind_ip), port).into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     std_sock.set_nonblocking(true)?;
     Ok(std_sock)
+}
+
+fn is_clash_fakeip(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+/// Skips an RFC 1035 domain name in `resp` starting at `start`, handling pure labels,
+/// pure compression pointers (`0xC0 0xXX`), and mixed label+pointer chains cleanly.
+fn skip_dns_name(resp: &[u8], start: usize) -> Option<usize> {
+    let mut off = start;
+    let mut steps = 0usize;
+    while off < resp.len() && steps < 128 {
+        steps += 1;
+        let b = resp[off];
+        if b == 0 {
+            return Some(off + 1);
+        }
+        if (b & 0xC0) == 0xC0 {
+            return (off + 2 <= resp.len()).then_some(off + 2);
+        }
+        if (b & 0xC0) != 0 {
+            return None; // Invalid reserved label bits
+        }
+        let label_len = usize::from(b);
+        off = off.checked_add(1 + label_len)?;
+        if off > resp.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Parses an RFC 1035 DNS response and returns the first non-FakeIP, non-loopback IPv4 A record.
+fn parse_dns_a_response(
+    resp: &[u8],
+    expected_tx_id: &[u8; 2],
+    question_end: usize,
+) -> Option<Ipv4Addr> {
+    if resp.len() < 12 || resp.len() < question_end || resp[0..2] != *expected_tx_id {
+        return None;
+    }
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut off = question_end;
+    for _ in 0..ancount {
+        off = skip_dns_name(resp, off)?;
+        if off + 10 > resp.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([resp[off], resp[off + 1]]);
+        let rdlen = u16::from_be_bytes([resp[off + 8], resp[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > resp.len() {
+            return None;
+        }
+        if rtype == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(resp[off], resp[off + 1], resp[off + 2], resp[off + 3]);
+            if !is_clash_fakeip(ip) && !ip.is_unspecified() && !ip.is_loopback() {
+                return Some(ip);
+            }
+        }
+        off += rdlen;
+    }
+    None
+}
+
+/// Minimal RFC 1035 UDP DNS A-record query bound to the physical LAN IPv4 so Clash TUN FakeIP
+/// (`198.18.0.0/15`) never intercepts STUN resolution or forces STUN UDP into `utun`.
+fn query_direct_dns_a(domain: &str, bind_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut query = Vec::with_capacity(64);
+    let mut tx_id = [0u8; 2];
+    rand::thread_rng().fill_bytes(&mut tx_id);
+    query.extend_from_slice(&tx_id);
+    query.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        query.push(bytes.len() as u8);
+        query.extend_from_slice(bytes);
+    }
+    query.push(0);
+    query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)), 0);
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(320)));
+    let mut resp = [0u8; 512];
+
+    for dns_ip in [
+        Ipv4Addr::new(223, 5, 5, 5),
+        Ipv4Addr::new(119, 29, 29, 29),
+        Ipv4Addr::new(1, 1, 1, 1),
+    ] {
+        let dns_addr = SocketAddr::new(IpAddr::V4(dns_ip), 53);
+        if sock.send_to(&query, dns_addr).is_err() {
+            continue;
+        }
+        let Ok((n, src)) = sock.recv_from(&mut resp) else {
+            continue;
+        };
+        if src.ip() != IpAddr::V4(dns_ip) {
+            continue;
+        }
+        if let Some(ip) = parse_dns_a_response(&resp[..n], &tx_id, query.len()) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+fn resolve_stun_endpoint_v4(entry: &str, bind_ip: Option<Ipv4Addr>) -> Option<SocketAddr> {
+    if let Ok(sock_addr) = entry.parse::<SocketAddr>() {
+        return sock_addr.is_ipv4().then_some(sock_addr);
+    }
+    let (host, port_str) = entry.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    if let Ok(addrs) = entry.to_socket_addrs() {
+        for addr in addrs {
+            if let SocketAddr::V4(v4_sa) = addr {
+                if !is_clash_fakeip(*v4_sa.ip()) && !v4_sa.ip().is_loopback() {
+                    return Some(SocketAddr::V4(v4_sa));
+                }
+            }
+        }
+    }
+    // System DNS returned Clash FakeIP (`198.18.0.0/15`) or failed: query real DNS directly!
+    query_direct_dns_a(host, bind_ip).map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+}
+
+/// Opportunistic Tier 2 RFC 6886 NAT-PMP UDP mapping against the local `/24` gateway (`x.x.x.1:5351`).
+/// Strictly rejects non-public external IPs (RFC 1918 private, RFC 6598 CGNAT `100.64.0.0/10`,
+/// Clash FakeIP `198.18.0.0/15`, link-local, loopback) so CGNAT is never misclassified as NAT1.
+fn try_nat_pmp_map_udp(lan_v4: Ipv4Addr, local_port: u16) -> Option<SocketAddr> {
+    let o = lan_v4.octets();
+    let gw = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], 1)), 5351);
+    let sock = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(lan_v4), 0)).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(160)));
+
+    // Step 1: Request external IPv4 address (version=0, opcode=0)
+    sock.send_to(&[0u8, 0u8], gw).ok()?;
+    let mut buf = [0u8; 32];
+    let (n, src1) = sock.recv_from(&mut buf).ok()?;
+    if src1 != gw || n < 12 || buf[0] != 0 || buf[1] != 128 || u16::from_be_bytes([buf[2], buf[3]]) != 0 {
+        return None;
+    }
+    let ext_ip = Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]);
+    if ext_ip.is_private() || !is_usable_lan_ipv4(ext_ip) {
+        return None;
+    }
+
+    // Step 2: Request UDP port mapping (version=0, opcode=1, lifetime=1800s)
+    let mut req = [0u8; 12];
+    req[0] = 0;
+    req[1] = 1; // Map UDP
+    req[4..6].copy_from_slice(&local_port.to_be_bytes());
+    req[6..8].copy_from_slice(&local_port.to_be_bytes());
+    req[8..12].copy_from_slice(&1800u32.to_be_bytes());
+    sock.send_to(&req, gw).ok()?;
+    let (n2, src2) = sock.recv_from(&mut buf).ok()?;
+    if src2 != gw || n2 < 16 || buf[0] != 0 || buf[1] != 129 || u16::from_be_bytes([buf[2], buf[3]]) != 0 {
+        return None;
+    }
+    let ext_port = u16::from_be_bytes([buf[10], buf[11]]);
+    if ext_port == 0 {
+        return None;
+    }
+    Some(SocketAddr::new(IpAddr::V4(ext_ip), ext_port))
 }
 
 const DEFAULT_STUN_SERVERS_CSV: &str =
@@ -493,18 +741,31 @@ fn detect_local_ipv4_route() -> Option<Ipv4Addr> {
 }
 
 fn detect_local_global_ipv6() -> Option<Ipv6Addr> {
-    let probe = std::net::UdpSocket::bind("[::]:0").ok()?;
-    probe.connect("[2606:4700:4700::1111]:80").ok()?;
-    match probe.local_addr().ok()?.ip() {
-        IpAddr::V6(v6) if is_global_unicast_ipv6(v6) => Some(v6),
-        _ => None,
+    for target in ["[2400:3200::1]:80", "[2606:4700:4700::1111]:80"] {
+        let Ok(probe) = std::net::UdpSocket::bind("[::]:0") else {
+            continue;
+        };
+        if probe.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(local) = probe.local_addr() {
+            if let IpAddr::V6(v6) = local.ip() {
+                if is_global_unicast_ipv6(v6) {
+                    return Some(v6);
+                }
+            }
+        }
     }
+    None
 }
 
-/// Allocates a warm UDP socket (kept alive for subsequent synchronized punching), runs dual-STUN
-/// against Cloudflare STUN + secondary STUN to determine NAT behavior and port stride, detects
-/// global IPv6 and primary LAN IPv4, and returns a JSON summary.
-pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, String> {
+/// Allocates warm physical-NIC-bound IPv4 & global IPv6 UDP sockets (bypassing Clash TUN / VPN
+/// `utun` default routes), runs dual-STUN with direct DNS FakeIP bypass + opportunistic NAT-PMP,
+/// and returns a prepared handle with NAT classification and prioritized candidates.
+///
+/// Accepts either a plain STUN CSV string or a JSON object:
+/// `{"stunCsv":"...","localIpv4":"10.x.x.x","localIpv6":"240a:..."}`.
+pub fn prepare_p2p_socket(param: &str) -> Result<PreparedP2pSocket, String> {
     let reg = registry();
 
     // Evict stale unused warm sockets (> 60s old) so standby footprint stays bounded.
@@ -512,7 +773,36 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
         map.retain(|_, entry| entry.created_at.elapsed() < Duration::from_secs(60));
     }
 
-    let v4_sock = bind_tuned_udp_v4(0).map_err(|e| format!("udp v4 bind: {e}"))?;
+    let trimmed = param.trim();
+    let (stun_csv_owned, hint_v4, hint_v6) = if trimmed.starts_with('{') {
+        let csv = json_extract_str(trimmed, "stunCsv").unwrap_or_default();
+        let v4 = json_extract_str(trimmed, "localIpv4")
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .filter(|&ip| is_usable_lan_ipv4(ip));
+        let v6 = json_extract_str(trimmed, "localIpv6")
+            .and_then(|s| s.parse::<Ipv6Addr>().ok())
+            .filter(|&ip| is_global_unicast_ipv6(ip));
+        (csv, v4, v6)
+    } else {
+        (trimmed.to_owned(), None, None)
+    };
+
+    let lan_v4 = hint_v4.or_else(detect_local_ipv4_route);
+    // Bind directly to the physical LAN IPv4 when available so outbound STUN & P2P UDP punch
+    // packets exit the physical NIC directly instead of being hijacked by Clash TUN (`utun`).
+    let (v4_sock, bound_v4_ip) = match lan_v4 {
+        Some(ip) => match bind_tuned_udp_v4_ip(ip, 0) {
+            Ok(s) => (s, Some(ip)),
+            Err(_) => (
+                bind_tuned_udp_v4(0).map_err(|e| format!("udp v4 bind: {e}"))?,
+                None,
+            ),
+        },
+        None => (
+            bind_tuned_udp_v4(0).map_err(|e| format!("udp v4 bind: {e}"))?,
+            None,
+        ),
+    };
     let local_port = v4_sock
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?
@@ -520,22 +810,25 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
 
     let mut candidates = Vec::new();
 
-    if let Some(lan_v4) = detect_local_ipv4_route() {
+    if let Some(ip4) = lan_v4 {
         candidates.push(TunnelCandidate {
             kind: "lan".to_owned(),
-            addr: SocketAddr::new(IpAddr::V4(lan_v4), local_port),
+            addr: SocketAddr::new(IpAddr::V4(ip4), local_port),
             priority: 1000,
         });
     }
 
-    let v6_sock = if let Some(global_v6) = detect_local_global_ipv6() {
-        match bind_tuned_udp_v6(0) {
+    // Tier 1 Global Public IPv6: bind directly to the physical global unicast IPv6 address so
+    // packets exit the physical interface even when Clash/VPN TUN owns the `::/0` ULA route!
+    let global_v6 = hint_v6.or_else(detect_local_global_ipv6);
+    let v6_sock = if let Some(v6_ip) = global_v6 {
+        match bind_tuned_udp_v6_ip(v6_ip, 0) {
             Ok(s6) => {
                 if let Ok(a6) = s6.local_addr() {
                     candidates.push(TunnelCandidate {
                         kind: "ipv6".to_owned(),
-                        addr: SocketAddr::new(IpAddr::V6(global_v6), a6.port()),
-                        priority: 900,
+                        addr: SocketAddr::new(IpAddr::V6(v6_ip), a6.port()),
+                        priority: 950,
                     });
                 }
                 Some(s6)
@@ -546,20 +839,31 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
         None
     };
 
-    // Resolve STUN server list (default: Mainland China + Cloudflare STUN probed concurrently)
-    let raw_list = if stun_servers_csv.trim().is_empty() {
+    // Opportunistic Tier 2 NAT-PMP external port mapping (if local router supports RFC 6886)
+    let mut port_mapped_ext: Option<SocketAddr> = None;
+    if let Some(ip4) = lan_v4 {
+        if let Some(mapped) = try_nat_pmp_map_udp(ip4, local_port) {
+            port_mapped_ext = Some(mapped);
+            candidates.push(TunnelCandidate {
+                kind: "port_mapped".to_owned(),
+                addr: mapped,
+                priority: 850,
+            });
+        }
+    }
+
+    // Resolve STUN server list (Mainland China + Cloudflare probed concurrently, bypassing FakeIP)
+    let raw_list = if stun_csv_owned.trim().is_empty() {
         DEFAULT_STUN_SERVERS_CSV
     } else {
-        stun_servers_csv
+        stun_csv_owned.as_str()
     };
 
     let mut resolved_stuns: Vec<SocketAddr> = Vec::new();
     for entry in raw_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(addrs) = entry.to_socket_addrs() {
-            if let Some(v4_addr) = addrs.into_iter().find(|a| a.is_ipv4()) {
-                if !resolved_stuns.iter().any(|x| x.ip() == v4_addr.ip()) {
-                    resolved_stuns.push(v4_addr);
-                }
+        if let Some(v4_addr) = resolve_stun_endpoint_v4(entry, bound_v4_ip) {
+            if !resolved_stuns.iter().any(|x| x.ip() == v4_addr.ip()) {
+                resolved_stuns.push(v4_addr);
             }
         }
         if resolved_stuns.len() >= 6 {
@@ -567,30 +871,34 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
         }
     }
 
-    let stun_results = probe_multi_stun_sync(&v4_sock, &resolved_stuns, Duration::from_millis(700));
+    let stun_results = probe_multi_stun_sync(&v4_sock, &resolved_stuns, Duration::from_millis(750));
 
-    let (nat_type, nat_port_delta) = match stun_results.as_slice() {
-        [a, b, ..] if a == b => {
-            if let Some(lan_v4) = detect_local_ipv4_route() {
-                if IpAddr::V4(lan_v4) == a.ip() && local_port == a.port() {
-                    (NatBehaviorType::OpenInternet, 0)
+    let (nat_type, nat_port_delta) = if port_mapped_ext.is_some() {
+        (NatBehaviorType::FullConeNat1, 0)
+    } else {
+        match stun_results.as_slice() {
+            [a, b, ..] if a == b => {
+                if let Some(ip4) = lan_v4 {
+                    if IpAddr::V4(ip4) == a.ip() && local_port == a.port() {
+                        (NatBehaviorType::OpenInternet, 0)
+                    } else {
+                        (NatBehaviorType::PortRestrictedNat3, 0)
+                    }
                 } else {
                     (NatBehaviorType::PortRestrictedNat3, 0)
                 }
-            } else {
-                (NatBehaviorType::PortRestrictedNat3, 0)
             }
-        }
-        [a, b, ..] if a.ip() == b.ip() => {
-            let delta = i32::from(b.port()) - i32::from(a.port());
-            if delta != 0 && delta.abs() <= 64 {
-                (NatBehaviorType::SymmetricLinearDeltaNat4, delta as i16)
-            } else {
-                (NatBehaviorType::SymmetricRandomNat4, 0)
+            [a, b, ..] if a.ip() == b.ip() => {
+                let delta = i32::from(b.port()) - i32::from(a.port());
+                if delta != 0 && delta.abs() <= 64 {
+                    (NatBehaviorType::SymmetricLinearDeltaNat4, delta as i16)
+                } else {
+                    (NatBehaviorType::SymmetricRandomNat4, 0)
+                }
             }
+            [_only] => (NatBehaviorType::PortRestrictedNat3, 0),
+            _ => (NatBehaviorType::Unknown, 0),
         }
-        [_only] => (NatBehaviorType::PortRestrictedNat3, 0),
-        _ => (NatBehaviorType::Unknown, 0),
     };
 
     let mut seen_stun = HashSet::new();
@@ -611,6 +919,7 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
             WarmSocketEntry {
                 v4_socket: v4_sock,
                 v6_socket: v6_sock,
+                bind_v4_ip: bound_v4_ip,
                 nat_type,
                 created_at: Instant::now(),
             },
@@ -681,9 +990,22 @@ fn badge_for_candidate_kind(kind: &str, addr: SocketAddr) -> (u8, u8) {
     }
 }
 
+fn nat_type_zh(nat: NatBehaviorType) -> &'static str {
+    match nat {
+        NatBehaviorType::OpenInternet => "公网直连",
+        NatBehaviorType::FullConeNat1 => "全锥形 NAT1",
+        NatBehaviorType::AddressRestrictedNat2 => "地址受限锥形 NAT2",
+        NatBehaviorType::PortRestrictedNat3 => "端口受限锥形 NAT3",
+        NatBehaviorType::SymmetricLinearDeltaNat4 => "对称型 NAT4(步长可预测)",
+        NatBehaviorType::SymmetricRandomNat4 => "对称型 NAT4(随机端口)",
+        NatBehaviorType::Unknown => "未知 NAT",
+    }
+}
+
 async fn execute_p2p_waterfall(
     v4_std: std::net::UdpSocket,
     v6_std: Option<std::net::UdpSocket>,
+    bind_v4_ip: Option<Ipv4Addr>,
     local_nat: NatBehaviorType,
     cfg: &P2pSessionLaunchConfig,
 ) -> PunchHit {
@@ -711,7 +1033,12 @@ async fn execute_p2p_waterfall(
     }
 
     let start_instant = Instant::now();
-    let total_deadline = start_instant + Duration::from_millis(WAN_RELAY_FALLBACK_TIMEOUT_MS);
+    let punch_budget_ms = if cfg.allow_relay {
+        WAN_RELAY_FALLBACK_TIMEOUT_MS
+    } else {
+        PURE_P2P_PUNCH_TIMEOUT_MS
+    };
+    let total_deadline = start_instant + Duration::from_millis(punch_budget_ms);
     let sender_flags = if cfg.is_host { PUNCH_FLAG_IS_HOST_SENDER } else { 0 };
 
     // Partition candidates by address family, ordered by priority descending
@@ -729,13 +1056,19 @@ async fn execute_p2p_waterfall(
         }
     }
 
-    let need_symmetric = matches!(
+    let local_is_symmetric = matches!(
         local_nat,
-        NatBehaviorType::SymmetricLinearDeltaNat4 | NatBehaviorType::SymmetricRandomNat4
-    ) || matches!(
-        cfg.peer_nat_type,
-        NatBehaviorType::SymmetricLinearDeltaNat4 | NatBehaviorType::SymmetricRandomNat4
+        NatBehaviorType::SymmetricLinearDeltaNat4
+            | NatBehaviorType::SymmetricRandomNat4
+            | NatBehaviorType::Unknown
     );
+    let peer_is_symmetric = matches!(
+        cfg.peer_nat_type,
+        NatBehaviorType::SymmetricLinearDeltaNat4
+            | NatBehaviorType::SymmetricRandomNat4
+            | NatBehaviorType::Unknown
+    );
+    let need_symmetric = local_is_symmetric || peer_is_symmetric;
 
     // Tier 4 bounded temporary sockets (allocated ONLY on demand, strictly <= 64, dropped immediately!)
     let mut sym_sockets: Vec<Arc<UdpSocket>> = Vec::new();
@@ -784,64 +1117,134 @@ async fn execute_p2p_waterfall(
             }
         }
 
-        // Trigger Tier 4 Symmetric NAT punch after 180ms if direct candidates haven't connected
+        // Trigger Tier 4 Symmetric NAT punch after 180ms if Tier 0/1/2/3 haven't connected
         if need_symmetric && !sym_started && start_instant.elapsed() >= Duration::from_millis(180) {
             sym_started = true;
             sym_start_instant = Some(Instant::now());
 
-            // Pick peer's STUN IPv4 base address for port-stride + birthday paradox burst
+            // Pick peer's STUN IPv4 base address for asymmetric birthday-paradox / port-stride burst
             if let Some(&(base_addr, _, _)) = v4_targets
                 .iter()
                 .find(|(_, badge, _)| *badge == 2)
                 .or_else(|| v4_targets.first())
             {
-                let mut target_ports: Vec<u16> = Vec::new();
-                if cfg.peer_nat_delta != 0 {
-                    target_ports.extend(build_linear_delta_ports(
-                        base_addr.port(),
-                        cfg.peer_nat_delta,
-                        32,
-                    ));
-                }
-                let remaining = MAX_SYMMETRIC_TARGET_PORTS.saturating_sub(target_ports.len());
-                if remaining > 0 {
-                    target_ports.extend(sample_unique_target_ports(1024, 65535, remaining));
-                }
-                target_ports.truncate(MAX_SYMMETRIC_TARGET_PORTS);
-
-                // Spawn bounded extra sockets strictly <= MAX_SYMMETRIC_SOCKETS - 1 (63 + warm = 64)
-                let extra_count = (MAX_SYMMETRIC_SOCKETS - 1).min(target_ports.len());
-                for _ in 0..extra_count {
-                    if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
-                        sym_sockets.push(Arc::new(s));
-                    }
-                }
-
-                // Distribute probes strictly within < 25 KB budget (AGENTS.md §1.4 & §4.4)
                 let est_wire_len = PUNCH_WIRE_BYTES + 28; // IP+UDP overhead
-                for (i, &port) in target_ports.iter().enumerate() {
-                    if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
-                        break;
+                let sym_bind_addr = SocketAddr::new(
+                    IpAddr::V4(bind_v4_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)),
+                    0,
+                );
+
+                if !local_is_symmetric && peer_is_symmetric {
+                    // Asymmetric NAT3(Cone) -> NAT4(Symmetric): Cone MUST open all 256 port
+                    // pinholes FROM its known warm `v4` socket so Symmetric's 64 sockets targeting
+                    // Cone's STUN `ip:port` can collide with a matching pinhole!
+                    let mut target_ports: Vec<u16> = Vec::new();
+                    if cfg.peer_nat_delta != 0 {
+                        target_ports.extend(build_linear_delta_ports(
+                            base_addr.port(),
+                            cfg.peer_nat_delta,
+                            64,
+                        ));
                     }
-                    let sock = if sym_sockets.is_empty() {
-                        &v4
-                    } else {
-                        &sym_sockets[i % sym_sockets.len()]
-                    };
-                    let probe = build_signed_punch_probe(
-                        &cfg.punch_key,
-                        PUNCH_MSG_PROBE,
-                        PUNCH_TIER_SYMMETRIC,
-                        sender_flags,
-                        seq,
-                        send_ts_us32,
-                        cfg.session_token,
-                    );
-                    let dst = SocketAddr::new(base_addr.ip(), port);
-                    if sock.send_to(&encode_punch_bytes(&probe), dst).await.is_ok() {
-                        sym_wire_bytes += est_wire_len;
+                    let remaining = MAX_SYMMETRIC_TARGET_PORTS.saturating_sub(target_ports.len());
+                    if remaining > 0 {
+                        target_ports.extend(sample_unique_target_ports(1024, 65535, remaining));
                     }
-                    seq = seq.wrapping_add(1);
+                    target_ports.truncate(MAX_SYMMETRIC_TARGET_PORTS);
+
+                    for &port in &target_ports {
+                        if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
+                            break;
+                        }
+                        let probe = build_signed_punch_probe(
+                            &cfg.punch_key,
+                            PUNCH_MSG_PROBE,
+                            PUNCH_TIER_SYMMETRIC,
+                            sender_flags,
+                            seq,
+                            send_ts_us32,
+                            cfg.session_token,
+                        );
+                        let dst = SocketAddr::new(base_addr.ip(), port);
+                        if v4.send_to(&encode_punch_bytes(&probe), dst).await.is_ok() {
+                            sym_wire_bytes += est_wire_len;
+                        }
+                        seq = seq.wrapping_add(1);
+                    }
+                } else if local_is_symmetric && !peer_is_symmetric {
+                    // Asymmetric NAT4(Symmetric) -> NAT3(Cone): Symmetric allocates up to 63 extra
+                    // physical-bound sockets (64 total) and fires directly at Cone's exact `base_addr`!
+                    for _ in 0..(MAX_SYMMETRIC_SOCKETS - 1) {
+                        if let Ok(s) = UdpSocket::bind(sym_bind_addr).await {
+                            sym_sockets.push(Arc::new(s));
+                        }
+                    }
+                    for sock in &sym_sockets {
+                        if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
+                            break;
+                        }
+                        let probe = build_signed_punch_probe(
+                            &cfg.punch_key,
+                            PUNCH_MSG_PROBE,
+                            PUNCH_TIER_SYMMETRIC,
+                            sender_flags,
+                            seq,
+                            send_ts_us32,
+                            cfg.session_token,
+                        );
+                        if sock.send_to(&encode_punch_bytes(&probe), base_addr).await.is_ok() {
+                            sym_wire_bytes += est_wire_len;
+                        }
+                        seq = seq.wrapping_add(1);
+                    }
+                } else {
+                    // Dual-Symmetric NAT4 <-> NAT4: bounded 64 physical-bound sockets × 256
+                    // predicted + random ports strictly within < 25 KB & <= 1.2 s budget.
+                    let mut target_ports: Vec<u16> = Vec::new();
+                    if cfg.peer_nat_delta != 0 {
+                        target_ports.extend(build_linear_delta_ports(
+                            base_addr.port(),
+                            cfg.peer_nat_delta,
+                            32,
+                        ));
+                    }
+                    let remaining = MAX_SYMMETRIC_TARGET_PORTS.saturating_sub(target_ports.len());
+                    if remaining > 0 {
+                        target_ports.extend(sample_unique_target_ports(1024, 65535, remaining));
+                    }
+                    target_ports.truncate(MAX_SYMMETRIC_TARGET_PORTS);
+
+                    let extra_count = (MAX_SYMMETRIC_SOCKETS - 1).min(target_ports.len());
+                    for _ in 0..extra_count {
+                        if let Ok(s) = UdpSocket::bind(sym_bind_addr).await {
+                            sym_sockets.push(Arc::new(s));
+                        }
+                    }
+
+                    for (i, &port) in target_ports.iter().enumerate() {
+                        if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
+                            break;
+                        }
+                        let sock = if sym_sockets.is_empty() {
+                            &v4
+                        } else {
+                            &sym_sockets[i % sym_sockets.len()]
+                        };
+                        let probe = build_signed_punch_probe(
+                            &cfg.punch_key,
+                            PUNCH_MSG_PROBE,
+                            PUNCH_TIER_SYMMETRIC,
+                            sender_flags,
+                            seq,
+                            send_ts_us32,
+                            cfg.session_token,
+                        );
+                        let dst = SocketAddr::new(base_addr.ip(), port);
+                        if sock.send_to(&encode_punch_bytes(&probe), dst).await.is_ok() {
+                            sym_wire_bytes += est_wire_len;
+                        }
+                        seq = seq.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -1621,21 +2024,23 @@ async fn run_encrypted_stream_bridge(
 pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16), String> {
     let reg = registry();
 
-    let (v4_std, v6_std, local_nat) = {
+    let (v4_std, v6_std, bind_v4_ip, local_nat) = {
         let mut map = reg
             .warm_sockets
             .lock()
             .map_err(|_| "warm socket lock poisoned".to_owned())?;
         if let Some(entry) = map.remove(&cfg.prepared_handle) {
-            (entry.v4_socket, entry.v6_socket, entry.nat_type)
+            (entry.v4_socket, entry.v6_socket, entry.bind_v4_ip, entry.nat_type)
         } else {
             (
                 bind_tuned_udp_v4(0).map_err(|e| format!("udp fallback bind: {e}"))?,
+                None,
                 None,
                 NatBehaviorType::Unknown,
             )
         }
     };
+    let local_has_ipv6 = v6_std.is_some();
 
     // Bind local loopback TCP bridge(s) synchronously so caller gets exact ports immediately
     let client_listener = if !cfg.is_host {
@@ -1698,7 +2103,7 @@ pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16),
     let upgraded_bg = Arc::clone(&upgraded_to_p2p);
 
     reg.runtime.spawn(async move {
-        let hit = execute_p2p_waterfall(v4_std, v6_std, local_nat, &cfg).await;
+        let hit = execute_p2p_waterfall(v4_std, v6_std, bind_v4_ip, local_nat, &cfg).await;
 
         let (mut transport, upgrade_udp) = match hit {
             PunchHit::Direct {
@@ -1720,15 +2125,33 @@ pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16),
                 (ActiveTransport::Udp { socket, peer_addr }, None)
             }
             PunchHit::NeedRelay { v4_socket } => {
+                if !cfg.allow_relay {
+                    drop(relay_listener);
+                    drop(v4_socket);
+                    let peer_has_ipv6 = cfg.peer_candidates.iter().any(|c| c.addr.is_ipv6());
+                    let diag = format!(
+                        "P2P 直连打洞失败（本机: {} / IPv6:{}，对方: {} / IPv6:{}；已禁用高延迟 Cloudflare 中继）。建议确认两端已开启公网 IPv6，或在路由器启用 UPnP/锥形 NAT。",
+                        nat_type_zh(local_nat),
+                        if local_has_ipv6 { "有" } else { "无" },
+                        nat_type_zh(cfg.peer_nat_type),
+                        if peer_has_ipv6 { "有" } else { "无" },
+                    );
+                    if let Ok(mut st) = status_bg.lock() {
+                        st.state = "failed".to_owned();
+                        st.need_relay = false;
+                        st.error = diag;
+                    }
+                    return;
+                }
                 need_relay_bg.store(true, Ordering::Release);
                 link_badge_bg.store(3, Ordering::Release);
                 if let Ok(mut st) = status_bg.lock() {
                     st.state = "need_relay".to_owned();
                     st.link_badge = 3;
                     st.need_relay = true;
-                    st.peer_addr = "cloudflare-relay".to_owned();
+                    st.peer_addr = "relay".to_owned();
                 }
-                // Wait up to 8 seconds for Dart Cloudflare `/relay` WebSocket bridge to connect
+                // Wait up to 8 seconds for an explicitly configured low-latency relay bridge
                 let tokio_rl = match TcpListener::from_std(relay_listener) {
                     Ok(l) => l,
                     Err(e) => {
@@ -1750,7 +2173,7 @@ pub fn start_p2p_session(cfg: P2pSessionLaunchConfig) -> Result<(u64, u16, u16),
                     _ => {
                         if let Ok(mut st) = status_bg.lock() {
                             st.state = "failed".to_owned();
-                            st.error = "P2P 打洞超时且未建立加密中继连接".to_owned();
+                            st.error = "P2P 打洞超时且未建立中继连接".to_owned();
                         }
                         return;
                     }
@@ -2044,6 +2467,7 @@ pub fn start_p2p_session_from_json(raw_json: &str) -> String {
         .map(|s| nat_type_from_wire(&s))
         .unwrap_or(NatBehaviorType::Unknown);
     let peer_nat_delta = json_extract_i64(raw_json, "peerNatPortDelta").unwrap_or(0) as i16;
+    let allow_relay = json_extract_bool(raw_json, "allowRelay").unwrap_or(false);
 
     let Some(punch_key_vec) = json_extract_str(raw_json, "punchKeyHex").and_then(|s| hex_to_bytes(&s))
     else {
@@ -2085,6 +2509,7 @@ pub fn start_p2p_session_from_json(raw_json: &str) -> String {
         peer_nat_delta,
         peer_candidates: json_extract_candidates(raw_json),
         host_target_port,
+        allow_relay,
     };
 
     match start_p2p_session(cfg) {
@@ -2189,6 +2614,7 @@ mod tests {
                     priority: 700,
                 }],
                 host_target_port: mock_host_port,
+                allow_relay: false,
             };
             let client_cfg = P2pSessionLaunchConfig {
                 prepared_handle: 0,
@@ -2209,11 +2635,24 @@ mod tests {
                     priority: 700,
                 }],
                 host_target_port: 0,
+                allow_relay: false,
             };
 
             let (h_hit, c_hit) = tokio::join!(
-                execute_p2p_waterfall(host_udp, None, NatBehaviorType::PortRestrictedNat3, &host_cfg),
-                execute_p2p_waterfall(client_udp, None, NatBehaviorType::PortRestrictedNat3, &client_cfg),
+                execute_p2p_waterfall(
+                    host_udp,
+                    None,
+                    None,
+                    NatBehaviorType::PortRestrictedNat3,
+                    &host_cfg
+                ),
+                execute_p2p_waterfall(
+                    client_udp,
+                    None,
+                    None,
+                    NatBehaviorType::PortRestrictedNat3,
+                    &client_cfg
+                ),
             );
 
             let (mut h_tr, mut c_tr) = match (h_hit, c_hit) {
@@ -2425,5 +2864,39 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0], expected1);
         assert_eq!(results[1], expected2);
+    }
+
+    #[test]
+    fn is_clash_fakeip_detects_rfc2544_benchmark_range() {
+        assert!(is_clash_fakeip(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_clash_fakeip(Ipv4Addr::new(198, 18, 0, 55)));
+        assert!(is_clash_fakeip(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_clash_fakeip(Ipv4Addr::new(198, 20, 0, 1)));
+        assert!(!is_clash_fakeip(Ipv4Addr::new(111, 8, 4, 247)));
+        assert!(!is_clash_fakeip(Ipv4Addr::new(10, 104, 43, 58)));
+    }
+
+    #[test]
+    fn parse_dns_a_response_handles_cname_and_mixed_label_pointer() {
+        let tx = [0xAB, 0xCD];
+        let mut pkt = Vec::new();
+        // Header: tx, flags=0x8180, qdcount=1, ancount=2, nscount=0, arcount=0
+        pkt.extend_from_slice(&tx);
+        pkt.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]);
+        // Question: "stun.hitv.com" (offset 12)
+        pkt.extend_from_slice(b"\x04stun\x04hitv\x03com\x00\x00\x01\x00\x01");
+        let q_end = pkt.len();
+
+        // Answer 1 (CNAME): pure pointer to 12 (0xC0 0x0C), type=5 (CNAME), rdata = "cdn" + ptr to 17 ("hitv.com")
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C]);
+        pkt.extend_from_slice(&[0x00, 0x06, 0x03, b'c', b'd', b'n', 0xC0, 0x11]);
+
+        // Answer 2 (A): mixed label ("cdn") + compression pointer (0xC0 0x11), type=1 (A), IP=111.8.4.247
+        pkt.extend_from_slice(&[0x03, b'c', b'd', b'n', 0xC0, 0x11]);
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04]);
+        pkt.extend_from_slice(&[111, 8, 4, 247]);
+
+        let ip = parse_dns_a_response(&pkt, &tx, q_end).expect("must resolve A past CNAME + mixed ptr");
+        assert_eq!(ip, Ipv4Addr::new(111, 8, 4, 247));
     }
 }

@@ -120,10 +120,7 @@ class AllDevicesPage extends StatelessWidget {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                     ),
                     onPressed: () {
-                      ctrl.triggerLanScan();
-                      unawaited(ctrl.refreshLocalDaemonStatus());
-                      unawaited(ctrl.refreshMacPermissions());
-                      ctrl.refreshWinSuperScreenStatus();
+                      unawaited(ctrl.refreshAllDevices());
                     },
                     icon: const Icon(Icons.refresh_rounded, size: 15.5),
                     label: const Text('刷新设备', style: TextStyle(fontSize: 12.5)),
@@ -392,8 +389,7 @@ class AllDevicesPage extends StatelessWidget {
             children: <Widget>[
               OutlinedButton.icon(
                 onPressed: () {
-                  ctrl.triggerLanScan();
-                  unawaited(ctrl.refreshLocalDaemonStatus());
+                  unawaited(ctrl.refreshAllDevices());
                 },
                 icon: const Icon(Icons.refresh_rounded, size: 16),
                 label: const Text('重新扫描'),

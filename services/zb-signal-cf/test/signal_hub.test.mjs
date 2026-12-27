@@ -25,7 +25,7 @@ test('wrangler.toml strictly uses SQLite Durable Objects and zero R2/KV/D1', () 
   assert.doesNotMatch(toml, /d1_databases/i);
 });
 
-test('src/index.ts implements PBKDF2 auth, HMAC tokens, same-account device sync, punch_go, and blind relay', () => {
+test('src/index.ts implements PBKDF2 auth, HMAC tokens, real-time presence, punch_go, and disables CF relay', () => {
   const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
   for (const required of [
     'PBKDF2',
@@ -34,10 +34,12 @@ test('src/index.ts implements PBKDF2 auth, HMAC tokens, same-account device sync
     '/api/auth/login',
     '/api/account/devices',
     'account_devices',
+    'list_devices',
     'punch_invite',
     'punch_go',
     'punchStartUnixMs',
-    '/relay',
+    'relay_disabled',
+    'excludeWs',
   ]) {
     assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
   }
