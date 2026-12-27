@@ -1,0 +1,684 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:flutter/material.dart';
+
+import '../../core/session_controller.dart';
+
+/// Dedicated "全部设备" (All Devices Hub) page displaying a compact local readiness strip
+/// and a clean visual card grid of discovered LAN hosts, completely distinct from the
+/// "开始协助" (Remote Assist) peer-code & manual IP connection page.
+class AllDevicesPage extends StatelessWidget {
+  const AllDevicesPage({
+    super.key,
+    required this.controller,
+    required this.onConnectHost,
+    required this.onInspectHost,
+    required this.onOpenRemoteAssist,
+    required this.onOpenSettings,
+  });
+
+  final SessionController controller;
+  final Future<void> Function(DiscoveredHost host) onConnectHost;
+  final void Function(DiscoveredHost host) onInspectHost;
+  final VoidCallback onOpenRemoteAssist;
+  final VoidCallback onOpenSettings;
+
+  String _presetLabel(SessionController ctrl) {
+    final res = ctrl.followHostResolution
+        ? '跟随被控端'
+        : '${ctrl.streamConfig.width}×${ctrl.streamConfig.height}';
+    final superTag = ctrl.superScreenEnabled ? ' · 超级屏' : '';
+    return '$res · ${ctrl.streamConfig.fps} FPS$superTag';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (BuildContext context, _) {
+        final ctrl = controller;
+        final hosts = ctrl.discoveredHosts;
+        final connecting = ctrl.lifecycle == SessionLifecycleState.connecting;
+        final ready = ctrl.daemonConnected;
+
+        return Column(
+          children: <Widget>[
+            // Seamless white top header (empty middle area drags & double-click zooms on macOS)
+            Container(
+              height: 54,
+              padding: const EdgeInsets.symmetric(horizontal: 26),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                border: Border(bottom: BorderSide(color: Color(0xFFF1F5F9))),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const Text(
+                    '全部设备',
+                    style: TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: hosts.isNotEmpty
+                          ? const Color(0xFFECFDF5)
+                          : const Color(0xFFF1F5F9),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Container(
+                          width: 6.5,
+                          height: 6.5,
+                          decoration: BoxDecoration(
+                            color: hosts.isNotEmpty
+                                ? const Color(0xFF16A34A)
+                                : const Color(0xFF94A3B8),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '在线 ${hosts.length} 台',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: hosts.isNotEmpty
+                                ? const Color(0xFF15803D)
+                                : const Color(0xFF64748B),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: Platform.isMacOS
+                        ? GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onPanStart: (DragStartDetails _) => ctrl.startMacWindowDrag(),
+                            onDoubleTap: ctrl.toggleMacWindowZoom,
+                            child: const SizedBox.expand(),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF1E293B),
+                      backgroundColor: const Color(0xFFFAFBFC),
+                      side: const BorderSide(color: Color(0xFFE2E8F0)),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                    ),
+                    onPressed: () {
+                      ctrl.triggerLanScan();
+                      unawaited(ctrl.refreshLocalDaemonStatus());
+                      unawaited(ctrl.refreshMacPermissions());
+                      ctrl.refreshWinSuperScreenStatus();
+                    },
+                    icon: const Icon(Icons.refresh_rounded, size: 15.5),
+                    label: const Text('刷新设备', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ],
+              ),
+            ),
+
+            // Scrollable Device Hub Body
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(26, 20, 26, 28),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    // Compact Local Machine Readiness Strip (responsive Wrap avoids narrow overflow)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 10,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        alignment: WrapAlignment.spaceBetween,
+                        children: <Widget>[
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(9),
+                                child: Image.asset(
+                                  'assets/images/zerobound_icon.png',
+                                  width: 36,
+                                  height: 36,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
+                                      Container(
+                                    width: 36,
+                                    height: 36,
+                                    color: const Color(0xFF1677FF),
+                                    child: const Icon(
+                                      Icons.desktop_windows_rounded,
+                                      color: Colors.white,
+                                      size: 20,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      ConstrainedBox(
+                                        constraints: const BoxConstraints(maxWidth: 220),
+                                        child: Text(
+                                          Platform.localHostname,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFF0F172A),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 7),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFEFF6FF),
+                                          borderRadius: BorderRadius.circular(6),
+                                        ),
+                                        child: const Text(
+                                          '本机',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFF1677FF),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${ctrl.localLanIp}:47990 · ${ready ? '可被连接 · 无人值守' : '守护进程待机'}',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: Color(0xFF64748B),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              if (Platform.isMacOS) ...<Widget>[
+                                _CompactStatusChip(
+                                  label: '录屏',
+                                  ok: ctrl.macScreenRecordingGranted,
+                                  onTap: () => unawaited(ctrl.requestMacScreenRecording()),
+                                ),
+                                _CompactStatusChip(
+                                  label: '鼠标',
+                                  ok: ctrl.macAccessibilityGranted,
+                                  onTap: () => unawaited(ctrl.requestMacAccessibility()),
+                                ),
+                              ] else if (Platform.isWindows) ...<Widget>[
+                                _CompactStatusChip(
+                                  label: '超级屏',
+                                  ok: ctrl.winSuperScreenDriverInstalled,
+                                  missingSuffix: '未安装',
+                                  onTap: () => unawaited(ctrl.installWinSuperScreenDriver()),
+                                ),
+                              ],
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  foregroundColor: const Color(0xFF1677FF),
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                ),
+                                onPressed: onOpenRemoteAssist,
+                                icon: const Icon(Icons.qr_code_2_rounded, size: 16),
+                                label: const Text(
+                                  '协助码 / IP 直连',
+                                  style: TextStyle(fontSize: 12.5),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 22),
+
+                    // Section header + clickable streaming preset badge
+                    Row(
+                      children: <Widget>[
+                        const Text(
+                          '局域网可控制设备',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF0F172A),
+                          ),
+                        ),
+                        const Spacer(),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: onOpenSettings,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF1F5F9),
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                const Icon(
+                                  Icons.tune_rounded,
+                                  size: 13.5,
+                                  color: Color(0xFF475569),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '画质预设: ${_presetLabel(ctrl)}',
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: Color(0xFF475569),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+
+                    if (hosts.isEmpty)
+                      _buildEmptyState(ctrl)
+                    else
+                      LayoutBuilder(
+                        builder: (BuildContext ctx, BoxConstraints box) {
+                          final cols = box.maxWidth >= 1020
+                              ? 3
+                              : (box.maxWidth >= 560 ? 2 : 1);
+                          const spacing = 16.0;
+                          final cardWidth = (box.maxWidth - spacing * (cols - 1)) / cols;
+                          return Wrap(
+                            spacing: spacing,
+                            runSpacing: spacing,
+                            children: <Widget>[
+                              for (final host in hosts)
+                                SizedBox(
+                                  width: cardWidth,
+                                  child: _DeviceGridCard(
+                                    host: host,
+                                    connecting: connecting,
+                                    onConnect: () => unawaited(onConnectHost(host)),
+                                    onInspect: () => onInspectHost(host),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildEmptyState(SessionController ctrl) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        children: <Widget>[
+          Container(
+            width: 54,
+            height: 54,
+            decoration: BoxDecoration(
+              color: const Color(0xFFEFF6FF),
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: const Icon(Icons.radar_rounded, size: 28, color: Color(0xFF1677FF)),
+          ),
+          const SizedBox(height: 14),
+          const Text(
+            '暂未发现同一局域网下的在线设备',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF1E293B),
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '请确保另一台电脑已打开 ZeroBound 并连接同一网络，或切换到「开始协助」手动输入 IP 直连。',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+          ),
+          const SizedBox(height: 20),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            alignment: WrapAlignment.center,
+            children: <Widget>[
+              OutlinedButton.icon(
+                onPressed: () {
+                  ctrl.triggerLanScan();
+                  unawaited(ctrl.refreshLocalDaemonStatus());
+                },
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: const Text('重新扫描'),
+              ),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF1677FF),
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: onOpenRemoteAssist,
+                icon: const Icon(Icons.cast_connected_rounded, size: 16),
+                label: const Text('前往开始协助'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DeviceGridCard extends StatelessWidget {
+  const _DeviceGridCard({
+    required this.host,
+    required this.connecting,
+    required this.onConnect,
+    required this.onInspect,
+  });
+
+  final DiscoveredHost host;
+  final bool connecting;
+  final VoidCallback onConnect;
+  final VoidCallback onInspect;
+
+  @override
+  Widget build(BuildContext context) {
+    final isMac = host.osTag.toLowerCase().contains('mac');
+    final gradientColors = isMac
+        ? const <Color>[Color(0xFF475569), Color(0xFF334155), Color(0xFF1E293B)]
+        : const <Color>[Color(0xFF60A5FA), Color(0xFF2563EB), Color(0xFF1D4ED8)];
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(color: Color(0x0A0F172A), blurRadius: 14, offset: Offset(0, 4)),
+        ],
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          // Visual Desktop Preview Header (click to immediately enter desktop)
+          InkWell(
+            onTap: connecting ? null : onConnect,
+            child: Container(
+              height: 118,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: gradientColors,
+                ),
+              ),
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fill(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: RadialGradient(
+                          center: const Alignment(0.65, -0.45),
+                          radius: 0.9,
+                          colors: <Color>[
+                            Colors.white.withAlpha(42),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Top-left OS pill
+                  Positioned(
+                    top: 10,
+                    left: 12,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withAlpha(55),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            isMac ? Icons.laptop_mac_rounded : Icons.window_rounded,
+                            size: 12.5,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            host.osTag,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Top-right online badge
+                  Positioned(
+                    top: 10,
+                    right: 12,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withAlpha(65),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(Icons.circle, size: 6.5, color: Color(0xFF4ADE80)),
+                          SizedBox(width: 4.5),
+                          Text(
+                            'LAN 在线',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Center sleek monitor emblem
+                  Center(
+                    child: Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withAlpha(32),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.white.withAlpha(55)),
+                      ),
+                      child: Icon(
+                        isMac ? Icons.laptop_mac_rounded : Icons.desktop_windows_rounded,
+                        size: 25,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // Card Info & Action Row
+          Padding(
+            padding: const EdgeInsets.fromLTRB(15, 13, 15, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  host.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${host.address}:${host.port} · 局域网直连',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                ),
+                const SizedBox(height: 13),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF1677FF),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                        ),
+                        onPressed: connecting ? null : onConnect,
+                        icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                        label: const Text(
+                          '进入桌面',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF475569),
+                        side: const BorderSide(color: Color(0xFFE2E8F0)),
+                        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(9),
+                        ),
+                      ),
+                      onPressed: onInspect,
+                      child: const Text('详情', style: TextStyle(fontSize: 12.5)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CompactStatusChip extends StatelessWidget {
+  const _CompactStatusChip({
+    required this.label,
+    required this.ok,
+    this.missingSuffix = '未授权',
+    required this.onTap,
+  });
+
+  final String label;
+  final bool ok;
+  final String missingSuffix;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: ok ? null : onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4.5),
+        decoration: BoxDecoration(
+          color: ok ? const Color(0xFFF0FDF4) : const Color(0xFFFFFBEB),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: ok ? const Color(0xFFBBF7D0) : const Color(0xFFFDE68A),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              ok ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+              size: 13,
+              color: ok ? const Color(0xFF16A34A) : const Color(0xFFD97706),
+            ),
+            const SizedBox(width: 4),
+            Text(
+              ok ? '$label就绪' : '$label$missingSuffix',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: ok ? const Color(0xFF15803D) : const Color(0xFFB45309),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

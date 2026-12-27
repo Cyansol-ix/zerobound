@@ -2,10 +2,10 @@ import 'dart:async';
 import 'dart:io' show Platform, exit;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'core/session_controller.dart';
 import 'core/win_native_viewer.dart';
+import 'features/discovery/all_devices_page.dart';
 import 'features/discovery/discovery_page.dart';
 import 'features/settings/settings_page.dart';
 import 'features/viewer/viewer_overlay_page.dart';
@@ -188,6 +188,18 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           if (!_connectFinished) ...<Widget>[
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(11),
+                              child: Image.asset(
+                                'assets/images/zerobound_icon.png',
+                                width: 44,
+                                height: 44,
+                                fit: BoxFit.cover,
+                                errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
+                                    const SizedBox.shrink(),
+                              ),
+                            ),
+                            const SizedBox(height: 14),
                             const CircularProgressIndicator(strokeWidth: 2.5),
                             const SizedBox(height: 16),
                             Text(
@@ -355,7 +367,7 @@ class _ZeroBoundShell extends StatefulWidget {
 }
 
 class _ZeroBoundShellState extends State<_ZeroBoundShell> {
-  _MainSection _section = _MainSection.remoteAssist;
+  _MainSection _section = _MainSection.allDevices;
   String? _selectedHostId;
   bool _inViewerOverlay = false;
   bool _myDevicesExpanded = true;
@@ -457,10 +469,17 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                   child: Column(
                     children: <Widget>[
                       if (isMac)
-                        // Native macOS traffic-light safe area + draggable top strip (no grey titlebar!)
-                        _MacWindowDragArea(
-                          controller: ctrl,
-                          child: const SizedBox(height: 44, width: double.infinity),
+                        // Native macOS traffic-light safe box (0..74px) + draggable remainder
+                        Row(
+                          children: <Widget>[
+                            const SizedBox(width: 74, height: 44),
+                            Expanded(
+                              child: _MacWindowDragArea(
+                                controller: ctrl,
+                                child: const SizedBox(height: 44),
+                              ),
+                            ),
+                          ],
                         )
                       else
                         const SizedBox(height: 14),
@@ -546,17 +565,45 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                         ),
                         child: Row(
                           children: <Widget>[
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: ctrl.daemonConnected
-                                    ? const Color(0xFF22C55E)
-                                    : const Color(0xFFF59E0B),
-                                shape: BoxShape.circle,
-                              ),
+                            Stack(
+                              clipBehavior: Clip.none,
+                              children: <Widget>[
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Image.asset(
+                                    'assets/images/zerobound_icon.png',
+                                    width: 24,
+                                    height: 24,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
+                                        const Icon(
+                                      Icons.desktop_windows_rounded,
+                                      size: 20,
+                                      color: Color(0xFF1677FF),
+                                    ),
+                                  ),
+                                ),
+                                Positioned(
+                                  right: -2,
+                                  bottom: -2,
+                                  child: Container(
+                                    width: 8.5,
+                                    height: 8.5,
+                                    decoration: BoxDecoration(
+                                      color: ctrl.daemonConnected
+                                          ? const Color(0xFF22C55E)
+                                          : const Color(0xFFF59E0B),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: const Color(0xFFF6F8FB),
+                                        width: 1.5,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 8),
+                            const SizedBox(width: 9),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -611,9 +658,17 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           );
         }
 
-        // Compact mobile layout
+        // Compact mobile / narrow-window layout with full tab navigation
+        final compactNavIndex = _section == _MainSection.remoteAssist ? 1 : 0;
         return Scaffold(
           appBar: AppBar(
+            leading: _section == _MainSection.deviceDetail
+                ? IconButton(
+                    tooltip: '返回全部设备',
+                    icon: const Icon(Icons.arrow_back_rounded),
+                    onPressed: () => setState(() => _section = _MainSection.allDevices),
+                  )
+                : null,
             title: const Text('ZeroBound'),
             actions: <Widget>[
               IconButton(
@@ -622,9 +677,26 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
               ),
             ],
           ),
-          body: DiscoveryPage(
-            controller: ctrl,
-            onEnterStream: _openViewerOverlay,
+          body: _buildRightContent(ctrl, selectedHost),
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: compactNavIndex,
+            onDestinationSelected: (int idx) {
+              setState(() {
+                _section = idx == 0 ? _MainSection.allDevices : _MainSection.remoteAssist;
+              });
+            },
+            destinations: const <NavigationDestination>[
+              NavigationDestination(
+                icon: Icon(Icons.grid_view_outlined),
+                selectedIcon: Icon(Icons.grid_view_rounded),
+                label: '全部设备',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.cast_connected_outlined),
+                selectedIcon: Icon(Icons.cast_connected_rounded),
+                label: '开始协助',
+              ),
+            ],
           ),
         );
       },
@@ -646,15 +718,37 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
             },
           );
         }
-        return DiscoveryPage(
+        return AllDevicesPage(
           controller: ctrl,
-          onEnterStream: _openViewerOverlay,
+          onConnectHost: _connectSelectedHost,
+          onInspectHost: (DiscoveredHost h) {
+            setState(() {
+              _selectedHostId = h.hostId;
+              _section = _MainSection.deviceDetail;
+            });
+          },
+          onOpenRemoteAssist: () => setState(() => _section = _MainSection.remoteAssist),
+          onOpenSettings: _openSettingsModal,
         );
       case _MainSection.allDevices:
+        return AllDevicesPage(
+          controller: ctrl,
+          onConnectHost: _connectSelectedHost,
+          onInspectHost: (DiscoveredHost h) {
+            setState(() {
+              _selectedHostId = h.hostId;
+              _section = _MainSection.deviceDetail;
+            });
+          },
+          onOpenRemoteAssist: () => setState(() => _section = _MainSection.remoteAssist),
+          onOpenSettings: _openSettingsModal,
+        );
       case _MainSection.remoteAssist:
         return DiscoveryPage(
           controller: ctrl,
           onEnterStream: _openViewerOverlay,
+          onOpenAllDevices: () => setState(() => _section = _MainSection.allDevices),
+          onOpenSettings: _openSettingsModal,
         );
     }
   }
@@ -1103,9 +1197,9 @@ class _UuDeviceDetailPane extends StatelessWidget {
                   ),
                 ),
 
-                const SizedBox(height: 26),
+                const SizedBox(height: 24),
                 const Text(
-                  '本机信息与快速启动',
+                  '连接信息与当前画质预设',
                   style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
@@ -1114,14 +1208,14 @@ class _UuDeviceDetailPane extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
 
-                // Local Device Code Quick Card
+                // Remote Host Connection & Stream Preset Summary Card (no duplicated local device code)
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(18),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFF9FAFB),
+                    color: const Color(0xFFF8FAFC),
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE5E7EB)),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
                   ),
                   child: Row(
                     children: <Widget>[
@@ -1130,17 +1224,16 @@ class _UuDeviceDetailPane extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             const Text(
-                              '本机 9 位设备码',
-                              style: TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
+                              '直连地址',
+                              style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              controller.localDaemonStatus?.formattedDeviceCode ?? '--- --- ---',
+                            SelectableText(
+                              '${host.address}:${host.port}',
                               style: const TextStyle(
-                                fontSize: 20,
+                                fontSize: 15,
                                 fontWeight: FontWeight.w700,
-                                letterSpacing: 1.2,
-                                color: Color(0xFF111827),
+                                color: Color(0xFF0F172A),
                               ),
                             ),
                           ],
@@ -1151,16 +1244,15 @@ class _UuDeviceDetailPane extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             const Text(
-                              '动态 6 位配对 PIN',
-                              style: TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
+                              '目标画质与帧率',
+                              style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              controller.localDaemonStatus?.currentPin ?? '------',
+                              '${controller.followHostResolution ? '跟随被控端' : '${controller.streamConfig.width}×${controller.streamConfig.height}'} · ${controller.streamConfig.fps} FPS',
                               style: const TextStyle(
-                                fontSize: 20,
+                                fontSize: 15,
                                 fontWeight: FontWeight.w700,
-                                letterSpacing: 2.0,
                                 color: Color(0xFF1677FF),
                               ),
                             ),
@@ -1168,19 +1260,9 @@ class _UuDeviceDetailPane extends StatelessWidget {
                         ),
                       ),
                       OutlinedButton.icon(
-                        icon: const Icon(Icons.copy_rounded, size: 15),
-                        label: const Text('复制'),
-                        onPressed: () {
-                          final code =
-                              controller.localDaemonStatus?.formattedDeviceCode ?? '';
-                          final pin = controller.localDaemonStatus?.currentPin ?? '';
-                          if (code.isNotEmpty) {
-                            Clipboard.setData(ClipboardData(text: '$code / PIN: $pin'));
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('已复制本机设备码与 PIN')),
-                            );
-                          }
-                        },
+                        icon: const Icon(Icons.tune_rounded, size: 15),
+                        label: const Text('调整画质'),
+                        onPressed: onOpenSettings,
                       ),
                     ],
                   ),

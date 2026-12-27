@@ -70,8 +70,13 @@ jobs:
           flutter create --platforms=macos --project-name zb_ui --org com.zerobound "${WORK_DIR}"
           cp apps/zb-ui/pubspec.yaml "${WORK_DIR}/pubspec.yaml"
           cp apps/zb-ui/analysis_options.yaml "${WORK_DIR}/analysis_options.yaml"
-          rm -rf "${WORK_DIR}/lib"
+          rm -rf "${WORK_DIR}/lib" "${WORK_DIR}/assets"
           cp -R apps/zb-ui/lib "${WORK_DIR}/lib"
+          cp -R apps/zb-ui/assets "${WORK_DIR}/assets"
+
+          # Replace default Flutter icon with custom ZeroBound macOS AppIcon
+          rm -rf "${WORK_DIR}/macos/Runner/Assets.xcassets/AppIcon.appiconset"
+          cp -R apps/zb-ui/macos/Runner/Assets.xcassets/AppIcon.appiconset "${WORK_DIR}/macos/Runner/Assets.xcassets/AppIcon.appiconset"
 
           # Embed ScreenCaptureKit + VideoToolbox 120 FPS host & AVSampleBufferDisplayLayer zero-copy H.264 client
           cp apps/zb-ui/macos/Runner/AppDelegateLiveHost.swift "${WORK_DIR}/macos/Runner/AppDelegate.swift"

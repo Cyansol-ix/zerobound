@@ -4,21 +4,27 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/ipc_client.dart';
 import '../../core/session_controller.dart';
 
-/// Clean UU Remote-inspired light discovery & remote-assist page.
+/// Dedicated "开始协助" (Remote Assist) page focused exclusively on sharing this device's
+/// 9-digit assist code / PIN and connecting directly by target IP + port.
 ///
-/// Unattended LAN access is enabled by default on the local daemon; no redundant
-/// HostConfig toggle clutter is shown.
+/// The LAN device card grid lives cleanly on `AllDevicesPage` ("全部设备") so the two pages
+/// never duplicate each other.
 class DiscoveryPage extends StatefulWidget {
   const DiscoveryPage({
     super.key,
     required this.controller,
     required this.onEnterStream,
+    this.onOpenAllDevices,
+    this.onOpenSettings,
   });
 
   final SessionController controller;
   final VoidCallback onEnterStream;
+  final VoidCallback? onOpenAllDevices;
+  final VoidCallback? onOpenSettings;
 
   @override
   State<DiscoveryPage> createState() => _DiscoveryPageState();
@@ -85,30 +91,12 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
     }
   }
 
-  Future<void> _connectDiscoveredHost(DiscoveredHost host) async {
-    setState(() => _formError = null);
-    final pin = _pinCtrl.text.trim();
-    if (Platform.isMacOS || Platform.isWindows) {
-      await widget.controller.launchViewerWindow(
-        hostAddr: host.address,
-        port: host.port,
-        displayName: host.displayName,
-        pinCode: pin.isEmpty ? null : pin,
-      );
-      return;
-    }
-    final cfg = widget.controller.streamConfig.copyWith(
-      hostId: host.hostId,
-      targetAddr: host.address,
-      port: host.port,
-    );
-    final ok = await widget.controller.connectToHost(
-      config: cfg,
-      pinCode: pin.isEmpty ? null : pin,
-    );
-    if (ok && mounted) {
-      widget.onEnterStream();
-    }
+  String _streamPresetSummary(SessionController ctrl) {
+    final res = ctrl.followHostResolution
+        ? '跟随被控端分辨率'
+        : '${ctrl.streamConfig.width}×${ctrl.streamConfig.height}';
+    final superStr = ctrl.superScreenEnabled ? ' · 超级屏已开启' : '';
+    return '$res · ${ctrl.streamConfig.fps} FPS · 画质 ${ctrl.jpegQuality}%$superStr';
   }
 
   @override
@@ -119,7 +107,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
         final ctrl = widget.controller;
         final status = ctrl.localDaemonStatus;
         final connecting = ctrl.lifecycle == SessionLifecycleState.connecting;
-        final hosts = ctrl.discoveredHosts;
+        final onlineCount = ctrl.discoveredHosts.length;
 
         return Column(
           children: <Widget>[
@@ -182,20 +170,20 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       ctrl.refreshWinSuperScreenStatus();
                     },
                     icon: const Icon(Icons.refresh_rounded, size: 15.5),
-                    label: const Text('刷新设备', style: TextStyle(fontSize: 12.5)),
+                    label: const Text('刷新状态', style: TextStyle(fontSize: 12.5)),
                   ),
                 ],
               ),
             ),
 
-            // Clean scrollable white canvas
+            // Clean scrollable white canvas focused solely on Remote Assist
             Expanded(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(26, 22, 26, 28),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    // Top Row: Local Device Card + Direct Connect Card
+                    // Core Dual-Column Assist Cards: Local Code + Direct Connect
                     LayoutBuilder(
                       builder: (BuildContext ctx, BoxConstraints box) {
                         final sideBySide = box.maxWidth >= 680;
@@ -221,90 +209,108 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       },
                     ),
 
-                    const SizedBox(height: 26),
+                    const SizedBox(height: 22),
 
-                    // LAN Online Devices Header
-                    Row(
-                      children: <Widget>[
-                        const Text(
-                          '局域网在线设备',
-                          style: TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF0F172A),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFEFF6FF),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            '${hosts.length} 台',
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFF1677FF),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-
-                    if (hosts.isEmpty)
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 20),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF8FAFC),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: const Color(0xFFE2E8F0)),
-                        ),
-                        child: Column(
-                          children: <Widget>[
-                            Icon(Icons.radar_rounded, size: 32, color: Colors.blue.shade300),
-                            const SizedBox(height: 10),
-                            const Text(
-                              '正在自动发现同一局域网下的 ZeroBound 设备',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF334155),
+                    // Compact Preset & Quick Jump Strip (replaces duplicated LAN device list)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        alignment: WrapAlignment.spaceBetween,
+                        children: <Widget>[
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFEFF6FF),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: const Icon(
+                                  Icons.tune_rounded,
+                                  size: 18,
+                                  color: Color(0xFF1677FF),
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 4),
-                            const Text(
-                              '请在另一台电脑上打开 ZeroBound，或在上方输入目标 IP 直接连接',
-                              style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-                            ),
-                          ],
-                        ),
-                      )
-                    else
-                      Container(
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: const Color(0xFFE2E8F0)),
-                        ),
-                        child: Column(
-                          children: <Widget>[
-                            for (int i = 0; i < hosts.length; i++) ...<Widget>[
-                              _buildLanDeviceRow(hosts[i], connecting),
-                              if (i < hosts.length - 1)
-                                const Divider(
-                                  height: 1,
-                                  indent: 18,
-                                  endIndent: 18,
-                                  color: Color(0xFFF1F5F9),
+                              const SizedBox(width: 13),
+                              Flexible(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    const Text(
+                                      '当前远控画质与传输预设',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                        color: Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _streamPresetSummary(ctrl),
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: Color(0xFF64748B),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              if (widget.onOpenSettings != null)
+                                OutlinedButton(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: const Color(0xFF334155),
+                                    side: const BorderSide(color: Color(0xFFE2E8F0)),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 13,
+                                      vertical: 9,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(9),
+                                    ),
+                                  ),
+                                  onPressed: widget.onOpenSettings,
+                                  child: const Text('调整画质', style: TextStyle(fontSize: 12.5)),
+                                ),
+                              if (widget.onOpenAllDevices != null)
+                                TextButton.icon(
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: const Color(0xFF1677FF),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 9,
+                                    ),
+                                  ),
+                                  onPressed: widget.onOpenAllDevices,
+                                  icon: const Icon(Icons.grid_view_rounded, size: 15.5),
+                                  label: Text(
+                                    onlineCount > 0 ? '查看 $onlineCount 台局域网设备' : '前往全部设备',
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
                                 ),
                             ],
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
+                    ),
                   ],
                 ),
               ),
@@ -318,7 +324,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
   Widget _buildLocalDeviceCard(
     BuildContext context,
     SessionController ctrl,
-    dynamic status,
+    DaemonStatusSnapshot? status,
   ) {
     final codeText = status?.formattedDeviceCode ?? '--- --- ---';
     final pinText = status?.currentPin ?? '------';
@@ -339,6 +345,21 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: Image.asset(
+                  'assets/images/zerobound_icon.png',
+                  width: 22,
+                  height: 22,
+                  fit: BoxFit.cover,
+                  errorBuilder: (BuildContext ctx, Object err, StackTrace? st) => const Icon(
+                    Icons.desktop_windows_rounded,
+                    size: 18,
+                    color: Color(0xFF1677FF),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
               const Text(
                 '此设备',
                 style: TextStyle(
@@ -380,8 +401,12 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                 visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.copy_rounded, size: 17, color: Color(0xFF64748B)),
                 onPressed: () {
-                  Clipboard.setData(
-                    ClipboardData(text: 'IP: ${ctrl.localLanIp} | 设备码: $codeText | 密码: $pinText'),
+                  unawaited(
+                    Clipboard.setData(
+                      ClipboardData(
+                        text: 'IP: ${ctrl.localLanIp} | 设备码: $codeText | 密码: $pinText',
+                      ),
+                    ),
                   );
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(content: Text('已复制本机 IP、设备码与密码')),
@@ -608,7 +633,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                     padding: const EdgeInsets.symmetric(horizontal: 20),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                   ),
-                  onPressed: connecting ? null : _connectDirect,
+                  onPressed: connecting ? null : () => unawaited(_connectDirect()),
                   icon: connecting
                       ? const SizedBox(
                           width: 15,
@@ -628,79 +653,6 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
               style: const TextStyle(fontSize: 12, color: Color(0xFFDC2626)),
             ),
           ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLanDeviceRow(DiscoveredHost host, bool connecting) {
-    final isMac = host.osTag.toLowerCase().contains('mac');
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-      child: Row(
-        children: <Widget>[
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: isMac ? const Color(0xFFF1F5F9) : const Color(0xFFEFF6FF),
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Icon(
-              isMac ? Icons.laptop_mac_rounded : Icons.window_rounded,
-              size: 19,
-              color: isMac ? const Color(0xFF475569) : const Color(0xFF1677FF),
-            ),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Text(
-                      host.displayName,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFF0F172A),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF22C55E),
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    const Text(
-                      '在线',
-                      style: TextStyle(fontSize: 11.5, color: Color(0xFF16A34A)),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '${host.address}:${host.port} · ${host.osTag}',
-                  style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-                ),
-              ],
-            ),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFF1677FF),
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-            onPressed: connecting ? null : () => unawaited(_connectDiscoveredHost(host)),
-            child: const Text('进入桌面', style: TextStyle(fontSize: 13)),
-          ),
         ],
       ),
     );
