@@ -1775,8 +1775,8 @@ class _SidebarAccountBanner extends StatelessWidget {
                         Expanded(
                           child: Text(
                             online
-                                ? (signedIn ? '云端已连 · P2P 就绪' : '信令已连 · 仅设备码')
-                                : (acc.hasSignalUrl ? '正在连接信令...' : '点击配置 Cloudflare 信令'),
+                                ? (signedIn ? '云端已连 · P2P 就绪' : '跨网就绪 · 点击登录')
+                                : '正在连接跨网服务...',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
@@ -1796,7 +1796,7 @@ class _SidebarAccountBanner extends StatelessWidget {
   }
 }
 
-/// Clean modal dialog for Same-Account Login/Registration & Cloudflare Signaling URL config.
+/// Clean modal dialog for Same-Account Login/Registration (signaling endpoint is built-in).
 class _CloudAccountDialog extends StatefulWidget {
   const _CloudAccountDialog({required this.controller});
 
@@ -1807,7 +1807,6 @@ class _CloudAccountDialog extends StatefulWidget {
 }
 
 class _CloudAccountDialogState extends State<_CloudAccountDialog> {
-  late final TextEditingController _urlCtrl;
   late final TextEditingController _userCtrl;
   final TextEditingController _passCtrl = TextEditingController();
   bool _isRegister = false;
@@ -1818,26 +1817,19 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
   void initState() {
     super.initState();
     final acc = widget.controller.cloudSignal.account;
-    _urlCtrl = TextEditingController(text: acc.signalUrl);
     _userCtrl = TextEditingController(text: acc.username);
   }
 
   @override
   void dispose() {
-    _urlCtrl.dispose();
     _userCtrl.dispose();
     _passCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _submitAuth() async {
-    final url = _urlCtrl.text.trim();
     final user = _userCtrl.text.trim();
     final pass = _passCtrl.text;
-    if (url.isEmpty) {
-      setState(() => _error = '请输入 Cloudflare Worker 信令地址');
-      return;
-    }
     if (user.length < 3) {
       setState(() => _error = '账号需至少 3 位字符（邮箱或用户名）');
       return;
@@ -1851,6 +1843,9 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
       _error = null;
     });
     final cloud = widget.controller.cloudSignal;
+    final url = cloud.account.signalUrl.trim().isNotEmpty
+        ? cloud.account.signalUrl.trim()
+        : kDefaultCloudSignalUrl;
     final err = _isRegister
         ? await cloud.registerAccount(signalUrl: url, username: user, password: pass)
         : await cloud.loginAccount(signalUrl: url, username: user, password: pass);
@@ -1865,12 +1860,12 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
     }
   }
 
-  Future<void> _saveSignalOnly() async {
+  Future<void> _refreshCloudSync() async {
     setState(() {
       _busy = true;
       _error = null;
     });
-    await widget.controller.cloudSignal.updateSignalUrl(_urlCtrl.text.trim());
+    await widget.controller.cloudSignal.reconnectNow();
     if (mounted) {
       Navigator.of(context).pop();
     }
@@ -1886,7 +1881,7 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
       surfaceTintColor: Colors.white,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: SizedBox(
-        width: 440,
+        width: 420,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(24, 18, 24, 22),
           child: Column(
@@ -1929,15 +1924,6 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                 style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
               ),
               const SizedBox(height: 16),
-              TextField(
-                controller: _urlCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Cloudflare 信令服务地址 (Workers URL)',
-                  hintText: 'https://zerobound-signal.<你的子域>.workers.dev',
-                  isDense: true,
-                ),
-              ),
-              const SizedBox(height: 14),
               if (acc.isSignedIn) ...<Widget>[
                 Container(
                   width: double.infinity,
@@ -1952,7 +1938,10 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                     children: <Widget>[
                       Row(
                         children: <Widget>[
-                          const Text('当前账号：', style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B))),
+                          const Text(
+                            '当前账号：',
+                            style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                          ),
                           Text(
                             acc.username,
                             style: const TextStyle(
@@ -2007,8 +1996,8 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                     const Spacer(),
                     FilledButton(
                       style: FilledButton.styleFrom(backgroundColor: const Color(0xFF1677FF)),
-                      onPressed: _busy ? null : _saveSignalOnly,
-                      child: const Text('保存地址并重连'),
+                      onPressed: _busy ? null : _refreshCloudSync,
+                      child: const Text('刷新同步'),
                     ),
                   ],
                 ),
@@ -2033,7 +2022,7 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                   controller: _userCtrl,
                   decoration: const InputDecoration(
                     labelText: '账号（用户名或邮箱）',
-                    hintText: '例如 jshan@example.com',
+                    hintText: '例如 zero@example.com',
                     isDense: true,
                   ),
                 ),
@@ -2051,25 +2040,21 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                   const SizedBox(height: 10),
                   Text(_error!, style: const TextStyle(fontSize: 12, color: Color(0xFFDC2626))),
                 ],
-                const SizedBox(height: 16),
-                Row(
-                  children: <Widget>[
-                    TextButton(
-                      onPressed: _busy ? null : _saveSignalOnly,
-                      child: const Text('仅保存信令地址（9位码）'),
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF1677FF),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                     ),
-                    const Spacer(),
-                    FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFF1677FF),
-                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
-                      ),
-                      onPressed: _busy ? null : _submitAuth,
-                      child: Text(
-                        _busy ? '连接中...' : (_isRegister ? '注册并登录' : '登录并同步设备'),
-                      ),
+                    onPressed: _busy ? null : _submitAuth,
+                    child: Text(
+                      _busy ? '连接中...' : (_isRegister ? '注册并登录' : '登录并同步设备'),
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                     ),
-                  ],
+                  ),
                 ),
               ],
             ],

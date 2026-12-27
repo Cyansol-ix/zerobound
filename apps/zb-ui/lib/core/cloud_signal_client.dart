@@ -8,10 +8,13 @@ import 'package:path/path.dart' as p;
 import 'ffi_bridge.dart';
 import 'p2p_ffi.dart';
 
-/// Persisted Cloudflare signaling & same-account credentials (`account.json`, `0600` on macOS).
+/// Built-in default ZeroBound cross-network signaling endpoint (zero R2, Workers + SQLite DO).
+const String kDefaultCloudSignalUrl = 'https://zb-signal.168211.xyz';
+
+/// Persisted signaling & same-account credentials (`account.json`, `0600` on macOS).
 class CloudAccountStore {
   const CloudAccountStore({
-    this.signalUrl = '',
+    this.signalUrl = kDefaultCloudSignalUrl,
     this.accountId = '',
     this.username = '',
     this.token = '',
@@ -60,8 +63,9 @@ class CloudAccountStore {
       if (!f.existsSync()) return const CloudAccountStore();
       final decoded = jsonDecode(f.readAsStringSync());
       if (decoded is! Map<String, Object?>) return const CloudAccountStore();
+      final savedUrl = ((decoded['signalUrl'] as String?) ?? '').trim();
       return CloudAccountStore(
-        signalUrl: (decoded['signalUrl'] as String?) ?? '',
+        signalUrl: savedUrl.isNotEmpty ? savedUrl : kDefaultCloudSignalUrl,
         accountId: (decoded['accountId'] as String?) ?? '',
         username: (decoded['username'] as String?) ?? '',
         token: (decoded['token'] as String?) ?? '',
