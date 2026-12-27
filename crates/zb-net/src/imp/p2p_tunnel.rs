@@ -32,12 +32,17 @@ use crate::contract::{
     MAX_SYMMETRIC_DURATION_MS, MAX_SYMMETRIC_PROBE_BYTES, MAX_SYMMETRIC_SOCKETS,
     MAX_SYMMETRIC_TARGET_PORTS, NatBehaviorType, SOCKET_RECV_SEND_BUF_BYTES,
 };
+use crate::imp::port_map::{
+    SSDP_MULTICAST_V4, UPNP_MAX_HTTP_RESPONSE_BYTES, UPNP_ST_IGD_V1, encode_ssdp_msearch,
+    encode_upnp_add_port_mapping_http, encode_upnp_get_external_ip_http, is_upnp_http_ok,
+    parse_igd_control_url, parse_ssdp_location, parse_upnp_external_ip_response,
+};
 use crate::imp::punch_cone::{
     PUNCH_FLAG_IS_HOST_SENDER, PUNCH_MSG_ACK, PUNCH_MSG_PROBE, PUNCH_MSG_RELAY_UPGRADE,
     PUNCH_TIER_IPV6, PUNCH_TIER_LAN, PUNCH_TIER_PORTMAP, PUNCH_TIER_STUN_CONE,
     PUNCH_TIER_SYMMETRIC, build_signed_punch_probe, verify_incoming_punch_probe,
 };
-use crate::imp::symmetric_punch::{build_linear_delta_ports, sample_unique_target_ports};
+use crate::imp::symmetric_punch::build_linear_delta_ports;
 use crate::imp::waterfall::is_global_unicast_ipv6;
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -611,6 +616,165 @@ fn try_nat_pmp_map_udp(lan_v4: Ipv4Addr, local_port: u16) -> Option<SocketAddr> 
     Some(SocketAddr::new(IpAddr::V4(ext_ip), ext_port))
 }
 
+fn has_invalid_http_token_bytes(s: &str, forbid_xml_quotes: bool) -> bool {
+    s.bytes().any(|b| {
+        b <= 0x20 || b == 0x7F || (forbid_xml_quotes && (b == b'"' || b == b'<' || b == b'>'))
+    })
+}
+
+fn parse_private_lan_http_url(url: &str) -> Option<(String, SocketAddr, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if has_invalid_http_token_bytes(path, false) {
+        return None;
+    }
+    let (host_str, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 80u16),
+    };
+    if port == 0 {
+        return None;
+    }
+    // Strictly allow only private LAN RFC 1918 IPv4 gateway addresses (blocks SSRF).
+    let ip: Ipv4Addr = host_str.parse().ok()?;
+    if !ip.is_private() || !is_usable_lan_ipv4(ip) {
+        return None;
+    }
+    Some((
+        authority.to_owned(),
+        SocketAddr::new(IpAddr::V4(ip), port),
+        path.to_owned(),
+    ))
+}
+
+fn sync_local_http_exchange(addr: SocketAddr, req: &str, timeout: Duration) -> Option<String> {
+    use std::io::{Read, Write};
+    let deadline = Instant::now() + timeout;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let write_rem = deadline.saturating_duration_since(Instant::now());
+    if write_rem.is_zero() {
+        return None;
+    }
+    let _ = stream.set_write_timeout(Some(write_rem));
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < UPNP_MAX_HTTP_RESPONSE_BYTES {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(UPNP_MAX_HTTP_RESPONSE_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Opportunistic Tier 2 UPnP-IGD UDP port mapping (`SSDP M-SEARCH -> XML -> SOAP AddPortMapping`)
+/// bound directly to the physical LAN IPv4 with `IP_MULTICAST_IF` (bypassing Clash/VPN TUN).
+///
+/// Even behind double-NAT, `AddPortMapping` opens the home router's UDP pinhole; only returns a
+/// `port_mapped` candidate when `GetExternalIPAddress` is a true routable public IPv4 (strictly
+/// rejecting private/CGNAT `100.64.0.0/10`/FakeIP).
+fn try_upnp_igd_map_udp(lan_v4: Ipv4Addr, local_port: u16) -> Option<SocketAddr> {
+    let s2 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    // Explicitly pin IPv4 multicast egress to the physical LAN interface so SSDP M-SEARCH
+    // bypasses Clash/VPN TUN default routes on both macOS and Windows.
+    let _ = s2.set_multicast_if_v4(&lan_v4);
+    let _ = s2.set_multicast_ttl_v4(2);
+    s2.bind(&SocketAddr::new(IpAddr::V4(lan_v4), 0).into()).ok()?;
+    let sock: std::net::UdpSocket = s2.into();
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(240)));
+
+    for st in [
+        UPNP_ST_IGD_V1,
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+        "urn:schemas-upnp-org:service:WANIPConnection:1",
+    ] {
+        let msearch = encode_ssdp_msearch(st, 1);
+        let _ = sock.send_to(msearch.as_bytes(), SSDP_MULTICAST_V4);
+    }
+
+    let mut rx = [0u8; 2048];
+    let mut location: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_millis(260);
+    while Instant::now() < deadline {
+        let Ok((n, src)) = sock.recv_from(&mut rx) else {
+            break;
+        };
+        if let IpAddr::V4(src_ip) = src.ip() {
+            if !src_ip.is_private() {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&rx[..n]);
+        if let Some(loc) = parse_ssdp_location(&text) {
+            if parse_private_lan_http_url(&loc).is_some() {
+                location = Some(loc);
+                break;
+            }
+        }
+    }
+    let loc_url = location?;
+    let (desc_host, desc_addr, desc_path) = parse_private_lan_http_url(&loc_url)?;
+    let http_timeout = Duration::from_millis(260);
+    let get_req = format!("GET {desc_path} HTTP/1.1\r\nHost: {desc_host}\r\nConnection: close\r\n\r\n");
+    let xml = sync_local_http_exchange(desc_addr, &get_req, http_timeout)?;
+    let (service_type, raw_ctrl) = parse_igd_control_url(&xml)?;
+    if service_type.is_empty() || has_invalid_http_token_bytes(&service_type, true) {
+        return None;
+    }
+
+    let (ctrl_host, ctrl_addr, ctrl_path) = if raw_ctrl.starts_with("http://") {
+        parse_private_lan_http_url(&raw_ctrl)?
+    } else {
+        let path = if raw_ctrl.starts_with('/') {
+            raw_ctrl
+        } else {
+            format!("/{raw_ctrl}")
+        };
+        if has_invalid_http_token_bytes(&path, false) {
+            return None;
+        }
+        (desc_host, desc_addr, path)
+    };
+
+    let add_req = encode_upnp_add_port_mapping_http(
+        &ctrl_host,
+        &ctrl_path,
+        &service_type,
+        local_port,
+        lan_v4,
+        local_port,
+        1800,
+    );
+    let add_resp = sync_local_http_exchange(ctrl_addr, &add_req, http_timeout)?;
+    if !is_upnp_http_ok(&add_resp) {
+        return None;
+    }
+
+    let ip_req = encode_upnp_get_external_ip_http(&ctrl_host, &ctrl_path, &service_type);
+    let ip_resp = sync_local_http_exchange(ctrl_addr, &ip_req, http_timeout)?;
+    let ext_ip = parse_upnp_external_ip_response(&ip_resp)?;
+    if ext_ip.is_private() || !is_usable_lan_ipv4(ext_ip) {
+        return None;
+    }
+    Some(SocketAddr::new(IpAddr::V4(ext_ip), local_port))
+}
+
 const DEFAULT_STUN_SERVERS_CSV: &str =
     "stun.hitv.com:3478,stun.chat.bilibili.com:3478,stun.douyucdn.cn:18000,stun.miwifi.com:3478,stun.cloudflare.com:3478";
 
@@ -648,7 +812,10 @@ fn probe_multi_stun_sync(
     let deadline = Instant::now() + timeout;
     let mut last_send = Instant::now() - Duration::from_secs(1);
     let mut buf = [0u8; 512];
-    let target_count = probes.len().min(2);
+    // Collect up to 3 replies so multi-core CGNAT (where 2 same-port STUN servers share a +1
+    // stride core while a 3rd STUN on another port hashes to a different core) is accurately
+    // classified; exit early as soon as 2 identical Cone NAT replies arrive!
+    let target_count = probes.len().min(3);
     let mut received_count = 0usize;
 
     while Instant::now() < deadline && received_count < target_count {
@@ -671,6 +838,16 @@ fn probe_multi_stun_sync(
                         }
                     }
                 }
+                if received_count >= 2 {
+                    let mut seen_exact = HashSet::new();
+                    let has_cone_match = probes
+                        .iter()
+                        .filter_map(|p| p.mapped)
+                        .any(|m| !seen_exact.insert(m));
+                    if has_cone_match {
+                        break;
+                    }
+                }
             }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
@@ -691,6 +868,115 @@ fn probe_multi_stun_sync(
     }
 
     probes.into_iter().filter_map(|p| p.mapped).collect()
+}
+
+/// Classifies NAT behavior across 2-3 STUN responses, detecting Cone NAT, Open Internet, and
+/// linear port-stride CGNAT even when one STUN server hashed onto a different NAT core.
+fn classify_stun_nat(
+    stun_results: &[SocketAddr],
+    lan_v4: Option<Ipv4Addr>,
+    local_port: u16,
+) -> (NatBehaviorType, i16) {
+    if stun_results.is_empty() {
+        return (NatBehaviorType::Unknown, 0);
+    }
+    if stun_results.len() == 1 {
+        return (NatBehaviorType::PortRestrictedNat3, 0);
+    }
+
+    // 1. Any pair with identical mapped (ip, port) -> Cone / Open Internet
+    for i in 0..stun_results.len() {
+        for j in (i + 1)..stun_results.len() {
+            if stun_results[i] == stun_results[j] {
+                if let Some(ip4) = lan_v4 {
+                    if IpAddr::V4(ip4) == stun_results[i].ip()
+                        && local_port == stun_results[i].port()
+                    {
+                        return (NatBehaviorType::OpenInternet, 0);
+                    }
+                }
+                return (NatBehaviorType::PortRestrictedNat3, 0);
+            }
+        }
+    }
+
+    // 2. Pair with smallest non-zero port delta (1..=32) on same IP -> SymmetricLinearDeltaNat4
+    let mut best_delta: Option<i16> = None;
+    for i in 0..stun_results.len() {
+        for j in (i + 1)..stun_results.len() {
+            if stun_results[i].ip() == stun_results[j].ip() {
+                let d = i32::from(stun_results[j].port()) - i32::from(stun_results[i].port());
+                if d != 0 && d.abs() <= 32 {
+                    let cand = d as i16;
+                    if best_delta.map(|prev| cand.abs() < prev.abs()).unwrap_or(true) {
+                        best_delta = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(delta) = best_delta {
+        return (NatBehaviorType::SymmetricLinearDeltaNat4, delta);
+    }
+
+    (NatBehaviorType::SymmetricRandomNat4, 0)
+}
+
+/// Builds a deduplicated, bounded (`<= max_ports`) Tier 4 target-port list combining:
+/// 1. Linear stride predictions (`peer_nat_delta`),
+/// 2. Contiguous `+1` CGNAT block windows around EVERY reported peer STUN port,
+/// 3. Uniformly strided sweep across `1024..=65535` (random phase offset per attempt) for maximum
+///    mathematical hit rate against contiguous 64-port CGNAT blocks with zero clustering gaps.
+fn build_asymmetric_target_ports(
+    peer_stun_ports: &[u16],
+    peer_nat_delta: i16,
+    max_ports: usize,
+) -> Vec<u16> {
+    let mut out = Vec::with_capacity(max_ports);
+    let mut seen = HashSet::with_capacity(max_ports);
+    fn push_unique(out: &mut Vec<u16>, seen: &mut HashSet<u16>, max_ports: usize, p: u16) {
+        if p >= 1024 && out.len() < max_ports && seen.insert(p) {
+            out.push(p);
+        }
+    }
+
+    if peer_nat_delta != 0 {
+        if let Some(&first_port) = peer_stun_ports.first() {
+            for p in build_linear_delta_ports(first_port, peer_nat_delta, 48) {
+                push_unique(&mut out, &mut seen, max_ports, p);
+            }
+        }
+    }
+
+    for &base in peer_stun_ports.iter().take(3) {
+        for off in 1..=24u16 {
+            if let Some(p) = base.checked_add(off) {
+                push_unique(&mut out, &mut seen, max_ports, p);
+            }
+        }
+        for off in 1..=4u16 {
+            if let Some(p) = base.checked_sub(off) {
+                push_unique(&mut out, &mut seen, max_ports, p);
+            }
+        }
+    }
+
+    let remaining = max_ports.saturating_sub(out.len());
+    let span = (65535usize - 1024usize) + 1; // 64512 ports
+    if let Some(raw_stride) = span.checked_div(remaining) {
+        let stride = raw_stride.max(1);
+        let phase = (rand::thread_rng().next_u32() as usize) % stride;
+        for k in 0..remaining {
+            let mut candidate = 1024 + ((phase + k * stride) % span);
+            let mut step = 0usize;
+            while seen.contains(&(candidate as u16)) && step < stride {
+                candidate = 1024 + ((candidate - 1024 + 1) % span);
+                step += 1;
+            }
+            push_unique(&mut out, &mut seen, max_ports, candidate as u16);
+        }
+    }
+    out
 }
 
 fn is_usable_lan_ipv4(v4: Ipv4Addr) -> bool {
@@ -820,29 +1106,31 @@ pub fn prepare_p2p_socket(param: &str) -> Result<PreparedP2pSocket, String> {
 
     // Tier 1 Global Public IPv6: bind directly to the physical global unicast IPv6 address so
     // packets exit the physical interface even when Clash/VPN TUN owns the `::/0` ULA route!
-    let global_v6 = hint_v6.or_else(detect_local_global_ipv6);
-    let v6_sock = if let Some(v6_ip) = global_v6 {
-        match bind_tuned_udp_v6_ip(v6_ip, 0) {
-            Ok(s6) => {
-                if let Ok(a6) = s6.local_addr() {
-                    candidates.push(TunnelCandidate {
-                        kind: "ipv6".to_owned(),
-                        addr: SocketAddr::new(IpAddr::V6(v6_ip), a6.port()),
-                        priority: 950,
-                    });
-                }
-                Some(s6)
-            }
-            Err(_) => None,
+    let v6_bound = hint_v6
+        .and_then(|ip| bind_tuned_udp_v6_ip(ip, 0).ok().map(|s| (ip, s)))
+        .or_else(|| {
+            detect_local_global_ipv6()
+                .and_then(|ip| bind_tuned_udp_v6_ip(ip, 0).ok().map(|s| (ip, s)))
+        });
+    let v6_sock = if let Some((v6_ip, s6)) = v6_bound {
+        if let Ok(a6) = s6.local_addr() {
+            candidates.push(TunnelCandidate {
+                kind: "ipv6".to_owned(),
+                addr: SocketAddr::new(IpAddr::V6(v6_ip), a6.port()),
+                priority: 950,
+            });
         }
+        Some(s6)
     } else {
         None
     };
 
-    // Opportunistic Tier 2 NAT-PMP external port mapping (if local router supports RFC 6886)
+    // Opportunistic Tier 2 external port mapping: NAT-PMP (RFC 6886) -> UPnP-IGD (SSDP + SOAP)
     let mut port_mapped_ext: Option<SocketAddr> = None;
     if let Some(ip4) = lan_v4 {
-        if let Some(mapped) = try_nat_pmp_map_udp(ip4, local_port) {
+        if let Some(mapped) =
+            try_nat_pmp_map_udp(ip4, local_port).or_else(|| try_upnp_igd_map_udp(ip4, local_port))
+        {
             port_mapped_ext = Some(mapped);
             candidates.push(TunnelCandidate {
                 kind: "port_mapped".to_owned(),
@@ -871,34 +1159,12 @@ pub fn prepare_p2p_socket(param: &str) -> Result<PreparedP2pSocket, String> {
         }
     }
 
-    let stun_results = probe_multi_stun_sync(&v4_sock, &resolved_stuns, Duration::from_millis(750));
+    let stun_results = probe_multi_stun_sync(&v4_sock, &resolved_stuns, Duration::from_millis(650));
 
     let (nat_type, nat_port_delta) = if port_mapped_ext.is_some() {
         (NatBehaviorType::FullConeNat1, 0)
     } else {
-        match stun_results.as_slice() {
-            [a, b, ..] if a == b => {
-                if let Some(ip4) = lan_v4 {
-                    if IpAddr::V4(ip4) == a.ip() && local_port == a.port() {
-                        (NatBehaviorType::OpenInternet, 0)
-                    } else {
-                        (NatBehaviorType::PortRestrictedNat3, 0)
-                    }
-                } else {
-                    (NatBehaviorType::PortRestrictedNat3, 0)
-                }
-            }
-            [a, b, ..] if a.ip() == b.ip() => {
-                let delta = i32::from(b.port()) - i32::from(a.port());
-                if delta != 0 && delta.abs() <= 64 {
-                    (NatBehaviorType::SymmetricLinearDeltaNat4, delta as i16)
-                } else {
-                    (NatBehaviorType::SymmetricRandomNat4, 0)
-                }
-            }
-            [_only] => (NatBehaviorType::PortRestrictedNat3, 0),
-            _ => (NatBehaviorType::Unknown, 0),
-        }
+        classify_stun_nat(&stun_results, lan_v4, local_port)
     };
 
     let mut seen_stun = HashSet::new();
@@ -1075,6 +1341,8 @@ async fn execute_p2p_waterfall(
     let mut sym_started = false;
     let mut sym_wire_bytes: usize = 0;
     let mut sym_start_instant: Option<Instant> = None;
+    let mut sym_last_wave_instant: Option<Instant> = None;
+    let mut sym_cone_target: Option<SocketAddr> = None;
 
     let mut seq: u32 = 1;
     let mut buf_v4 = [0u8; 256];
@@ -1117,41 +1385,56 @@ async fn execute_p2p_waterfall(
             }
         }
 
-        // Trigger Tier 4 Symmetric NAT punch after 180ms if Tier 0/1/2/3 haven't connected
-        if need_symmetric && !sym_started && start_instant.elapsed() >= Duration::from_millis(180) {
-            sym_started = true;
-            sym_start_instant = Some(Instant::now());
+        // Trigger Tier 4 Symmetric NAT punch with staggered asymmetric phase:
+        // - Cone side (`!local_is_symmetric && peer_is_symmetric`) fires EARLY at `80ms` so all
+        //   256 NAT3/firewall pinholes are ALREADY OPEN before Symmetric's first packet arrives.
+        // - Symmetric side (`local_is_symmetric && !peer_is_symmetric`) fires at `220ms` and sends
+        //   up to 3 staggered waves (220ms, 520ms, 840ms) strictly within < 25 KB & <= 1.2s!
+        let sym_trigger_ms = if !local_is_symmetric && peer_is_symmetric {
+            80
+        } else if local_is_symmetric && !peer_is_symmetric {
+            220
+        } else {
+            180
+        };
+        let est_wire_len = PUNCH_WIRE_BYTES + 28; // IP+UDP overhead
 
-            // Pick peer's STUN IPv4 base address for asymmetric birthday-paradox / port-stride burst
-            if let Some(&(base_addr, _, _)) = v4_targets
+        if need_symmetric && !sym_started && start_instant.elapsed() >= Duration::from_millis(sym_trigger_ms) {
+            sym_started = true;
+            let now_sym = Instant::now();
+            sym_start_instant = Some(now_sym);
+            sym_last_wave_instant = Some(now_sym);
+
+            // Collect peer's public STUN/PortMapped candidates for base IP & port-block seeds
+            let public_v4: Vec<SocketAddr> = v4_targets
                 .iter()
-                .find(|(_, badge, _)| *badge == 2)
-                .or_else(|| v4_targets.first())
-            {
-                let est_wire_len = PUNCH_WIRE_BYTES + 28; // IP+UDP overhead
+                .filter(|(_, badge, _)| *badge == 2)
+                .map(|(a, _, _)| *a)
+                .collect();
+            let base_opt = public_v4
+                .first()
+                .copied()
+                .or_else(|| v4_targets.first().map(|(a, _, _)| *a));
+
+            if let Some(base_addr) = base_opt {
+                let peer_stun_ports: Vec<u16> = if public_v4.is_empty() {
+                    vec![base_addr.port()]
+                } else {
+                    public_v4.iter().map(|a| a.port()).collect()
+                };
                 let sym_bind_addr = SocketAddr::new(
                     IpAddr::V4(bind_v4_ip.unwrap_or(Ipv4Addr::UNSPECIFIED)),
                     0,
                 );
 
                 if !local_is_symmetric && peer_is_symmetric {
-                    // Asymmetric NAT3(Cone) -> NAT4(Symmetric): Cone MUST open all 256 port
-                    // pinholes FROM its known warm `v4` socket so Symmetric's 64 sockets targeting
-                    // Cone's STUN `ip:port` can collide with a matching pinhole!
-                    let mut target_ports: Vec<u16> = Vec::new();
-                    if cfg.peer_nat_delta != 0 {
-                        target_ports.extend(build_linear_delta_ports(
-                            base_addr.port(),
-                            cfg.peer_nat_delta,
-                            64,
-                        ));
-                    }
-                    let remaining = MAX_SYMMETRIC_TARGET_PORTS.saturating_sub(target_ports.len());
-                    if remaining > 0 {
-                        target_ports.extend(sample_unique_target_ports(1024, 65535, remaining));
-                    }
-                    target_ports.truncate(MAX_SYMMETRIC_TARGET_PORTS);
-
+                    // Asymmetric NAT3(Cone) -> NAT4(Symmetric): open up to 256 linear + uniformly
+                    // strided pinholes FROM warm `v4` socket FIRST!
+                    let target_ports = build_asymmetric_target_ports(
+                        &peer_stun_ports,
+                        cfg.peer_nat_delta,
+                        MAX_SYMMETRIC_TARGET_PORTS,
+                    );
                     for &port in &target_ports {
                         if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
                             break;
@@ -1172,8 +1455,9 @@ async fn execute_p2p_waterfall(
                         seq = seq.wrapping_add(1);
                     }
                 } else if local_is_symmetric && !peer_is_symmetric {
-                    // Asymmetric NAT4(Symmetric) -> NAT3(Cone): Symmetric allocates up to 63 extra
-                    // physical-bound sockets (64 total) and fires directly at Cone's exact `base_addr`!
+                    // Asymmetric NAT4(Symmetric) -> NAT3(Cone): bind up to 63 extra physical-NIC
+                    // sockets (64 total) and fire Wave 1 directly at Cone's exact `base_addr`.
+                    sym_cone_target = Some(base_addr);
                     for _ in 0..(MAX_SYMMETRIC_SOCKETS - 1) {
                         if let Ok(s) = UdpSocket::bind(sym_bind_addr).await {
                             sym_sockets.push(Arc::new(s));
@@ -1199,28 +1483,18 @@ async fn execute_p2p_waterfall(
                     }
                 } else {
                     // Dual-Symmetric NAT4 <-> NAT4: bounded 64 physical-bound sockets × 256
-                    // predicted + random ports strictly within < 25 KB & <= 1.2 s budget.
-                    let mut target_ports: Vec<u16> = Vec::new();
-                    if cfg.peer_nat_delta != 0 {
-                        target_ports.extend(build_linear_delta_ports(
-                            base_addr.port(),
-                            cfg.peer_nat_delta,
-                            32,
-                        ));
-                    }
-                    let remaining = MAX_SYMMETRIC_TARGET_PORTS.saturating_sub(target_ports.len());
-                    if remaining > 0 {
-                        target_ports.extend(sample_unique_target_ports(1024, 65535, remaining));
-                    }
-                    target_ports.truncate(MAX_SYMMETRIC_TARGET_PORTS);
-
+                    // predicted + uniformly strided ports strictly within < 25 KB & <= 1.2 s.
+                    let target_ports = build_asymmetric_target_ports(
+                        &peer_stun_ports,
+                        cfg.peer_nat_delta,
+                        MAX_SYMMETRIC_TARGET_PORTS,
+                    );
                     let extra_count = (MAX_SYMMETRIC_SOCKETS - 1).min(target_ports.len());
                     for _ in 0..extra_count {
                         if let Ok(s) = UdpSocket::bind(sym_bind_addr).await {
                             sym_sockets.push(Arc::new(s));
                         }
                     }
-
                     for (i, &port) in target_ports.iter().enumerate() {
                         if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
                             break;
@@ -1245,6 +1519,35 @@ async fn execute_p2p_waterfall(
                         }
                         seq = seq.wrapping_add(1);
                     }
+                }
+            }
+        } else if let (Some(cone_dst), Some(last_w), Some(sym_t0)) =
+            (sym_cone_target, sym_last_wave_instant, sym_start_instant)
+        {
+            // Asymmetric Symmetric -> Cone retransmission waves (every 300ms while within 1.2s & < 25KB)
+            if !sym_sockets.is_empty()
+                && sym_t0.elapsed() < Duration::from_millis(MAX_SYMMETRIC_DURATION_MS)
+                && last_w.elapsed() >= Duration::from_millis(300)
+                && sym_wire_bytes + est_wire_len <= MAX_SYMMETRIC_PROBE_BYTES
+            {
+                sym_last_wave_instant = Some(Instant::now());
+                for sock in &sym_sockets {
+                    if sym_wire_bytes + est_wire_len > MAX_SYMMETRIC_PROBE_BYTES {
+                        break;
+                    }
+                    let probe = build_signed_punch_probe(
+                        &cfg.punch_key,
+                        PUNCH_MSG_PROBE,
+                        PUNCH_TIER_SYMMETRIC,
+                        sender_flags,
+                        seq,
+                        send_ts_us32,
+                        cfg.session_token,
+                    );
+                    if sock.send_to(&encode_punch_bytes(&probe), cone_dst).await.is_ok() {
+                        sym_wire_bytes += est_wire_len;
+                    }
+                    seq = seq.wrapping_add(1);
                 }
             }
         }
@@ -2898,5 +3201,58 @@ mod tests {
 
         let ip = parse_dns_a_response(&pkt, &tx, q_end).expect("must resolve A past CNAME + mixed ptr");
         assert_eq!(ip, Ipv4Addr::new(111, 8, 4, 247));
+    }
+
+    #[test]
+    fn classify_stun_nat_detects_linear_stride_across_multi_core_cgnat() {
+        let replies = vec![
+            "223.160.188.37:36848".parse::<SocketAddr>().unwrap(),
+            "223.160.188.37:58429".parse::<SocketAddr>().unwrap(),
+            "223.160.188.37:36849".parse::<SocketAddr>().unwrap(),
+        ];
+        let (nat, delta) = classify_stun_nat(&replies, Some(Ipv4Addr::new(10, 104, 43, 58)), 53087);
+        assert_eq!(nat, NatBehaviorType::SymmetricLinearDeltaNat4);
+        assert_eq!(delta, 1);
+
+        let cone = vec![
+            "203.0.113.5:50000".parse::<SocketAddr>().unwrap(),
+            "203.0.113.5:50000".parse::<SocketAddr>().unwrap(),
+        ];
+        assert_eq!(
+            classify_stun_nat(&cone, Some(Ipv4Addr::new(192, 168, 1, 10)), 50000),
+            (NatBehaviorType::PortRestrictedNat3, 0)
+        );
+    }
+
+    #[test]
+    fn build_asymmetric_target_ports_respects_budget_and_seeds_linear_blocks() {
+        let ports = build_asymmetric_target_ports(&[36848, 58429], 1, MAX_SYMMETRIC_TARGET_PORTS);
+        assert_eq!(ports.len(), MAX_SYMMETRIC_TARGET_PORTS);
+        let uniq: HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(uniq.len(), MAX_SYMMETRIC_TARGET_PORTS);
+        // Must cover contiguous +1 predictions on BOTH STUN blocks
+        assert!(uniq.contains(&36849));
+        assert!(uniq.contains(&36860));
+        assert!(uniq.contains(&58430));
+        assert!(uniq.contains(&58445));
+    }
+
+    #[test]
+    fn parse_private_lan_http_url_blocks_ssrf_port0_and_crlf() {
+        let (hdr, addr, path) =
+            parse_private_lan_http_url("http://192.168.1.1:5000/rootDesc.xml").unwrap();
+        assert_eq!(hdr, "192.168.1.1:5000");
+        assert_eq!(addr, "192.168.1.1:5000".parse::<SocketAddr>().unwrap());
+        assert_eq!(path, "/rootDesc.xml");
+
+        assert!(parse_private_lan_http_url("http://192.168.1.1:0/rootDesc.xml").is_none());
+        assert!(parse_private_lan_http_url("http://192.168.1.1:5000/a\r\nEvil: 1").is_none());
+        assert!(parse_private_lan_http_url("http://192.168.1.1:5000/a b").is_none());
+        assert!(parse_private_lan_http_url("http://127.0.0.1:5000/rootDesc.xml").is_none());
+        assert!(parse_private_lan_http_url("http://169.254.169.254/latest/meta-data").is_none());
+        assert!(parse_private_lan_http_url("http://100.64.0.1:5000/rootDesc.xml").is_none());
+        assert!(parse_private_lan_http_url("http://1.1.1.1:80/").is_none());
+        assert!(parse_private_lan_http_url("http://evil.example/rootDesc.xml").is_none());
+        assert!(has_invalid_http_token_bytes("urn:bad\"\r\n", true));
     }
 }
