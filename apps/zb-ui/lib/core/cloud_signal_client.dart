@@ -11,6 +11,37 @@ import 'p2p_ffi.dart';
 /// Built-in default ZeroBound cross-network signaling endpoint (zero R2, Workers + SQLite DO).
 const String kDefaultCloudSignalUrl = 'https://zb-signal.168211.xyz';
 
+/// Dual-STUN defaults combining fast Mainland China and global RFC 5389 endpoints (probed concurrently).
+const List<String> kDefaultStunServers = <String>[
+  'stun.hitv.com:3478',
+  'stun.chat.bilibili.com:3478',
+  'stun.douyucdn.cn:18000',
+  'stun.miwifi.com:3478',
+  'stun.cloudflare.com:3478',
+];
+
+String _formatNatTypeLabel(String natType) {
+  switch (natType.trim().toLowerCase()) {
+    case 'open':
+    case 'open_internet':
+      return '公网直连';
+    case 'full_cone':
+      return '全锥形 NAT';
+    case 'restricted_cone':
+      return '受限锥形 NAT';
+    case 'port_restricted_cone':
+    case 'cone':
+      return '端口受限锥形 NAT';
+    case 'symmetric_linear':
+      return '对称型 NAT · 步长预测';
+    case 'symmetric_random':
+    case 'symmetric':
+      return '对称型 NAT';
+    default:
+      return '';
+  }
+}
+
 /// Persisted signaling & same-account credentials (`account.json`, `0600` on macOS).
 class CloudAccountStore {
   const CloudAccountStore({
@@ -213,11 +244,7 @@ class CloudSignalClient extends ChangeNotifier {
   bool _connected = false;
   bool _connecting = false;
   String? _lastError;
-  List<String> _stunServers = const <String>[
-    'stun.cloudflare.com:3478',
-    'stun.miwifi.com:3478',
-    'stun.l.google.com:19302',
-  ];
+  List<String> _stunServers = kDefaultStunServers;
   List<CloudAccountDevice> _accountDevices = const <CloudAccountDevice>[];
   P2pIdentity? _identity;
 
@@ -748,10 +775,8 @@ class CloudSignalClient extends ChangeNotifier {
       throw StateError('无法加载本地 zb_ffi P2P 加密引擎');
     }
 
-    onProgress?.call('正在探测公网 NAT 类型与候选地址 (STUN / IPv6)...');
-    final prepared = await P2pFfi.prepareSocketAsync(
-      'stun.cloudflare.com:3478,stun.miwifi.com:3478,stun.l.google.com:19302',
-    );
+    onProgress?.call('正在探测公网 NAT 类型与候选地址...');
+    final prepared = await P2pFfi.prepareSocketAsync(kDefaultStunServers.join(','));
     if (prepared == null) {
       throw StateError('本地 UDP P2P 套接字初始化失败');
     }
@@ -840,7 +865,10 @@ class CloudSignalClient extends ChangeNotifier {
     final relayToken = (goMsg['relayToken'] as String?) ?? '';
     final peerName = (goMsg['peerHostname'] as String?) ?? fallbackDisplayName;
 
-    onProgress?.call('正在执行 6 级 P2P 打洞直连 (${prepared.natType})...');
+    final natLabel = _formatNatTypeLabel(prepared.natType);
+    onProgress?.call(
+      natLabel.isEmpty ? '正在执行 P2P 打洞直连...' : '正在执行 P2P 打洞直连 ($natLabel)...',
+    );
     final started = P2pFfi.startSession(<String, Object?>{
       'preparedHandle': prepared.handle,
       'isHost': false,

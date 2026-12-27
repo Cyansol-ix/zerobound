@@ -157,27 +157,17 @@ class AllDevicesPage extends StatelessWidget {
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(9),
-                                child: Image.asset(
-                                  'assets/images/zerobound_icon.png',
-                                  width: 36,
-                                  height: 36,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
-                                      Container(
-                                    width: 36,
-                                    height: 36,
-                                    color: const Color(0xFF1677FF),
-                                    child: const Icon(
-                                      Icons.desktop_windows_rounded,
-                                      color: Colors.white,
-                                      size: 20,
-                                    ),
-                                  ),
+                              Container(
+                                width: 9,
+                                height: 9,
+                                decoration: BoxDecoration(
+                                  color: ctrl.daemonConnected
+                                      ? const Color(0xFF22C55E)
+                                      : const Color(0xFFF59E0B),
+                                  shape: BoxShape.circle,
                                 ),
                               ),
-                              const SizedBox(width: 12),
+                              const SizedBox(width: 11),
                               Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 mainAxisSize: MainAxisSize.min,

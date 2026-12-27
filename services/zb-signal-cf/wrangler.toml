@@ -16,7 +16,7 @@ tag = "v1"
 new_sqlite_classes = ["SignalHub"]
 
 [vars]
-STUN_SERVERS = "stun.cloudflare.com:3478,stun.miwifi.com:3478,stun.l.google.com:19302"
+STUN_SERVERS = "stun.hitv.com:3478,stun.chat.bilibili.com:3478,stun.douyucdn.cn:18000,stun.miwifi.com:3478,stun.cloudflare.com:3478"
 
 [[routes]]
 pattern = "zb-signal.168211.xyz"

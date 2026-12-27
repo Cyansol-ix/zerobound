@@ -280,18 +280,6 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           if (!_connectFinished) ...<Widget>[
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(11),
-                              child: Image.asset(
-                                'assets/images/zerobound_icon.png',
-                                width: 44,
-                                height: 44,
-                                fit: BoxFit.cover,
-                                errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
-                                    const SizedBox.shrink(),
-                              ),
-                            ),
-                            const SizedBox(height: 14),
                             const CircularProgressIndicator(strokeWidth: 2.5),
                             const SizedBox(height: 16),
                             Text(
@@ -706,43 +694,15 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                         ),
                         child: Row(
                           children: <Widget>[
-                            Stack(
-                              clipBehavior: Clip.none,
-                              children: <Widget>[
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: Image.asset(
-                                    'assets/images/zerobound_icon.png',
-                                    width: 24,
-                                    height: 24,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
-                                        const Icon(
-                                      Icons.desktop_windows_rounded,
-                                      size: 20,
-                                      color: Color(0xFF1677FF),
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  right: -2,
-                                  bottom: -2,
-                                  child: Container(
-                                    width: 8.5,
-                                    height: 8.5,
-                                    decoration: BoxDecoration(
-                                      color: ctrl.daemonConnected
-                                          ? const Color(0xFF22C55E)
-                                          : const Color(0xFFF59E0B),
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: const Color(0xFFF6F8FB),
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: ctrl.daemonConnected
+                                    ? const Color(0xFF22C55E)
+                                    : const Color(0xFFF59E0B),
+                                shape: BoxShape.circle,
+                              ),
                             ),
                             const SizedBox(width: 9),
                             Expanded(
@@ -1890,18 +1850,6 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
             children: <Widget>[
               Row(
                 children: <Widget>[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(7),
-                    child: Image.asset(
-                      'assets/images/zerobound_icon.png',
-                      width: 26,
-                      height: 26,
-                      fit: BoxFit.cover,
-                      errorBuilder: (BuildContext ctx, Object err, StackTrace? st) =>
-                          const Icon(Icons.cloud_outlined, color: Color(0xFF1677FF)),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
                   Text(
                     acc.isSignedIn ? '跨网同账号管理' : '登录同账号 · 跨网 P2P 打洞',
                     style: const TextStyle(

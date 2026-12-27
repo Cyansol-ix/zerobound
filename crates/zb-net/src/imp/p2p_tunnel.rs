@@ -363,45 +363,133 @@ fn bind_tuned_udp_v6(port: u16) -> std::io::Result<std::net::UdpSocket> {
     Ok(std_sock)
 }
 
-fn probe_single_stun_sync(
+const DEFAULT_STUN_SERVERS_CSV: &str =
+    "stun.hitv.com:3478,stun.chat.bilibili.com:3478,stun.douyucdn.cn:18000,stun.miwifi.com:3478,stun.cloudflare.com:3478";
+
+fn probe_multi_stun_sync(
     sock: &std::net::UdpSocket,
-    server: SocketAddr,
+    servers: &[SocketAddr],
     timeout: Duration,
-) -> Option<SocketAddr> {
-    let mut tx_id = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut tx_id);
-    let req = build_stun_binding_request(&tx_id);
+) -> Vec<SocketAddr> {
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    struct PendingStun {
+        server: SocketAddr,
+        tx_id: [u8; 12],
+        req: [u8; 20],
+        mapped: Option<SocketAddr>,
+    }
+
+    let mut rng = rand::thread_rng();
+    let mut probes: Vec<PendingStun> = servers
+        .iter()
+        .map(|&server| {
+            let mut tx_id = [0u8; 12];
+            rng.fill_bytes(&mut tx_id);
+            let req = build_stun_binding_request(&tx_id);
+            PendingStun {
+                server,
+                tx_id,
+                req,
+                mapped: None,
+            }
+        })
+        .collect();
+
     let deadline = Instant::now() + timeout;
     let mut last_send = Instant::now() - Duration::from_secs(1);
     let mut buf = [0u8; 512];
+    let target_count = probes.len().min(2);
+    let mut received_count = 0usize;
 
-    while Instant::now() < deadline {
-        if last_send.elapsed() >= Duration::from_millis(120) {
-            let _ = sock.send_to(&req, server);
+    while Instant::now() < deadline && received_count < target_count {
+        if last_send.elapsed() >= Duration::from_millis(200) {
+            for p in &probes {
+                if p.mapped.is_none() {
+                    let _ = sock.send_to(&p.req, p.server);
+                }
+            }
             last_send = Instant::now();
         }
         match sock.recv_from(&mut buf) {
             Ok((n, _src)) => {
-                if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
-                    return Some(mapped);
+                for p in &mut probes {
+                    if p.mapped.is_none() {
+                        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &p.tx_id) {
+                            p.mapped = Some(mapped);
+                            received_count += 1;
+                            break;
+                        }
+                    }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted =>
+            {
                 std::thread::sleep(Duration::from_millis(8));
+            }
+            // On Windows, ICMP Port Unreachable from a dead STUN endpoint raises WSAECONNRESET
+            // on the shared UDP socket; keep draining responses from healthy STUN servers.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ConnectionReset
+                    || err.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                continue;
             }
             Err(_) => break,
         }
     }
-    None
+
+    probes.into_iter().filter_map(|p| p.mapped).collect()
+}
+
+fn is_usable_lan_ipv4(v4: Ipv4Addr) -> bool {
+    if v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+    {
+        return false;
+    }
+    let o = v4.octets();
+    // Exclude Clash / proxy TUN FakeIP range (RFC 2544: 198.18.0.0/15)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    // Exclude CGNAT / virtual VPN overlay range (100.64.0.0/10)
+    if o[0] == 100 && (o[1] & 0xC0) == 64 {
+        return false;
+    }
+    true
 }
 
 fn detect_local_ipv4_route() -> Option<Ipv4Addr> {
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    probe.connect("1.1.1.1:80").ok()?;
-    match probe.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(v4),
-        _ => None,
+    // Try public route first; if a proxy TUN (e.g. Clash 198.18.0.1) hijacks 0.0.0.0/0,
+    // RFC 1918 LAN targets still resolve to the physical LAN interface.
+    for target in [
+        "1.1.1.1:80",
+        "10.255.255.254:80",
+        "192.168.1.1:80",
+        "172.16.0.1:80",
+    ] {
+        let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if probe.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(local) = probe.local_addr() {
+            if let IpAddr::V4(v4) = local.ip() {
+                if is_usable_lan_ipv4(v4) {
+                    return Some(v4);
+                }
+            }
+        }
     }
+    None
 }
 
 fn detect_local_global_ipv6() -> Option<Ipv6Addr> {
@@ -458,9 +546,9 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
         None
     };
 
-    // Resolve STUN server list (default: Cloudflare STUN + secondary STUN for Cone vs Symmetric check)
+    // Resolve STUN server list (default: Mainland China + Cloudflare STUN probed concurrently)
     let raw_list = if stun_servers_csv.trim().is_empty() {
-        "stun.cloudflare.com:3478,stun.miwifi.com:3478,stun.l.google.com:19302"
+        DEFAULT_STUN_SERVERS_CSV
     } else {
         stun_servers_csv
     };
@@ -474,25 +562,12 @@ pub fn prepare_p2p_socket(stun_servers_csv: &str) -> Result<PreparedP2pSocket, S
                 }
             }
         }
-        if resolved_stuns.len() >= 3 {
+        if resolved_stuns.len() >= 6 {
             break;
         }
     }
 
-    let mut stun_results: Vec<SocketAddr> = Vec::new();
-    for srv in resolved_stuns.iter().take(2) {
-        if let Some(mapped) = probe_single_stun_sync(&v4_sock, *srv, Duration::from_millis(380)) {
-            stun_results.push(mapped);
-        }
-    }
-    // If one of the first two timed out and a third fallback exists, probe it for dual-STUN comparison.
-    if stun_results.len() < 2 && resolved_stuns.len() >= 3 {
-        if let Some(mapped) =
-            probe_single_stun_sync(&v4_sock, resolved_stuns[2], Duration::from_millis(380))
-        {
-            stun_results.push(mapped);
-        }
-    }
+    let stun_results = probe_multi_stun_sync(&v4_sock, &resolved_stuns, Duration::from_millis(700));
 
     let (nat_type, nat_port_delta) = match stun_results.as_slice() {
         [a, b, ..] if a == b => {
@@ -2267,5 +2342,88 @@ mod tests {
         let err = decrypt_tunnel_packet(&cipher, &mut replay, &mut slot, &oversized, 99)
             .expect_err("oversized packet must error safely instead of panicking");
         assert!(err.contains("oversized"));
+    }
+
+    #[test]
+    fn is_usable_lan_ipv4_filters_fakeip_and_cgnat() {
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 104, 43, 58)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 31, 19)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(172, 20, 10, 2)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 19, 12, 34)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(100, 100, 1, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+    }
+
+    #[test]
+    fn probe_multi_stun_sync_collects_two_live_servers_past_dead_first() {
+        fn build_mock_stun_resp(tx_id: &[u8; 12], mapped: SocketAddr) -> [u8; 32] {
+            let mut resp = [0u8; 32];
+            resp[0..2].copy_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+            resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+            resp[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+            resp[8..20].copy_from_slice(tx_id);
+            resp[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDR.to_be_bytes());
+            resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+            resp[25] = 0x01;
+            let xport = mapped.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+            resp[26..28].copy_from_slice(&xport.to_be_bytes());
+            if let IpAddr::V4(v4) = mapped.ip() {
+                let xip = u32::from(v4) ^ STUN_MAGIC_COOKIE;
+                resp[28..32].copy_from_slice(&xip.to_be_bytes());
+            }
+            resp
+        }
+
+        let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let srv1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv1_addr = srv1.local_addr().unwrap();
+        let srv2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv2_addr = srv2.local_addr().unwrap();
+        srv1.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        srv2.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+        let expected1: SocketAddr = "203.0.113.10:40001".parse().unwrap();
+        let expected2: SocketAddr = "203.0.113.10:40001".parse().unwrap();
+
+        let t1 = std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            if let Ok((n, src)) = srv1.recv_from(&mut b) {
+                if n >= 20 {
+                    let mut tx = [0u8; 12];
+                    tx.copy_from_slice(&b[8..20]);
+                    let resp = build_mock_stun_resp(&tx, expected1);
+                    let _ = srv1.send_to(&resp, src);
+                }
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            if let Ok((n, src)) = srv2.recv_from(&mut b) {
+                if n >= 20 {
+                    let mut tx = [0u8; 12];
+                    tx.copy_from_slice(&b[8..20]);
+                    let resp = build_mock_stun_resp(&tx, expected2);
+                    let _ = srv2.send_to(&resp, src);
+                }
+            }
+        });
+
+        let client = bind_tuned_udp_v4(0).unwrap();
+        let results = probe_multi_stun_sync(
+            &client,
+            &[dead_addr, srv1_addr, srv2_addr],
+            Duration::from_millis(600),
+        );
+        let _ = t1.join();
+        let _ = t2.join();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0], expected1);
+        assert_eq!(results[1], expected2);
     }
 }

@@ -270,7 +270,10 @@ export default {
     }
     const url = new URL(request.url);
     if (url.pathname === '/api/health' || url.pathname === '/') {
-      const stuns = (env.STUN_SERVERS ?? 'stun.cloudflare.com:3478,stun.miwifi.com:3478')
+      const stuns = (
+        env.STUN_SERVERS ??
+        'stun.hitv.com:3478,stun.chat.bilibili.com:3478,stun.douyucdn.cn:18000,stun.miwifi.com:3478,stun.cloudflare.com:3478'
+      )
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
@@ -365,7 +368,10 @@ export class SignalHub implements DurableObject {
   }
 
   private getStunServers(): string[] {
-    return (this.env.STUN_SERVERS ?? 'stun.cloudflare.com:3478,stun.miwifi.com:3478')
+    return (
+      this.env.STUN_SERVERS ??
+      'stun.hitv.com:3478,stun.chat.bilibili.com:3478,stun.douyucdn.cn:18000,stun.miwifi.com:3478,stun.cloudflare.com:3478'
+    )
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);

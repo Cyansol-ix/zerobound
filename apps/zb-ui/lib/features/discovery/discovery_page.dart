@@ -367,21 +367,6 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: Image.asset(
-                  'assets/images/zerobound_icon.png',
-                  width: 22,
-                  height: 22,
-                  fit: BoxFit.cover,
-                  errorBuilder: (BuildContext ctx, Object err, StackTrace? st) => const Icon(
-                    Icons.desktop_windows_rounded,
-                    size: 18,
-                    color: Color(0xFF1677FF),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
               const Text(
                 '此设备',
                 style: TextStyle(
