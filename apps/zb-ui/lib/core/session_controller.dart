@@ -221,6 +221,7 @@ class SessionController extends ChangeNotifier {
   bool _agentAutoLaunchAttempted = false;
   String _localLanIp = '127.0.0.1';
   final Set<String> _localAllIps = <String>{'127.0.0.1'};
+  final List<String> _localPhysicalIps = <String>[];
   String? _lastError;
   RawDatagramSocket? _lanSocket;
   Timer? _lanScanTimer;
@@ -322,8 +323,14 @@ class SessionController extends ChangeNotifier {
   }
 
   void startMacWindowDrag() {
-    if (Platform.isMacOS && _nativeMacVideoActive) {
+    if (Platform.isMacOS) {
       unawaited(_macVideoChannel.invokeMethod<void>('startWindowDrag'));
+    }
+  }
+
+  void toggleMacWindowZoom() {
+    if (Platform.isMacOS) {
+      unawaited(_macVideoChannel.invokeMethod<void>('toggleZoom'));
     }
   }
 
@@ -651,32 +658,118 @@ class SessionController extends ChangeNotifier {
     }
   }
 
+  static bool _isVirtualAdapterName(String lowerName) {
+    const virtualKeywords = <String>[
+      'utun', 'awdl', 'llw', 'anpi', 'bridge', 'lo0', 'loopback',
+      'docker', 'vethernet', 'wsl', 'hyper-v', 'vmware', 'virtual',
+      'vbox', 'tailscale', 'zerotier', 'clash', 'mihomo', 'singbox',
+      'tun', 'tap', 'wg', 'nordlynx', 'npcap', 'hamachi', 'radmin', 'meta',
+    ];
+    for (final kw in virtualKeywords) {
+      if (lowerName.contains(kw)) return true;
+    }
+    return false;
+  }
+
+  static bool _isPhysicalAdapterName(String lowerName) {
+    return lowerName == 'en0' ||
+        lowerName == 'en1' ||
+        lowerName.startsWith('eth') ||
+        lowerName.startsWith('wlan') ||
+        lowerName.contains('ethernet') ||
+        lowerName.contains('以太网') ||
+        lowerName.contains('wi-fi') ||
+        lowerName.contains('wifi') ||
+        lowerName.contains('无线');
+  }
+
+  static int _scoreLocalIpv4(String ifaceName, String ip) {
+    if (ip == '127.0.0.1' || ip.startsWith('127.') || ip.startsWith('169.254.')) return -1000;
+    // Clash FakeIP (198.18.0.0/15) & Tailscale/CGNAT (100.64.0.0/10)
+    final octets = ip.split('.');
+    if (octets.length != 4) return -1000;
+    final o0 = int.tryParse(octets[0]) ?? -1;
+    final o1 = int.tryParse(octets[1]) ?? -1;
+    final o2 = int.tryParse(octets[2]) ?? -1;
+    final o3 = int.tryParse(octets[3]) ?? -1;
+    if (o0 < 0 || o1 < 0 || o2 < 0 || o3 < 0) return -1000;
+    if (o0 == 198 && (o1 == 18 || o1 == 19)) return -900;
+    if (o0 == 100 && o1 >= 64 && o1 <= 127) return -800;
+
+    final lowerName = ifaceName.toLowerCase();
+    if (_isVirtualAdapterName(lowerName)) return -500;
+
+    var score = 0;
+    if (_isPhysicalAdapterName(lowerName)) score += 100;
+    if (o0 == 10 || (o0 == 192 && o1 == 168)) {
+      score += 50;
+    } else if (o0 == 172 && o1 >= 16 && o1 <= 31) {
+      // Deprioritize WSL/Docker/Hyper-V virtual bridge gateways (e.g. 172.18.0.1)
+      score += (o2 == 0 && o3 == 1) ? -120 : 15;
+    } else {
+      score += 5;
+    }
+    return score;
+  }
+
+  static String? _ipv4Prefix24(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    return '${parts[0]}.${parts[1]}.${parts[2]}';
+  }
+
+  static String? _ipv4Prefix16(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    return '${parts[0]}.${parts[1]}';
+  }
+
+  int _scorePeerAddress(String ip) {
+    final p24 = _ipv4Prefix24(ip);
+    final p16 = _ipv4Prefix16(ip);
+    final local24 = _ipv4Prefix24(_localLanIp);
+    final local16 = _ipv4Prefix16(_localLanIp);
+    var score = 0;
+    if (p24 != null && p24 == local24) {
+      score += 1000;
+    } else if (p24 != null && _localPhysicalIps.any((String lip) => _ipv4Prefix24(lip) == p24)) {
+      score += 600;
+    } else if (p16 != null && p16 == local16) {
+      score += 400;
+    }
+    if (ip.startsWith('10.') || ip.startsWith('192.168.')) {
+      score += 100;
+    } else if (ip.startsWith('172.')) {
+      score += 30;
+    }
+    return score;
+  }
+
   Future<void> _detectLocalLanIp() async {
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
-      String? preferredIp;
+      String? bestIp;
+      int bestScore = -9999;
+      _localPhysicalIps.clear();
       for (final iface in interfaces) {
-        final name = iface.name.toLowerCase();
         for (final addr in iface.addresses) {
           _localAllIps.add(addr.address);
-          if (preferredIp == null &&
-              !addr.isLoopback &&
-              !addr.address.startsWith('169.254.') &&
-              !name.contains('utun') &&
-              !name.contains('awdl') &&
-              !name.contains('llw') &&
-              !name.contains('docker') &&
-              !name.contains('vethernet') &&
-              !name.contains('vmware')) {
-            preferredIp = addr.address;
+          if (addr.isLoopback) continue;
+          final sc = _scoreLocalIpv4(iface.name, addr.address);
+          if (sc >= 0) {
+            _localPhysicalIps.add(addr.address);
+          }
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestIp = addr.address;
           }
         }
       }
-      if (preferredIp != null) {
-        _localLanIp = preferredIp;
+      if (bestIp != null) {
+        _localLanIp = bestIp;
         notifyListeners();
       }
     } on Object {
@@ -710,7 +803,10 @@ class SessionController extends ChangeNotifier {
 
   /// Starts UDP `47988` LAN broadcast discovery and responder so Mac/Windows peers on the same
   /// subnet automatically discover each other within seconds.
+  /// Strictly skipped inside standalone viewer windows (`ZB_VIEWER_MODE=1`) so a viewer process
+  /// never broadcasts duplicate discovery beacons for the same machine.
   Future<void> startLanDiscovery() async {
+    if (Platform.environment['ZB_VIEWER_MODE'] == '1') return;
     if (_lanSocket != null || _disposed) return;
     try {
       RawDatagramSocket socket;
@@ -744,15 +840,23 @@ class SessionController extends ChangeNotifier {
     }
   }
 
-  /// Sends a single UDP `47988` LAN discovery broadcast probe.
+  /// Sends UDP `47988` LAN discovery probes across both global broadcast and each physical LAN
+  /// subnet broadcast (prevents Windows virtual adapters from swallowing `255.255.255.255`).
   void triggerLanScan() {
     final socket = _lanSocket;
     if (socket == null || _disposed) return;
     final payload = utf8.encode(_buildLanPacket('ZB_DISCOVER'));
-    try {
-      socket.send(payload, InternetAddress('255.255.255.255'), 47988);
-    } on Object {
-      // Ignore transient broadcast failure on isolated interfaces.
+    final targets = <String>{'255.255.255.255'};
+    for (final ip in _localPhysicalIps) {
+      final p24 = _ipv4Prefix24(ip);
+      if (p24 != null) targets.add('$p24.255');
+    }
+    for (final t in targets) {
+      try {
+        socket.send(payload, InternetAddress(t), 47988);
+      } on Object {
+        // Ignore transient broadcast failure on isolated interfaces.
+      }
     }
   }
 
@@ -763,6 +867,33 @@ class SessionController extends ChangeNotifier {
         : (Platform.isWindows ? 'Windows' : (Platform.isAndroid ? 'Android' : 'Linux'));
     final hostName = Platform.localHostname.replaceAll('|', '_');
     return '$kind|$hostName|$osTag|$code|47990';
+  }
+
+  static bool _looksLikeIpv4(String s) {
+    final parts = s.split('.');
+    if (parts.length != 4) return false;
+    for (final part in parts) {
+      final n = int.tryParse(part);
+      if (n == null || n < 0 || n > 255) return false;
+    }
+    return true;
+  }
+
+  static String _canonicalHostKey({
+    required String hostName,
+    required String osTag,
+    required int deviceCode9,
+    required String address,
+  }) {
+    if (deviceCode9 > 100000000) {
+      return 'dev-$deviceCode9';
+    }
+    final normName = hostName.trim().toLowerCase();
+    final normOs = osTag.trim().toLowerCase();
+    if (normName.isNotEmpty && !_looksLikeIpv4(normName)) {
+      return 'host-$normName-$normOs';
+    }
+    return 'lan-$address';
   }
 
   void _handleLanDiscoveryDatagram(InternetAddress src, int srcPort, List<int> data) {
@@ -778,9 +909,29 @@ class SessionController extends ChangeNotifier {
     final code = int.tryParse(parts[3]) ?? 0;
     final mediaPort = int.tryParse(parts[4]) ?? 47990;
 
+    // Ignore packets from our own hostname + OS arriving over an undetected secondary/virtual NIC
+    final localHostNorm = Platform.localHostname.trim().toLowerCase();
+    final localOsTag = Platform.isMacOS
+        ? 'macos'
+        : (Platform.isWindows ? 'windows' : (Platform.isAndroid ? 'android' : 'linux'));
+    final localCode = _localDaemonStatus?.deviceCode9 ?? 0;
+    if ((localCode > 100000000 && code == localCode) ||
+        (localHostNorm.isNotEmpty &&
+            hostName.trim().toLowerCase() == localHostNorm &&
+            osTag.trim().toLowerCase() == localOsTag)) {
+      return;
+    }
+
+    final canonicalId = _canonicalHostKey(
+      hostName: hostName,
+      osTag: osTag,
+      deviceCode9: code,
+      address: src.address,
+    );
+
     upsertDiscoveredHost(
       DiscoveredHost(
-        hostId: 'lan-${src.address}',
+        hostId: canonicalId,
         displayName: hostName,
         address: src.address,
         port: mediaPort,
@@ -842,11 +993,47 @@ class SessionController extends ChangeNotifier {
     }
   }
 
-  /// Registers or updates a LAN discovered host (from mDNS / UDP 47988 scan results).
+  /// Registers or merges a LAN discovered host by canonical machine identity (deviceCode9 or
+  /// normalized hostname+OS), preferring the best-matching local LAN subnet IP so multi-NIC
+  /// hosts (e.g. Ethernet + Wi-Fi) or multi-window machines never appear twice!
   void upsertDiscoveredHost(DiscoveredHost host) {
-    final idx = _discoveredHosts.indexWhere((DiscoveredHost h) => h.hostId == host.hostId);
+    final normName = host.displayName.trim().toLowerCase();
+    final normOs = host.osTag.trim().toLowerCase();
+    final hasRealName = normName.isNotEmpty && !_looksLikeIpv4(normName);
+
+    final idx = _discoveredHosts.indexWhere((DiscoveredHost h) {
+      if (h.hostId == host.hostId) return true;
+      if (host.deviceCode9 > 100000000 && h.deviceCode9 == host.deviceCode9) return true;
+      if (hasRealName &&
+          h.displayName.trim().toLowerCase() == normName &&
+          h.osTag.trim().toLowerCase() == normOs) {
+        return true;
+      }
+      return false;
+    });
+
     if (idx >= 0) {
-      _discoveredHosts[idx] = host;
+      final existing = _discoveredHosts[idx];
+      final existingScore = _scorePeerAddress(existing.address);
+      final incomingScore = _scorePeerAddress(host.address);
+      // Prefer the higher-scoring subnet IP; on tie keep existing stable IP to prevent flicker.
+      final useIncomingAddr = incomingScore > existingScore || existing.address == host.address;
+      final bestCode = host.deviceCode9 > 100000000
+          ? host.deviceCode9
+          : existing.deviceCode9;
+      final bestName = hasRealName ? host.displayName : existing.displayName;
+      // Preserve existing.hostId when merging so sidebar selection stays stable across packets.
+      _discoveredHosts[idx] = DiscoveredHost(
+        hostId: existing.hostId,
+        displayName: bestName,
+        address: useIncomingAddr ? host.address : existing.address,
+        port: useIncomingAddr ? host.port : existing.port,
+        osTag: host.osTag.isNotEmpty ? host.osTag : existing.osTag,
+        deviceCode9: bestCode,
+        rttHintMs: host.rttHintMs,
+        hasIpv6: host.hasIpv6 || existing.hasIpv6,
+        isOnline: host.isOnline,
+      );
     } else {
       _discoveredHosts.add(host);
     }

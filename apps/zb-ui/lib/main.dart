@@ -343,7 +343,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
   }
 }
 
-enum _MainSection { deviceDetail, remoteAssist }
+enum _MainSection { deviceDetail, allDevices, remoteAssist }
 
 class _ZeroBoundShell extends StatefulWidget {
   const _ZeroBoundShell({required this.controller});
@@ -442,20 +442,28 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         final wideLayout = MediaQuery.of(context).size.width >= 720;
 
         if (wideLayout) {
+          final isMac = Platform.isMacOS;
           return Scaffold(
             backgroundColor: Colors.white,
             body: Row(
               children: <Widget>[
-                // Left Sidebar (UU Remote style: #F5F6F8)
+                // Left Sidebar (seamless full-height unified macOS / UU Remote style)
                 Container(
                   width: 232,
                   decoration: const BoxDecoration(
-                    color: Color(0xFFF5F6F8),
-                    border: Border(right: BorderSide(color: Color(0xFFE5E7EB))),
+                    color: Color(0xFFF6F8FB),
+                    border: Border(right: BorderSide(color: Color(0xFFE8EDF3))),
                   ),
                   child: Column(
                     children: <Widget>[
-                      const SizedBox(height: 16),
+                      if (isMac)
+                        // Native macOS traffic-light safe area + draggable top strip (no grey titlebar!)
+                        _MacWindowDragArea(
+                          controller: ctrl,
+                          child: const SizedBox(height: 44, width: double.infinity),
+                        )
+                      else
+                        const SizedBox(height: 14),
                       Expanded(
                         child: ListView(
                           padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -507,8 +515,8 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                                 icon: Icons.grid_view_rounded,
                                 iconColor: const Color(0xFF3B82F6),
                                 label: '全部设备',
-                                selected: _section == _MainSection.remoteAssist,
-                                onTap: () => setState(() => _section = _MainSection.remoteAssist),
+                                selected: _section == _MainSection.allDevices,
+                                onTap: () => setState(() => _section = _MainSection.allDevices),
                               ),
                             ],
                             const SizedBox(height: 14),
@@ -526,13 +534,6 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                                 selected: _section == _MainSection.remoteAssist,
                                 onTap: () => setState(() => _section = _MainSection.remoteAssist),
                               ),
-                              _SidebarNavRow(
-                                icon: Icons.tune_rounded,
-                                iconColor: const Color(0xFF0EA5E9),
-                                label: '画质与帧率设置',
-                                selected: false,
-                                onTap: _openSettingsModal,
-                              ),
                             ],
                           ],
                         ),
@@ -541,7 +542,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                         decoration: const BoxDecoration(
-                          border: Border(top: BorderSide(color: Color(0xFFE5E7EB))),
+                          border: Border(top: BorderSide(color: Color(0xFFE8EDF3))),
                         ),
                         child: Row(
                           children: <Widget>[
@@ -580,7 +581,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                               ),
                             ),
                             IconButton(
-                              tooltip: '设置',
+                              tooltip: '画质与帧率设置',
                               visualDensity: VisualDensity.compact,
                               icon: const Icon(Icons.settings_outlined, size: 18),
                               color: const Color(0xFF4B5563),
@@ -649,12 +650,36 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           controller: ctrl,
           onEnterStream: _openViewerOverlay,
         );
+      case _MainSection.allDevices:
       case _MainSection.remoteAssist:
         return DiscoveryPage(
           controller: ctrl,
           onEnterStream: _openViewerOverlay,
         );
     }
+  }
+}
+
+/// Draggable titlebar region for macOS seamless full-size content view windows.
+/// Must ONLY wrap empty non-interactive header spacers so clicks on buttons never trigger drag.
+class _MacWindowDragArea extends StatelessWidget {
+  const _MacWindowDragArea({
+    required this.controller,
+    required this.child,
+  });
+
+  final SessionController controller;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!Platform.isMacOS) return child;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: (DragStartDetails _) => controller.startMacWindowDrag(),
+      onDoubleTap: controller.toggleMacWindowZoom,
+      child: child,
+    );
   }
 }
 
@@ -721,10 +746,11 @@ class _SidebarDeviceTile extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Material(
-        color: selected ? const Color(0xFFE5E7EB) : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+        color: selected ? const Color(0xFFEBF3FF) : Colors.transparent,
+        borderRadius: BorderRadius.circular(9),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(9),
+          hoverColor: const Color(0xFFEDF2F7),
           onTap: onTap,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -743,12 +769,12 @@ class _SidebarDeviceTile extends StatelessWidget {
                   width: 22,
                   height: 22,
                   decoration: BoxDecoration(
-                    color: isMac ? const Color(0xFF9CA3AF) : const Color(0xFF2563EB),
-                    borderRadius: BorderRadius.circular(5),
+                    color: isMac ? const Color(0xFF64748B) : const Color(0xFF1677FF),
+                    borderRadius: BorderRadius.circular(6),
                   ),
                   child: Icon(
-                    isMac ? Icons.laptop_mac : Icons.window_rounded,
-                    size: 14,
+                    isMac ? Icons.laptop_mac_rounded : Icons.window_rounded,
+                    size: 13.5,
                     color: Colors.white,
                   ),
                 ),
@@ -760,8 +786,8 @@ class _SidebarDeviceTile extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 13,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                      color: const Color(0xFF111827),
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? const Color(0xFF1677FF) : const Color(0xFF1E293B),
                     ),
                   ),
                 ),
@@ -794,24 +820,25 @@ class _SidebarNavRow extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Material(
-        color: selected ? const Color(0xFFE5E7EB) : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+        color: selected ? const Color(0xFFEBF3FF) : Colors.transparent,
+        borderRadius: BorderRadius.circular(9),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(9),
+          hoverColor: const Color(0xFFEDF2F7),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
             child: Row(
               children: <Widget>[
-                Icon(icon, size: 17, color: iconColor),
+                Icon(icon, size: 17, color: selected ? const Color(0xFF1677FF) : iconColor),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     label,
                     style: TextStyle(
                       fontSize: 13,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                      color: const Color(0xFF1F2937),
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? const Color(0xFF1677FF) : const Color(0xFF334155),
                     ),
                   ),
                 ),
@@ -845,13 +872,13 @@ class _UuDeviceDetailPane extends StatelessWidget {
     final connecting = controller.lifecycle == SessionLifecycleState.connecting;
     return Column(
       children: <Widget>[
-        // Top Header Bar
+        // Seamless Top Header Bar (empty middle area draggable on macOS unified titlebar)
         Container(
-          height: 58,
+          height: 54,
           padding: const EdgeInsets.symmetric(horizontal: 24),
           decoration: const BoxDecoration(
             color: Colors.white,
-            border: Border(bottom: BorderSide(color: Color(0xFFF3F4F6))),
+            border: Border(bottom: BorderSide(color: Color(0xFFF1F5F9))),
           ),
           child: Row(
             children: <Widget>[
@@ -891,7 +918,12 @@ class _UuDeviceDetailPane extends StatelessWidget {
                 '${host.address}:${host.port} · ${host.osTag}',
                 style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
               ),
-              const Spacer(),
+              Expanded(
+                child: _MacWindowDragArea(
+                  controller: controller,
+                  child: const SizedBox.expand(),
+                ),
+              ),
               // Floating right action pill (UU style)
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),

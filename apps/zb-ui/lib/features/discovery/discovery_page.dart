@@ -123,9 +123,9 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
 
         return Column(
           children: <Widget>[
-            // Top bar matching UU Remote white header
+            // Seamless white top header (empty middle spacer drags & double-click zooms on macOS)
             Container(
-              height: 58,
+              height: 54,
               padding: const EdgeInsets.symmetric(horizontal: 26),
               decoration: const BoxDecoration(
                 color: Colors.white,
@@ -136,14 +136,14 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                   const Text(
                     '远程协助',
                     style: TextStyle(
-                      fontSize: 16,
+                      fontSize: 15.5,
                       fontWeight: FontWeight.w700,
                       color: Color(0xFF0F172A),
                     ),
                   ),
                   const SizedBox(width: 12),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
                     decoration: BoxDecoration(
                       color: const Color(0xFFF1F5F9),
                       borderRadius: BorderRadius.circular(20),
@@ -157,12 +157,22 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       ),
                     ),
                   ),
-                  const Spacer(),
+                  Expanded(
+                    child: Platform.isMacOS
+                        ? GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onPanStart: (DragStartDetails _) => ctrl.startMacWindowDrag(),
+                            onDoubleTap: ctrl.toggleMacWindowZoom,
+                            child: const SizedBox.expand(),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
                       foregroundColor: const Color(0xFF1E293B),
+                      backgroundColor: const Color(0xFFFAFBFC),
                       side: const BorderSide(color: Color(0xFFE2E8F0)),
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                     ),
                     onPressed: () {
@@ -171,8 +181,8 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                       unawaited(ctrl.refreshMacPermissions());
                       ctrl.refreshWinSuperScreenStatus();
                     },
-                    icon: const Icon(Icons.refresh_rounded, size: 16),
-                    label: const Text('刷新设备', style: TextStyle(fontSize: 13)),
+                    icon: const Icon(Icons.refresh_rounded, size: 15.5),
+                    label: const Text('刷新设备', style: TextStyle(fontSize: 12.5)),
                   ),
                 ],
               ),

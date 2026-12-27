@@ -446,6 +446,25 @@ struct ZbWindowStateManager {
         return res;
     }
 
+    static void ApplyModernWindowFrame(HWND target) {
+        if (!target || !IsWindow(target)) return;
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        if (!dwm) return;
+        using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(
+            GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        if (fn) {
+            // Windows 11 DWM seamless light titlebar (eliminates grey caption contrast)
+            const COLORREF caption_white = RGB(255, 255, 255);
+            const COLORREF text_slate = RGB(15, 23, 42);
+            const COLORREF border_subtle = RGB(226, 232, 240);
+            fn(target, 35 /* DWMWA_CAPTION_COLOR */, &caption_white, sizeof(caption_white));
+            fn(target, 36 /* DWMWA_TEXT_COLOR */, &text_slate, sizeof(text_slate));
+            fn(target, 34 /* DWMWA_BORDER_COLOR */, &border_subtle, sizeof(border_subtle));
+        }
+        FreeLibrary(dwm);
+    }
+
     int32_t InitForCurrentProcess(bool viewer_mode) {
         if (initialized && hwnd && IsWindow(hwnd)) {
             return (in_fullscreen || pending_restore_fullscreen) ? 1 : 0;
@@ -544,6 +563,7 @@ struct ZbWindowStateManager {
             }
         }
 
+        ApplyModernWindowFrame(hwnd);
         SetPropW(hwnd, kPropName, this);
         orig_proc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SubclassProc)));

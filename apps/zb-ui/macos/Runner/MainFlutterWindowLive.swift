@@ -13,10 +13,12 @@ import ImageIO
 private final class ZBRootViewController: NSViewController {
     let videoHostView: ZBVideoHostView
     let flutterVC: FlutterViewController
+    private let baseBgColor: CGColor
 
-    init(videoHostView: ZBVideoHostView, flutterVC: FlutterViewController) {
+    init(videoHostView: ZBVideoHostView, flutterVC: FlutterViewController, isViewerWindow: Bool) {
         self.videoHostView = videoHostView
         self.flutterVC = flutterVC
+        self.baseBgColor = isViewerWindow ? NSColor.black.cgColor : NSColor.white.cgColor
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -28,7 +30,7 @@ private final class ZBRootViewController: NSViewController {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
         root.autoresizingMask = [.width, .height]
         root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.black.cgColor
+        root.layer?.backgroundColor = baseBgColor
 
         videoHostView.frame = root.bounds
         videoHostView.autoresizingMask = [.width, .height]
@@ -98,10 +100,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         self.flutterVC = controller
         RegisterGeneratedPlugins(registry: controller)
 
-        let container = ZBRootViewController(videoHostView: videoHostView, flutterVC: controller)
+        self.isViewerWindow = (ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1")
+        let container = ZBRootViewController(
+            videoHostView: videoHostView,
+            flutterVC: controller,
+            isViewerWindow: self.isViewerWindow
+        )
         self.rootVC = container
 
-        self.isViewerWindow = (ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1")
         self.isRestorable = false
         self.minSize = self.isViewerWindow
             ? NSSize(width: 640, height: 420)
@@ -112,7 +118,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         // Keep the NSWindow itself opaque so macOS WindowServer NEVER passes mouse clicks
         // through alpha=0 regions of `flutterView` (only `flutterView` is transparent inside).
         self.isOpaque = true
-        self.backgroundColor = NSColor.black
+        self.backgroundColor = self.isViewerWindow ? NSColor.black : NSColor.white
         self.acceptsMouseMovedEvents = true
         self.makeFirstResponder(controller.view)
 
@@ -136,13 +142,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         }
 
         self.delegate = self
+        // Unified seamless macOS titlebar on BOTH main window and viewer window:
+        // eliminates the solid grey system titlebar block so the sidebar & white header
+        // extend cleanly edge-to-edge under the native traffic-light buttons!
+        self.styleMask.insert(.fullSizeContentView)
+        self.titlebarAppearsTransparent = true
+        self.titleVisibility = .hidden
+        self.isMovableByWindowBackground = false
         if self.isViewerWindow {
-            // Unified UU-style single titlebar: traffic lights integrate cleanly inside our 34pt
-            // top bar (Fig 4) and slide away cleanly on fullscreen (Fig 3)!
-            self.styleMask.insert(.fullSizeContentView)
-            self.titlebarAppearsTransparent = true
-            self.titleVisibility = .hidden
-            self.isMovableByWindowBackground = false
             if let name = ProcessInfo.processInfo.environment["ZB_VIEWER_NAME"], !name.isEmpty {
                 self.title = "ZeroBound · \(name)"
             } else {
@@ -438,7 +445,32 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                     : lastLeftMouseDownEvent
                 if let ev = candidate, ev.type == .leftMouseDown, ev.clickCount == 1 {
                     self.performDrag(with: ev)
+                    self.lastLeftMouseDownEvent = nil
+                    // AppKit's modal performDrag(with:) consumes the terminating leftMouseUp without
+                    // forwarding it to FlutterView; synthesize a closing mouseUp so Flutter never
+                    // holds a stale primary-button state after dragging the titlebar.
+                    if (NSEvent.pressedMouseButtons & 1) == 0,
+                       let fv = self.flutterVC?.view,
+                       let upEv = NSEvent.mouseEvent(
+                           with: .leftMouseUp,
+                           location: self.mouseLocationOutsideOfEventStream,
+                           modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime,
+                           windowNumber: self.windowNumber,
+                           context: nil,
+                           eventNumber: ev.eventNumber,
+                           clickCount: 1,
+                           pressure: 0.0
+                       ) {
+                        fv.mouseUp(with: upEv)
+                    }
                 }
+            }
+            result(nil)
+
+        case "toggleZoom":
+            if !self.styleMask.contains(.fullScreen) {
+                self.zoom(nil)
             }
             result(nil)
 
