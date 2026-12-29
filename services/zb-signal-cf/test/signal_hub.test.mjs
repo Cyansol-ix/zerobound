@@ -127,6 +127,8 @@ test('admin portal endpoints enforce strict auth, CSRF, nonce CSP, encoded GeoIP
     'x-zb-cf-country',
     'fwdHeaders.delete(h)',
     'ensureColumn',
+    'meta.geo === undefined',
+    "ws.close(1012, 'geo_refresh')",
   ]) {
     assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
   }

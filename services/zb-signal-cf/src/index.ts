@@ -1292,6 +1292,26 @@ export class SignalHub implements DurableObject {
     if (!token) return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
     const claims = await verifyAuthToken(token, this.getAuthSecretHex());
     if (!claims) return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    const geo = extractGeoFromRequestHeaders(request);
+    if (geo.country || geo.region || geo.city || geo.isp) {
+      this.sql.exec(
+        `UPDATE accounts SET
+           country = CASE WHEN ? != '' THEN ? ELSE country END,
+           region = CASE WHEN ? != '' THEN ? ELSE region END,
+           city = CASE WHEN ? != '' THEN ? ELSE city END,
+           isp = CASE WHEN ? != '' THEN ? ELSE isp END
+         WHERE account_id = ?`,
+        geo.country,
+        geo.country,
+        geo.region,
+        geo.region,
+        geo.city,
+        geo.city,
+        geo.isp,
+        geo.isp,
+        claims.sub,
+      );
+    }
     return jsonResponse({
       ok: true,
       accountId: claims.sub,
@@ -1439,8 +1459,19 @@ export class SignalHub implements DurableObject {
     const nowMs = Date.now();
     const onlineSockets = this.getOnlineDeviceSockets();
     const liveByDeviceId = new Map<string, DeviceSessionMeta>();
-    for (const { meta } of onlineSockets) {
+    for (const { ws, meta } of onlineSockets) {
       liveByDeviceId.set(meta.deviceId, meta);
+      // Pre-upgrade hibernated WebSockets opened before GeoIP header injection lack `meta.geo`
+      // altogether (`undefined`). Trigger a single graceful 1012 Service Restart so clients
+      // auto-reconnect (~2s) through Cloudflare Edge and populate GeoIP. New sockets always
+      // carry an object `meta.geo` (even if empty), so this never loops.
+      if (meta.geo === undefined) {
+        try {
+          ws.close(1012, 'geo_refresh');
+        } catch {
+          // Ignore already closing socket
+        }
+      }
     }
 
     const accountRows = this.sql
@@ -1606,6 +1637,7 @@ export class SignalHub implements DurableObject {
       );
       const onlineDeviceCount = devs.filter((d) => d.online).length;
       const latestDev = devs[0];
+      const geoDev = devs.find((d) => d.country || d.region || d.city || d.isp);
       const lastActiveMs = Math.max(a.last_login_ms, a.created_at_ms, latestDev?.lastSeenMs ?? 0);
       return {
         accountId: a.account_id,
@@ -1614,10 +1646,10 @@ export class SignalHub implements DurableObject {
         lastLoginMs: a.last_login_ms,
         lastActiveMs,
         online: onlineDeviceCount > 0,
-        country: latestDev?.country || a.country,
-        region: latestDev?.region || a.region,
-        city: latestDev?.city || a.city,
-        isp: latestDev?.isp || a.isp,
+        country: geoDev?.country || a.country,
+        region: geoDev?.region || a.region,
+        city: geoDev?.city || a.city,
+        isp: geoDev?.isp || a.isp,
         deviceCount: devs.length,
         onlineDeviceCount,
         devices: devs,
@@ -1978,6 +2010,15 @@ export class SignalHub implements DurableObject {
               serverUnixMs: Date.now(),
             }),
           );
+        }
+        // Gracefully recycle pre-upgrade hibernated sockets that lack `meta.geo` so they
+        // reconnect through Cloudflare Edge once and capture GeoIP without waiting for a reboot.
+        if (meta && meta.deviceId && meta.geo === undefined) {
+          try {
+            ws.close(1012, 'geo_refresh');
+          } catch {
+            // Ignore already closing socket
+          }
         }
         return;
       }
