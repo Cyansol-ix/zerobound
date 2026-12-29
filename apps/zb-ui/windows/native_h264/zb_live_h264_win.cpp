@@ -441,37 +441,108 @@ struct H264SpsVuiPatcher {
             return std::vector<uint8_t>(raw, raw + len);
         }
 
-        // 3. Copy pre-VUI bits verbatim and append exact BT.709 Studio + LEFT chroma + 0-reorder VUI
-        BitWriter w;
-        w.bits.reserve(vui_bit_pos + 160);
-        for (size_t b = 0; b < vui_bit_pos; ++b) {
-            w.AppendBit(static_cast<uint8_t>((rbsp[b >> 3] >> (7 - (b & 7u))) & 1u));
+        // Locate original RBSP trailing stop-one-bit so existing timing/HRD/bitstream_restriction
+        // VUI fields (referenced by NVENC/QSV/AMF SEI NALUs) can be preserved bit-for-bit verbatim.
+        size_t stop_bit_pos = rbsp.size() * 8;
+        while (stop_bit_pos > vui_bit_pos) {
+            --stop_bit_pos;
+            if (((rbsp[stop_bit_pos >> 3] >> (7 - (stop_bit_pos & 7u))) & 1u) != 0) {
+                break;
+            }
         }
-        w.AppendBit(1);            // vui_parameters_present_flag = 1
-        w.AppendBit(0);            // aspect_ratio_info_present_flag = 0
-        w.AppendBit(0);            // overscan_info_present_flag = 0
-        w.AppendBit(1);            // video_signal_type_present_flag = 1
-        w.AppendBits(5, 3);        // video_format = 5 (Unspecified)
-        w.AppendBit(0);            // video_full_range_flag = 0 (Studio 16..235)
-        w.AppendBit(1);            // colour_description_present_flag = 1
-        w.AppendBits(1, 8);        // colour_primaries = 1 (BT.709)
-        w.AppendBits(1, 8);        // transfer_characteristics = 1 (BT.709)
-        w.AppendBits(1, 8);        // matrix_coefficients = 1 (BT.709)
-        w.AppendBit(1);            // chroma_loc_info_present_flag = 1
-        w.AppendUE(0);             // chroma_sample_loc_type_top_field = 0 (H.264 LEFT)
-        w.AppendUE(0);             // chroma_sample_loc_type_bottom_field = 0 (H.264 LEFT)
-        w.AppendBit(0);            // timing_info_present_flag = 0
-        w.AppendBit(0);            // nal_hrd_parameters_present_flag = 0
-        w.AppendBit(0);            // vcl_hrd_parameters_present_flag = 0
-        w.AppendBit(0);            // pic_struct_present_flag = 0
-        w.AppendBit(1);            // bitstream_restriction_flag = 1
-        w.AppendBit(1);            // motion_vectors_over_pic_boundaries_flag = 1
-        w.AppendUE(0);             // max_bytes_per_pic_denom = 0
-        w.AppendUE(0);             // max_bits_per_mb_denom = 0
-        w.AppendUE(16);            // log2_max_mv_length_horizontal = 16
-        w.AppendUE(16);            // log2_max_mv_length_vertical = 16
-        w.AppendUE(0);             // max_num_reorder_frames = 0 (zero reorder delay)
-        w.AppendUE(std::max<uint32_t>(1u, max_num_ref_frames));
+        if (stop_bit_pos <= vui_bit_pos) {
+            return std::vector<uint8_t>(raw, raw + len);
+        }
+
+        auto append_rbsp_range = [&](BitWriter& w, size_t start_bit, size_t end_bit) {
+            for (size_t b = start_bit; b < end_bit; ++b) {
+                w.AppendBit(static_cast<uint8_t>((rbsp[b >> 3] >> (7 - (b & 7u))) & 1u));
+            }
+        };
+
+        // 3. Copy pre-VUI bits verbatim and inject BT.709 Studio + H.264 LEFT chroma siting
+        // while preserving all encoder-generated aspect_ratio, timing_info, HRD, pic_struct,
+        // and bitstream_restriction bits verbatim (100% H.264 Annex-E spec-compliant!).
+        BitWriter w;
+        w.bits.reserve(stop_bit_pos + 128);
+        append_rbsp_range(w, 0, vui_bit_pos);
+        w.AppendBit(1);  // vui_parameters_present_flag = 1
+
+        const uint32_t orig_vui_present = r.ReadBits(1);
+        if (orig_vui_present == 0) {
+            w.AppendBit(0);            // aspect_ratio_info_present_flag = 0
+            w.AppendBit(0);            // overscan_info_present_flag = 0
+            w.AppendBit(1);            // video_signal_type_present_flag = 1
+            w.AppendBits(5, 3);        // video_format = 5 (Unspecified)
+            w.AppendBit(0);            // video_full_range_flag = 0 (Studio 16..235)
+            w.AppendBit(1);            // colour_description_present_flag = 1
+            w.AppendBits(1, 8);        // colour_primaries = 1 (BT.709)
+            w.AppendBits(1, 8);        // transfer_characteristics = 1 (BT.709)
+            w.AppendBits(1, 8);        // matrix_coefficients = 1 (BT.709)
+            w.AppendBit(1);            // chroma_loc_info_present_flag = 1
+            w.AppendUE(0);             // chroma_sample_loc_type_top_field = 0 (H.264 LEFT)
+            w.AppendUE(0);             // chroma_sample_loc_type_bottom_field = 0 (H.264 LEFT)
+            w.AppendBit(0);            // timing_info_present_flag = 0
+            w.AppendBit(0);            // nal_hrd_parameters_present_flag = 0
+            w.AppendBit(0);            // vcl_hrd_parameters_present_flag = 0
+            w.AppendBit(0);            // pic_struct_present_flag = 0
+            w.AppendBit(0);            // bitstream_restriction_flag = 0
+        } else {
+            // Preserve aspect_ratio_info
+            const size_t ar_start = r.bit_off;
+            if (r.ReadBits(1) == 1) {
+                const uint32_t ar_idc = r.ReadBits(8);
+                if (ar_idc == 255u) {
+                    (void)r.ReadBits(16);
+                    (void)r.ReadBits(16);
+                }
+            }
+            const size_t ar_end = r.bit_off;
+
+            // Preserve overscan_info
+            const size_t ov_start = r.bit_off;
+            if (r.ReadBits(1) == 1) {
+                (void)r.ReadBits(1);
+            }
+            const size_t ov_end = r.bit_off;
+
+            // Replace video_signal_type with exact BT.709 Studio
+            if (r.ReadBits(1) == 1) {
+                (void)r.ReadBits(3);  // video_format
+                (void)r.ReadBits(1);  // video_full_range_flag
+                if (r.ReadBits(1) == 1) {
+                    (void)r.ReadBits(8);
+                    (void)r.ReadBits(8);
+                    (void)r.ReadBits(8);
+                }
+            }
+
+            // Replace chroma_loc_info with exact H.264 LEFT (0, 0)
+            if (r.ReadBits(1) == 1) {
+                (void)r.ReadUE();
+                (void)r.ReadUE();
+            }
+
+            const size_t tail_start = r.bit_off;
+            if (r.overflow || tail_start > stop_bit_pos) {
+                return std::vector<uint8_t>(raw, raw + len);
+            }
+
+            append_rbsp_range(w, ar_start, ar_end);
+            append_rbsp_range(w, ov_start, ov_end);
+            w.AppendBit(1);            // video_signal_type_present_flag = 1
+            w.AppendBits(5, 3);        // video_format = 5 (Unspecified)
+            w.AppendBit(0);            // video_full_range_flag = 0 (Studio 16..235)
+            w.AppendBit(1);            // colour_description_present_flag = 1
+            w.AppendBits(1, 8);        // colour_primaries = 1 (BT.709)
+            w.AppendBits(1, 8);        // transfer_characteristics = 1 (BT.709)
+            w.AppendBits(1, 8);        // matrix_coefficients = 1 (BT.709)
+            w.AppendBit(1);            // chroma_loc_info_present_flag = 1
+            w.AppendUE(0);             // chroma_sample_loc_type_top_field = 0 (H.264 LEFT)
+            w.AppendUE(0);             // chroma_sample_loc_type_bottom_field = 0 (H.264 LEFT)
+            append_rbsp_range(w, tail_start, stop_bit_pos);
+        }
+        (void)max_num_ref_frames;
 
         const std::vector<uint8_t> new_rbsp = w.FinishRbsp();
         std::vector<uint8_t> escaped;
@@ -534,6 +605,7 @@ struct H264SpsVuiPatcher {
 // low-pass kernel while preserving 1:1 full-resolution luma sharpness.
 // ============================================================================
 struct ZbGpuClearTextNv12Shader {
+    static constexpr int kRingSize = 4;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps_y;
     ComPtr<ID3D11PixelShader> ps_uv;
@@ -541,8 +613,8 @@ struct ZbGpuClearTextNv12Shader {
     ComPtr<ID3D11SamplerState> lin_samp;
     ComPtr<ID3D11RasterizerState> rast;
     ComPtr<ID3D11ShaderResourceView> src_srv;
-    ComPtr<ID3D11RenderTargetView> y_rtv;
-    ComPtr<ID3D11RenderTargetView> uv_rtv;
+    ComPtr<ID3D11RenderTargetView> y_rtv[kRingSize];
+    ComPtr<ID3D11RenderTargetView> uv_rtv[kRingSize];
     uint32_t src_w = 0;
     uint32_t src_h = 0;
     uint32_t enc_w = 0;
@@ -572,13 +644,21 @@ struct ZbGpuClearTextNv12Shader {
     bool Init(
         ID3D11Device* device,
         ID3D11Texture2D* bgra_tex,
-        ID3D11Texture2D* nv12_tex,
+        const ComPtr<ID3D11Texture2D> (&nv12_ring)[kRingSize],
         uint32_t sw,
         uint32_t sh,
         uint32_t ew,
         uint32_t eh) {
         ready = false;
-        if (!device || !bgra_tex || !nv12_tex || sw < 16 || sh < 16 || ew < 16 || eh < 16) return false;
+        if (!device || !bgra_tex || sw < 16 || sh < 16 || ew < 16 || eh < 16) return false;
+        UINT fmt_sup = 0;
+        if (FAILED(device->CheckFormatSupport(DXGI_FORMAT_NV12, &fmt_sup)) ||
+            (fmt_sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET) == 0) {
+            return false;
+        }
+        for (int i = 0; i < kRingSize; ++i) {
+            if (!nv12_ring[i]) return false;
+        }
 
         static constexpr const char* kHlsl = R"(
 Texture2D<float4> srcTex : register(t0);
@@ -666,17 +746,19 @@ float2 PS_UV(VSOut inp) : SV_Target {
         srvd.Texture2D.MipLevels = 1;
         if (FAILED(device->CreateShaderResourceView(bgra_tex, &srvd, &src_srv))) return false;
 
-        D3D11_RENDER_TARGET_VIEW_DESC y_rtvd{};
-        y_rtvd.Format = DXGI_FORMAT_R8_UNORM;
-        y_rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        y_rtvd.Texture2D.MipSlice = 0;
-        if (FAILED(device->CreateRenderTargetView(nv12_tex, &y_rtvd, &y_rtv))) return false;
+        for (int i = 0; i < kRingSize; ++i) {
+            D3D11_RENDER_TARGET_VIEW_DESC y_rtvd{};
+            y_rtvd.Format = DXGI_FORMAT_R8_UNORM;
+            y_rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            y_rtvd.Texture2D.MipSlice = 0;
+            if (FAILED(device->CreateRenderTargetView(nv12_ring[i].Get(), &y_rtvd, &y_rtv[i]))) return false;
 
-        D3D11_RENDER_TARGET_VIEW_DESC uv_rtvd{};
-        uv_rtvd.Format = DXGI_FORMAT_R8G8_UNORM;
-        uv_rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        uv_rtvd.Texture2D.MipSlice = 0;
-        if (FAILED(device->CreateRenderTargetView(nv12_tex, &uv_rtvd, &uv_rtv))) return false;
+            D3D11_RENDER_TARGET_VIEW_DESC uv_rtvd{};
+            uv_rtvd.Format = DXGI_FORMAT_R8G8_UNORM;
+            uv_rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            uv_rtvd.Texture2D.MipSlice = 0;
+            if (FAILED(device->CreateRenderTargetView(nv12_ring[i].Get(), &uv_rtvd, &uv_rtv[i]))) return false;
+        }
 
         float dim_init[4] = {
             static_cast<float>(sw), static_cast<float>(sh),
@@ -712,8 +794,8 @@ float2 PS_UV(VSOut inp) : SV_Target {
         return true;
     }
 
-    bool Run(ID3D11DeviceContext* ctx) const {
-        if (!ready || !ctx) return false;
+    bool Run(ID3D11DeviceContext* ctx, int slot) const {
+        if (!ready || !ctx || slot < 0 || slot >= kRingSize) return false;
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->RSSetState(rast.Get());
@@ -730,7 +812,7 @@ float2 PS_UV(VSOut inp) : SV_Target {
 
         // Pass 1: Full-resolution 1:1 BT.709 Studio Y plane
         D3D11_VIEWPORT vp_y{0.0f, 0.0f, static_cast<float>(enc_w), static_cast<float>(enc_h), 0.0f, 1.0f};
-        ID3D11RenderTargetView* rtv_y[1] = {y_rtv.Get()};
+        ID3D11RenderTargetView* rtv_y[1] = {y_rtv[slot].Get()};
         ctx->RSSetViewports(1, &vp_y);
         ctx->OMSetRenderTargets(1, rtv_y, nullptr);
         ctx->PSSetShader(ps_y.Get(), nullptr, 0);
@@ -738,17 +820,19 @@ float2 PS_UV(VSOut inp) : SV_Target {
 
         // Pass 2: H.264 LEFT-sited [0.25, 0.50, 0.25] x [0.50, 0.50] ClearType-safe UV plane
         D3D11_VIEWPORT vp_uv{0.0f, 0.0f, static_cast<float>(enc_w / 2), static_cast<float>(enc_h / 2), 0.0f, 1.0f};
-        ID3D11RenderTargetView* rtv_uv[1] = {uv_rtv.Get()};
+        ID3D11RenderTargetView* rtv_uv[1] = {uv_rtv[slot].Get()};
         ctx->RSSetViewports(1, &vp_uv);
         ctx->OMSetRenderTargets(1, rtv_uv, nullptr);
         ctx->PSSetShader(ps_uv.Get(), nullptr, 0);
         ctx->Draw(3, 0);
 
-        // Unbind RTV and SRV cleanly so MF HW encoder sees zero D3D11 resource hazards
+        // Unbind RTV/SRV and flush 3D command buffer BEFORE submitting this NV12 slot to the
+        // async hardware Video Encode engine (eliminates 3D-vs-Video engine flickering race!).
         ID3D11RenderTargetView* null_rtv[1] = {nullptr};
         ID3D11ShaderResourceView* null_srv[1] = {nullptr};
         ctx->OMSetRenderTargets(1, null_rtv, nullptr);
         ctx->PSSetShaderResources(0, 1, null_srv);
+        ctx->Flush();
         return true;
     }
 };
@@ -1768,10 +1852,12 @@ struct ZbWinH264Enc {
     ComPtr<ID3D11VideoContext> video_ctx;
     ComPtr<ID3D11VideoProcessorEnumerator> vp_enum;
     ComPtr<ID3D11VideoProcessor> vp;
+    static constexpr int kNv12RingSize = ZbGpuClearTextNv12Shader::kRingSize;
     ComPtr<ID3D11Texture2D> bgra_copy;
-    ComPtr<ID3D11Texture2D> nv12_tex;
+    ComPtr<ID3D11Texture2D> nv12_tex[kNv12RingSize];
     ComPtr<ID3D11Texture2D> nv12_staging;
-    ComPtr<ID3D11VideoProcessorOutputView> vp_out_view;
+    ComPtr<ID3D11VideoProcessorOutputView> vp_out_view[kNv12RingSize];
+    int nv12_slot = 0;
     ZbGpuClearTextNv12Shader clear_text_shader;
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT reset_token = 0;
@@ -1907,19 +1993,21 @@ struct ZbWinH264Enc {
         nv12_desc.SampleDesc.Count = 1;
         nv12_desc.Usage = D3D11_USAGE_DEFAULT;
         nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(device->CreateTexture2D(&nv12_desc, nullptr, &nv12_tex))) return false;
-
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov_desc{};
         ov_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         ov_desc.Texture2D.MipSlice = 0;
-        if (FAILED(video_dev->CreateVideoProcessorOutputView(
-                nv12_tex.Get(), vp_enum.Get(), &ov_desc, &vp_out_view))) {
-            return false;
+        for (int i = 0; i < kNv12RingSize; ++i) {
+            if (FAILED(device->CreateTexture2D(&nv12_desc, nullptr, &nv12_tex[i]))) return false;
+            if (FAILED(video_dev->CreateVideoProcessorOutputView(
+                    nv12_tex[i].Get(), vp_enum.Get(), &ov_desc, &vp_out_view[i]))) {
+                return false;
+            }
         }
+        nv12_slot = 0;
 
-        // Prefer our exact GPU HLSL ClearType-safe BT.709 Studio shader directly into nv12_tex
-        // (zero CPU readback, exact H.264 LEFT chroma siting); falls back cleanly to VideoProcessor.
-        clear_text_shader.Init(device.Get(), bgra_copy.Get(), nv12_tex.Get(), src_w, src_h, enc_w, enc_h);
+        // Prefer our exact GPU HLSL ClearType-safe BT.709 Studio shader directly into the 4-slot
+        // nv12_tex ring (zero CPU readback, zero async HW encoder overwrite race).
+        clear_text_shader.Init(device.Get(), bgra_copy.Get(), nv12_tex, src_w, src_h, enc_w, enc_h);
 
         D3D11_TEXTURE2D_DESC stg_desc = nv12_desc;
         stg_desc.Usage = D3D11_USAGE_STAGING;
@@ -2212,8 +2300,8 @@ struct ZbWinH264Enc {
         return false;
     }
 
-    bool ConvertBgraToNv12OnGpu() {
-        if (clear_text_shader.ready && clear_text_shader.Run(ctx.Get())) {
+    bool ConvertBgraToNv12OnGpu(int slot) {
+        if (clear_text_shader.ready && clear_text_shader.Run(ctx.Get(), slot)) {
             return true;
         }
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
@@ -2256,10 +2344,10 @@ struct ZbWinH264Enc {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
-        return SUCCEEDED(video_ctx->VideoProcessorBlt(vp.Get(), vp_out_view.Get(), 0, 1, &stream));
+        return SUCCEEDED(video_ctx->VideoProcessorBlt(vp.Get(), vp_out_view[slot].Get(), 0, 1, &stream));
     }
 
-    ComPtr<IMFSample> BuildInputSample() {
+    ComPtr<IMFSample> BuildInputSample(int slot) {
         ComPtr<IMFSample> sample;
         if (FAILED(MFCreateSample(&sample))) return nullptr;
         const int64_t dur = 10000000LL / std::max<uint32_t>(15, fps);
@@ -2270,7 +2358,7 @@ struct ZbWinH264Enc {
         if (is_async_hw && use_dxgi_input && dxgi_mgr) {
             ComPtr<IMFMediaBuffer> dxgi_buf;
             if (SUCCEEDED(MFCreateDXGISurfaceBuffer(
-                    __uuidof(ID3D11Texture2D), nv12_tex.Get(), 0, FALSE, &dxgi_buf))) {
+                    __uuidof(ID3D11Texture2D), nv12_tex[slot].Get(), 0, FALSE, &dxgi_buf))) {
                 ComPtr<IMF2DBuffer> buf2d;
                 if (SUCCEEDED(dxgi_buf.As(&buf2d))) {
                     DWORD len = 0;
@@ -2282,7 +2370,7 @@ struct ZbWinH264Enc {
             }
         }
 
-        ctx->CopyResource(nv12_staging.Get(), nv12_tex.Get());
+        ctx->CopyResource(nv12_staging.Get(), nv12_tex[slot].Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(nv12_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return nullptr;
 
@@ -2493,7 +2581,9 @@ struct ZbWinH264Enc {
         }
 
         if (!has_captured_frame) return 0;
-        if (!ConvertBgraToNv12OnGpu()) return -1;
+        const int slot = nv12_slot;
+        nv12_slot = (nv12_slot + 1) % kNv12RingSize;
+        if (!ConvertBgraToNv12OnGpu(slot)) return -1;
 
         if (deferred_force_idr) {
             deferred_force_idr = false;
@@ -2505,7 +2595,7 @@ struct ZbWinH264Enc {
             }
         }
 
-        ComPtr<IMFSample> in_sample = BuildInputSample();
+        ComPtr<IMFSample> in_sample = BuildInputSample(slot);
         if (!in_sample) return 0;
 
         if (is_async_hw && event_gen) {

@@ -2560,6 +2560,7 @@ private final class ZBMacLiveClient {
         // eliminating 2-8ms AppKit main-thread RunLoop scheduling jitter per frame!
         if self.displayLayer.status == .failed {
             self.displayLayer.flush()
+            self.sendInput(kind: 7, a: 0, b: 0) // Request immediate IDR recovery
         }
         self.displayLayer.enqueue(sample)
     }

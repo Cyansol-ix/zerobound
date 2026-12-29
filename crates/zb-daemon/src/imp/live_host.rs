@@ -464,26 +464,31 @@ async fn handle_live_client(
                         let want_mic = b != 0;
                         cfg_audio.store(want_audio, std::sync::atomic::Ordering::Release);
                         cfg_mic.store(want_mic, std::sync::atomic::Ordering::Release);
-                        let route = platform::mic_route_info();
-                        let status_json = format!(
-                            "{{\"audioSupported\":{},\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
-                            platform::audio_supported(),
-                            route.0,
-                            route.1.replace('\\', "\\\\").replace('"', "\\\"")
-                        );
-                        let mut status_pkt = Vec::with_capacity(8 + status_json.len());
-                        status_pkt.extend_from_slice(&[
-                            AUDIO_FLAG_STATUS_JSON,
-                            0,
-                            48,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ]);
-                        status_pkt.extend_from_slice(status_json.as_bytes());
-                        let _ = audio_status_tx.try_send(status_pkt);
+                        let status_tx = audio_status_tx.clone();
+                        // Offload COM/CoreAudio route probe off real-time input_task so mouse
+                        // and keyboard input NEVER stalls during audio negotiation.
+                        tokio::task::spawn_blocking(move || {
+                            let route = platform::mic_route_info();
+                            let status_json = format!(
+                                "{{\"audioSupported\":{},\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                                platform::audio_supported(),
+                                route.0,
+                                route.1.replace('\\', "\\\\").replace('"', "\\\"")
+                            );
+                            let mut status_pkt = Vec::with_capacity(8 + status_json.len());
+                            status_pkt.extend_from_slice(&[
+                                AUDIO_FLAG_STATUS_JSON,
+                                0,
+                                48,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ]);
+                            status_pkt.extend_from_slice(status_json.as_bytes());
+                            let _ = status_tx.try_send(status_pkt);
+                        });
                     } else {
                         let (cur_w, cur_h) = platform::screen_dimensions();
                         platform::inject_input(kind, a, b, cur_w, cur_h);
@@ -2091,10 +2096,18 @@ mod platform {
         u: InputUnion,
     }
 
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
+        fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        fn SetCursorPos(x: i32, y: i32) -> i32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
@@ -2385,8 +2398,8 @@ mod platform {
 
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
         use std::sync::atomic::{AtomicI32, Ordering};
-        static LAST_PX: AtomicI32 = AtomicI32::new(i32::MIN);
-        static LAST_PY: AtomicI32 = AtomicI32::new(i32::MIN);
+        static LAST_TARGET_X: AtomicI32 = AtomicI32::new(i32::MIN);
+        static LAST_TARGET_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
         let origin_x = CAP_ORIGIN_X.load(Ordering::Relaxed);
         let origin_y = CAP_ORIGIN_Y.load(Ordering::Relaxed);
@@ -2419,6 +2432,78 @@ mod platform {
         const SM_CXVIRTUALSCREEN: i32 = 78;
         const SM_CYVIRTUALSCREEN: i32 = 79;
 
+        let move_cursor_reliable = |px: i32, py: i32, abs_dx: i32, abs_dy: i32, vx: i32, vy: i32, vw: i32, vh: i32| {
+            // Check actual OS cursor first so we never drop moves after a failed SendInput or
+            // local mouse movement, while deduplicating true no-op moves cleanly.
+            let mut cur = WinPoint { x: i32::MIN, y: i32::MIN };
+            // SAFETY: `cur` is a valid stack-allocated `POINT`.
+            let have_cur = unsafe { GetCursorPos(&mut cur) != 0 };
+            if have_cur && cur.x == px && cur.y == py {
+                return;
+            }
+            // Primary path: genuine kernel RIT hardware motion (`SendInput` + `VIRTUALDESK`) so
+            // Windows cascading submenus, hover flyouts (`TrackMouseEvent`), and WinUI 3 menus work.
+            let mv_vd = WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: std::mem::ManuallyDrop::new(MouseInput {
+                        dx: abs_dx,
+                        dy: abs_dy,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dw_extra_info: 0,
+                    }),
+                },
+            };
+            // SAFETY: `mv_vd` is a properly initialized Win32 `INPUT` struct.
+            let sent = unsafe { SendInput(1, &mv_vd, std::mem::size_of::<WinInput>() as i32) };
+            let mut after = WinPoint { x: i32::MIN, y: i32::MIN };
+            // SAFETY: `after` is a valid stack-allocated `POINT`.
+            let got_after = unsafe { GetCursorPos(&mut after) != 0 };
+            let landed = sent > 0
+                && got_after
+                && (after.x - px).abs() <= 4
+                && (after.y - py).abs() <= 4;
+            if landed {
+                return;
+            }
+            // Secondary path: single-monitor `SendInput` without `VIRTUALDESK` (handles some
+            // headless/virtual display drivers that ignore VIRTUALDESK).
+            if vx == 0 && vy == 0 && vw == eff_w as i32 && vh == eff_h as i32 {
+                let mv_pri = WinInput {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: std::mem::ManuallyDrop::new(MouseInput {
+                            dx: abs_dx,
+                            dy: abs_dy,
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                            time: 0,
+                            dw_extra_info: 0,
+                        }),
+                    },
+                };
+                // SAFETY: `mv_pri` is a properly initialized Win32 `INPUT` struct.
+                let sent2 = unsafe { SendInput(1, &mv_pri, std::mem::size_of::<WinInput>() as i32) };
+                // SAFETY: `after` is a valid stack-allocated `POINT`.
+                let got_after2 = unsafe { GetCursorPos(&mut after) != 0 };
+                if sent2 > 0
+                    && got_after2
+                    && (after.x - px).abs() <= 4
+                    && (after.y - py).abs() <= 4
+                {
+                    return;
+                }
+            }
+            // Last-resort fallback (e.g. UIPI / driver filter): `SetCursorPos` ensures cursor
+            // NEVER freezes completely.
+            // SAFETY: Standard Win32 cursor positioning API.
+            unsafe {
+                let _ = SetCursorPos(px, py);
+            }
+        };
+
         let inp = match kind {
             INPUT_MOUSE_ABS => {
                 // SAFETY: Pure read-only Win32 virtual desktop bounds queries.
@@ -2433,32 +2518,41 @@ mod platform {
                 let (px, py, abs_dx, abs_dy) = map_win_abs_to_virtual_desk_pure(
                     a, b, origin_x, origin_y, eff_w, eff_h, vx, vy, vw, vh,
                 );
-                let prev_x = LAST_PX.swap(px, Ordering::Relaxed);
-                let prev_y = LAST_PY.swap(py, Ordering::Relaxed);
-                if prev_x == px && prev_y == py {
-                    return;
-                }
-                // Deliver genuine kernel RIT hardware mouse movement via `SendInput` across the
-                // full virtual desktop (`MOUSEEVENTF_VIRTUALDESK`) so Windows cascading submenus,
-                // hover flyouts (`TrackMouseEvent`), WinUI 3 menus, and multi-monitor/Super Screen
-                // targets work identically to a physical USB mouse (never teleport with SetCursorPos!).
-                WinInput {
-                    r#type: INPUT_MOUSE,
-                    u: InputUnion {
-                        mi: std::mem::ManuallyDrop::new(MouseInput {
-                            dx: abs_dx,
-                            dy: abs_dy,
-                            mouse_data: 0,
-                            dw_flags: MOUSEEVENTF_MOVE
-                                | MOUSEEVENTF_ABSOLUTE
-                                | MOUSEEVENTF_VIRTUALDESK,
-                            time: 0,
-                            dw_extra_info: 0,
-                        }),
-                    },
-                }
+                LAST_TARGET_X.store(px, Ordering::Relaxed);
+                LAST_TARGET_Y.store(py, Ordering::Relaxed);
+                move_cursor_reliable(px, py, abs_dx, abs_dy, vx, vy, vw, vh);
+                return;
             }
             INPUT_MOUSE_BTN => {
+                // Only nudge cursor before clicking if actual OS cursor drifted > 2px away from
+                // the last target pixel; otherwise emit a pure button event so fragile cascading
+                // submenus NEVER receive a spurious WM_MOUSEMOVE on click!
+                let tx = LAST_TARGET_X.load(Ordering::Relaxed);
+                let ty = LAST_TARGET_Y.load(Ordering::Relaxed);
+                if tx != i32::MIN && ty != i32::MIN {
+                    let mut cur = WinPoint { x: i32::MIN, y: i32::MIN };
+                    // SAFETY: `cur` is a valid stack-allocated `POINT`.
+                    if unsafe { GetCursorPos(&mut cur) != 0 }
+                        && ((cur.x - tx).abs() > 2 || (cur.y - ty).abs() > 2)
+                    {
+                        // SAFETY: Pure read-only Win32 virtual desktop bounds queries.
+                        let (vx, vy, vw, vh) = unsafe {
+                            (
+                                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(eff_w as i32),
+                                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(eff_h as i32),
+                            )
+                        };
+                        let vwidth = vw.max(1) as i64;
+                        let vheight = vh.max(1) as i64;
+                        let rel_x = (tx as i64 - vx as i64).clamp(0, vwidth - 1);
+                        let rel_y = (ty as i64 - vy as i64).clamp(0, vheight - 1);
+                        let abs_dx = ((rel_x * 65536 + 32767) / vwidth).clamp(0, 65535) as i32;
+                        let abs_dy = ((rel_y * 65536 + 32767) / vheight).clamp(0, 65535) as i32;
+                        move_cursor_reliable(tx, ty, abs_dx, abs_dy, vx, vy, vw, vh);
+                    }
+                }
                 let pressed = b != 0;
                 // HudMouseButton: 0 = left, 1 = right, 2 = middle
                 let btn_flag = match a {
@@ -2466,9 +2560,6 @@ mod platform {
                     1 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
                     _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
                 };
-                // Emit a pure button event without re-warping the cursor (client already sends the
-                // exact target coordinate immediately before button down/up), preventing spurious
-                // WM_MOUSEMOVE events that dismiss fragile cascading submenus on click!
                 WinInput {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
