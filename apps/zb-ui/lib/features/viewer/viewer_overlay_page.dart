@@ -378,6 +378,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ctrl.releaseAllKeys();
       case 403:
         ctrl.pullRemoteSelectedFiles();
+      case 404:
+        ctrl.setViewOnlyMode(!ctrl.viewOnlyMode);
       case 600:
         unawaited(ctrl.disconnect().then((_) => widget.onDisconnected()));
       default:
@@ -481,11 +483,13 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   void _handleBackgroundPointerHover(PointerHoverEvent ev, Size viewport) {
+    if (widget.controller.viewOnlyMode) return;
     final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
     widget.controller.sendMouseAbs(nx, ny);
   }
 
   void _handleBackgroundPointerSignal(PointerSignalEvent ev) {
+    if (widget.controller.viewOnlyMode) return;
     if (ev is PointerScrollEvent) {
       final dy = (-ev.scrollDelta.dy / 40.0).round();
       final dx = (ev.scrollDelta.dx / 40.0).round();
@@ -496,6 +500,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent ev) {
+    if (widget.controller.viewOnlyMode) return KeyEventResult.ignored;
     final hid = ev.physicalKey.usbHidUsage & 0xFF;
     if (hid == 0) return KeyEventResult.ignored;
     if (ev is KeyDownEvent || ev is KeyRepeatEvent) {
@@ -513,6 +518,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     if (_toolbarExpanded) {
       _setControlCenterState(expanded: false, submenu: null);
     }
+    if (widget.controller.viewOnlyMode) return;
     _activePointers[ev.pointer] = ev.localPosition;
     final btn = _mouseButtonFromMask(ev.buttons);
     _pointerButtons[ev.pointer] = btn;
@@ -527,6 +533,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   void _handleBackgroundPointerMove(PointerMoveEvent ev, Size viewport) {
+    if (widget.controller.viewOnlyMode) return;
     final prev = _activePointers[ev.pointer] ?? ev.localPosition;
     _activePointers[ev.pointer] = ev.localPosition;
 
@@ -544,6 +551,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   }
 
   void _handleBackgroundPointerUp(PointerUpEvent ev, Size viewport) {
+    if (widget.controller.viewOnlyMode) {
+      _activePointers.remove(ev.pointer);
+      _pointerButtons.remove(ev.pointer);
+      _lmbDragDownPos = null;
+      return;
+    }
     _activePointers.remove(ev.pointer);
     final btn = _pointerButtons.remove(ev.pointer) ?? HudMouseButton.left;
     final downPos = btn == HudMouseButton.left ? _lmbDragDownPos : null;
@@ -1027,6 +1040,39 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               ],
             ),
           ),
+          if (ctrl.viewOnlyMode) ...<Widget>[
+            const SizedBox(width: 8),
+            Tooltip(
+              message: '当前为纯观看模式（禁止键鼠操控与拖放），点击恢复操控',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () => ctrl.setViewOnlyMode(false),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFEF3C7),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: const Color(0xFFF59E0B)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(Icons.visibility_outlined, size: 12, color: Color(0xFFB45309)),
+                      SizedBox(width: 4),
+                      Text(
+                        '纯观看',
+                        style: TextStyle(
+                          color: Color(0xFFB45309),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
           const SizedBox(width: 10),
           Icon(
             Icons.signal_cellular_alt_rounded,
@@ -1061,6 +1107,26 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               ),
             ),
           ),
+          Tooltip(
+            message: ctrl.viewOnlyMode ? '退出纯观看模式（恢复操控）' : '开启纯观看模式（禁止误触）',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => ctrl.setViewOnlyMode(!ctrl.viewOnlyMode),
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(
+                  ctrl.viewOnlyMode
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_outlined,
+                  size: 14,
+                  color: ctrl.viewOnlyMode
+                      ? const Color(0xFFD97706)
+                      : const Color(0xFF64748B),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
           Tooltip(
             message: ctrl.autoHideTopBar ? '固定顶部栏' : '自动上移隐藏顶部栏',
             child: InkWell(
@@ -1163,7 +1229,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text(_elapsedLabel),
+            Text('$_elapsedLabel${ctrl.viewOnlyMode ? ' · 纯观看' : ''}'),
             Text(metrics.linkBadge.label),
             Text('${metrics.fps.toStringAsFixed(0)} fps'),
             Text('$bitrateMbps Mbps'),
@@ -1240,6 +1306,17 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 onTap: () => _setControlCenterState(expanded: true, submenu: 'safety'),
               ),
               const Divider(height: 10, color: Color(0xFFC7DCFA)),
+              _buildUuMenuRow(
+                icon: ctrl.viewOnlyMode
+                    ? Icons.visibility_rounded
+                    : Icons.visibility_outlined,
+                label: ctrl.viewOnlyMode ? '纯观看模式 (已开启)' : '纯观看模式',
+                active: ctrl.viewOnlyMode,
+                onTap: () {
+                  ctrl.setViewOnlyMode(!ctrl.viewOnlyMode);
+                  _setControlCenterState(expanded: false, submenu: null);
+                },
+              ),
               _buildUuMenuRow(
                 icon: ctrl.isFullscreen
                     ? Icons.fullscreen_exit_rounded

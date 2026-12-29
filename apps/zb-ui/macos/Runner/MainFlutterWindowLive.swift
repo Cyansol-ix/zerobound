@@ -6,6 +6,7 @@ import CoreMedia
 import FlutterMacOS
 import Foundation
 import ImageIO
+import IOKit.pwr_mgt
 
 /// Root container view that accepts macOS Finder drag-and-drop file URLs transparently
 /// over both the native video layer and Flutter HUD without breaking pointer events.
@@ -132,6 +133,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     private var liveClient: ZBMacLiveClient?
     private var videoChannel: FlutterMethodChannel?
     private var permChannel: FlutterMethodChannel?
+    private var systemChannel: FlutterMethodChannel?
+    private var viewOnlyMode: Bool = false
     private var lastLeftMouseDownEvent: NSEvent?
 
     // Independent per-role window geometry persistence
@@ -164,7 +167,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         )
         self.rootVC = container
         container.rootDragView.canAcceptFileDrop = { [weak self] in
-            self?.liveClient != nil
+            guard let self = self else { return false }
+            return !self.viewOnlyMode && self.liveClient != nil
         }
         container.rootDragView.onFileDropHover = { [weak self] hovering in
             DispatchQueue.main.async {
@@ -206,6 +210,20 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         self.permChannel = permissions
         permissions.setMethodCallHandler { [weak self] call, result in
             self?.handlePermissionsCall(call, result: result)
+        }
+
+        // System integration channel: LaunchAgent autostart, IOPM prevent-sleep, menubar tray & view-only.
+        let system = FlutterMethodChannel(
+            name: "com.zerobound/system",
+            binaryMessenger: controller.engine.binaryMessenger
+        )
+        self.systemChannel = system
+        system.setMethodCallHandler { [weak self] call, result in
+            self?.handleSystemCall(call, result: result)
+        }
+
+        if !self.isViewerWindow {
+            AppDelegate.primaryMainWindow = self
         }
 
         self.delegate = self
@@ -417,6 +435,39 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                 NSWorkspace.shared.open(url)
             }
             result(trusted)
+
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private func handleSystemCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any] ?? [:]
+        switch call.method {
+        case "setAutoStart":
+            let enabled = (args["enabled"] as? Bool) ?? false
+            result(AppDelegate.setAutoStart(enabled))
+
+        case "setPreventSleep":
+            let enabled = (args["enabled"] as? Bool) ?? false
+            AppDelegate.setPreventSleep(enabled)
+            result(true)
+
+        case "configureCloseBehavior":
+            let closeToTray = (args["closeToTray"] as? Bool) ?? true
+            let startHidden = (args["startHidden"] as? Bool) ?? false
+            if !self.isViewerWindow {
+                AppDelegate.configureCloseBehavior(
+                    closeToTray: closeToTray,
+                    startHidden: startHidden,
+                    window: self
+                )
+            }
+            result(true)
+
+        case "setViewOnly":
+            self.viewOnlyMode = (args["enabled"] as? Bool) ?? false
+            result(nil)
 
         default:
             result(FlutterMethodNotImplemented)
@@ -644,6 +695,15 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         videoChannel?.invokeMethod("onWindowBlur", arguments: nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if !isViewerWindow && AppDelegate.closeToTrayEnabled && !AppDelegate.allowQuit {
+            scheduleSaveWindowState(immediate: true)
+            self.orderOut(nil)
+            return false
+        }
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {

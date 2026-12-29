@@ -65,6 +65,97 @@ const MAX_CANDIDATES = 16;
 const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // 30 days
 const STALE_DEVICE_MS = 95_000; // > 2 missed 45s heartbeats + leeway
 const RELAY_ROOM_TTL_MS = 120_000; // unclaimed room expiry
+const REG_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+const REG_RATE_LIMIT_MAX_PER_WINDOW = 5;
+
+const RESERVED_ACCOUNT_NAMES = new Set([
+  'admin',
+  'administrator',
+  'root',
+  'sysadmin',
+  'superadmin',
+  'system',
+  'sys',
+  'support',
+  'security',
+  'staff',
+  'official',
+  'zerobound',
+  'zb',
+  'postmaster',
+  'hostmaster',
+  'webmaster',
+  'abuse',
+  'noreply',
+  'owner',
+  'mod',
+  'moderator',
+  'operator',
+  'service',
+  'help',
+  'helpdesk',
+  'info',
+  'contact',
+  'billing',
+  'finance',
+  'legal',
+  'privacy',
+  'devops',
+  'ops',
+  'api',
+  'bot',
+  'daemon',
+  'guest',
+  'anonymous',
+  'test',
+  'testing',
+  'demo',
+  'null',
+  'undefined',
+  'superuser',
+  'master',
+  'ceo',
+  'cto',
+  'founder',
+  'kefu',
+  'guanliyuan',
+  'guanli',
+  'houtai',
+]);
+
+const RESERVED_ACCOUNT_PREFIXES = [
+  'admin',
+  'root',
+  'sysadmin',
+  'superadmin',
+  'zerobound',
+  'official',
+  'support',
+  'staff',
+  'security',
+  'moderator',
+  'postmaster',
+  'webmaster',
+  'hostmaster',
+  'noreply',
+  'kefu',
+  'guanliyuan',
+];
+
+const BLOCKED_EMAIL_DOMAINS = new Set([
+  'localhost',
+  'local',
+  'invalid',
+  'mailinator.com',
+  'yopmail.com',
+  'guerrillamail.com',
+  '10minutemail.com',
+  'tempmail.com',
+  'sharklasers.com',
+  'trashmail.com',
+]);
+
+const BLOCKED_EMAIL_TLDS = new Set(['local', 'localhost', 'invalid', 'internal', 'lan']);
 
 // ---------------------------------------------------------------------------
 // Pure WebCrypto helpers (exported for local Node unit tests too)
@@ -214,6 +305,101 @@ export function normalizeUsername(raw: string): string | null {
   return trimmed;
 }
 
+export function isReservedAccountLocalPart(localPart: string): boolean {
+  const baseLocal = localPart.toLowerCase().split('+')[0];
+  const baseCompact = baseLocal.replace(/[._-]/g, '');
+  if (!baseCompact) return true;
+  if (RESERVED_ACCOUNT_NAMES.has(baseLocal) || RESERVED_ACCOUNT_NAMES.has(baseCompact)) {
+    return true;
+  }
+  if (baseCompact.endsWith('admin')) {
+    return true;
+  }
+  for (const prefix of RESERVED_ACCOUNT_PREFIXES) {
+    if (baseCompact.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type EmailRegistrationCheck =
+  | { ok: true; email: string }
+  | { ok: false; error: string; message: string };
+
+export function validateRegistrationEmail(raw: string): EmailRegistrationCheck {
+  const email = raw.trim().toLowerCase();
+  if (email.length < 6 || email.length > MAX_USERNAME_LEN) {
+    return {
+      ok: false,
+      error: 'invalid_email',
+      message: '请使用有效的邮箱地址注册（6-64 位，例如 name@qq.com）',
+    };
+  }
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 0 || atIdx !== email.lastIndexOf('@') || atIdx >= email.length - 1) {
+    return {
+      ok: false,
+      error: 'invalid_email',
+      message: '账号注册仅支持标准邮箱格式（例如 name@qq.com）',
+    };
+  }
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx + 1);
+  if (
+    local.length < 2 ||
+    local.length > 48 ||
+    local.includes('..') ||
+    !/^[a-z0-9](?:[a-z0-9._+-]*[a-z0-9])?$/.test(local)
+  ) {
+    return {
+      ok: false,
+      error: 'invalid_email',
+      message: '邮箱前缀格式不正确，请使用字母、数字和常见符号',
+    };
+  }
+  if (
+    domain.length < 4 ||
+    domain.length > 60 ||
+    !domain.includes('.') ||
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(domain)
+  ) {
+    return {
+      ok: false,
+      error: 'invalid_email',
+      message: '邮箱域名格式无效，请检查后重试',
+    };
+  }
+  const tld = domain.slice(domain.lastIndexOf('.') + 1);
+  if (!/^[a-z]{2,16}$/.test(tld) || BLOCKED_EMAIL_TLDS.has(tld) || BLOCKED_EMAIL_DOMAINS.has(domain)) {
+    return {
+      ok: false,
+      error: 'blocked_email_domain',
+      message: '暂不支持临时/本地域名邮箱，请使用常用个人邮箱注册',
+    };
+  }
+  if (isReservedAccountLocalPart(local)) {
+    return {
+      ok: false,
+      error: 'reserved_username',
+      message: '该邮箱前缀属于系统保留或敏感名称（如 admin/root/system 等），请更换其他邮箱',
+    };
+  }
+  return { ok: true, email };
+}
+
+async function hmacHex(secretHex: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    hexToBytes(secretHex),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return bytesToHex(new Uint8Array(sig));
+}
+
 export function sanitizeCandidates(raw: unknown): NetCandidateWire[] {
   if (!Array.isArray(raw)) return [];
   const validKinds = new Set(['lan', 'ipv6', 'port_mapped', 'stun', 'relay']);
@@ -343,6 +529,11 @@ export class SignalHub implements DurableObject {
         payload_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS reg_rate_limits (
+        ip_hash TEXT PRIMARY KEY,
+        window_start_ms INTEGER NOT NULL,
+        attempt_count INTEGER NOT NULL
+      );
     `);
   }
 
@@ -420,23 +611,51 @@ export class SignalHub implements DurableObject {
     } catch {
       return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
     }
-    const username = typeof body.username === 'string' ? normalizeUsername(body.username) : null;
-    const password = typeof body.password === 'string' ? body.password : '';
-    if (!username) {
-      return jsonResponse({ ok: false, error: 'invalid_username', message: '账号需为 3-64 位字母、数字或邮箱格式' }, 400);
+    const rawUser = typeof body.email === 'string' && body.email.trim().length > 0
+      ? body.email
+      : (typeof body.username === 'string' ? body.username : '');
+    const emailCheck = validateRegistrationEmail(rawUser);
+    if (!emailCheck.ok) {
+      return jsonResponse({ ok: false, error: emailCheck.error, message: emailCheck.message }, 400);
     }
+    const username = emailCheck.email;
+    const password = typeof body.password === 'string' ? body.password : '';
     if (password.length < 6 || password.length > MAX_PASSWORD_LEN) {
       return jsonResponse({ ok: false, error: 'invalid_password', message: '密码长度需在 6-128 位之间' }, 400);
     }
+
+    const nowMs = Date.now();
+    // Anti-abuse per-IP registration rate limit (hashed via HMAC, never stores raw user IP)
+    const clientIp =
+      request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'unknown';
+    const ipHash = await hmacHex(this.getAuthSecretHex(), `reg-ip:${clientIp}`);
+    const rlRow = this.sql
+      .exec<{ window_start_ms: number; attempt_count: number }>(
+        `SELECT window_start_ms, attempt_count FROM reg_rate_limits WHERE ip_hash = ? LIMIT 1`,
+        ipHash,
+      )
+      .toArray()[0];
+    if (
+      rlRow &&
+      nowMs - rlRow.window_start_ms < REG_RATE_LIMIT_WINDOW_MS &&
+      rlRow.attempt_count >= REG_RATE_LIMIT_MAX_PER_WINDOW
+    ) {
+      return jsonResponse(
+        { ok: false, error: 'rate_limited', message: '当前网络注册过于频繁，请 1 小时后再试' },
+        429,
+      );
+    }
+
     const existing = this.sql
       .exec<{ account_id: string }>(`SELECT account_id FROM accounts WHERE username = ? LIMIT 1`, username)
       .toArray()[0];
     if (existing) {
-      return jsonResponse({ ok: false, error: 'account_exists', message: '该账号已存在，请直接登录' }, 409);
+      return jsonResponse({ ok: false, error: 'account_exists', message: '该邮箱已注册，请直接登录' }, 409);
     }
 
     const accountId = `acc_${randomHex(12)}`;
-    const nowMs = Date.now();
     const { saltHex, hashHex } = await hashPasswordPbkdf2(password);
     this.sql.exec(
       `INSERT INTO accounts (account_id, username, password_salt, password_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)`,
@@ -445,6 +664,24 @@ export class SignalHub implements DurableObject {
       saltHex,
       hashHex,
       nowMs,
+    );
+    const nextWindowStart =
+      rlRow && nowMs - rlRow.window_start_ms < REG_RATE_LIMIT_WINDOW_MS
+        ? rlRow.window_start_ms
+        : nowMs;
+    const nextAttemptCount =
+      rlRow && nowMs - rlRow.window_start_ms < REG_RATE_LIMIT_WINDOW_MS
+        ? rlRow.attempt_count + 1
+        : 1;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO reg_rate_limits (ip_hash, window_start_ms, attempt_count) VALUES (?, ?, ?)`,
+      ipHash,
+      nextWindowStart,
+      nextAttemptCount,
+    );
+    this.sql.exec(
+      `DELETE FROM reg_rate_limits WHERE window_start_ms < ?`,
+      nowMs - REG_RATE_LIMIT_WINDOW_MS * 2,
     );
 
     const token = await signAuthToken(

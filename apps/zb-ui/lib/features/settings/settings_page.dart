@@ -1,6 +1,134 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 
 import '../../core/session_controller.dart';
+
+/// Clean UU Remote light-theme general & OS integration settings tab:
+/// Auto-start at login, Prevent system sleep, Custom main-window close behavior
+/// (hide to menu bar / system tray vs direct exit), and default View-Only mode.
+class GeneralSystemSettingsTab extends StatelessWidget {
+  const GeneralSystemSettingsTab({
+    super.key,
+    required this.controller,
+  });
+
+  final SessionController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final trayLabel = Platform.isMacOS ? '隐藏至菜单栏' : '隐藏至系统托盘';
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (BuildContext context, _) {
+        return ListView(
+          padding: const EdgeInsets.all(22),
+          children: <Widget>[
+            const _SectionHeader(
+              title: '开机自启动',
+              subtitle: '登录系统后自动静默启动 ZeroBound（可在后台随时被远控）',
+            ),
+            const SizedBox(height: 10),
+            _OptionCard(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  _SelectPill(
+                    label: '开启自启动',
+                    selected: controller.autoStart,
+                    onTap: () => unawaited(controller.setAutoStart(true)),
+                  ),
+                  _SelectPill(
+                    label: '关闭自启动',
+                    selected: !controller.autoStart,
+                    onTap: () => unawaited(controller.setAutoStart(false)),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 18),
+            const _SectionHeader(
+              title: '防止系统休眠',
+              subtitle: '保持本机网络在线不进入睡眠状态（仍允许显示器自动息屏节能）',
+            ),
+            const SizedBox(height: 10),
+            _OptionCard(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  _SelectPill(
+                    label: '开启防休眠（推荐）',
+                    selected: controller.preventSleep,
+                    onTap: () => unawaited(controller.setPreventSleep(true)),
+                  ),
+                  _SelectPill(
+                    label: '遵循系统休眠策略',
+                    selected: !controller.preventSleep,
+                    onTap: () => unawaited(controller.setPreventSleep(false)),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 18),
+            const _SectionHeader(
+              title: '关闭主窗口行为',
+              subtitle: '自定义点击主窗口关闭按钮时隐藏到后台还是直接退出程序',
+            ),
+            const SizedBox(height: 10),
+            _OptionCard(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  _SelectPill(
+                    label: trayLabel,
+                    selected: controller.closeToTray,
+                    onTap: () => unawaited(controller.setCloseToTray(true)),
+                  ),
+                  _SelectPill(
+                    label: '直接退出程序',
+                    selected: !controller.closeToTray,
+                    onTap: () => unawaited(controller.setCloseToTray(false)),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 18),
+            const _SectionHeader(
+              title: '纯观看模式（默认状态）',
+              subtitle: '开启后仅观看远端画面，拦截所有鼠标点击、键盘输入与文件拖放（远控顶栏也可随时切换）',
+            ),
+            const SizedBox(height: 10),
+            _OptionCard(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  _SelectPill(
+                    label: '正常远控操控',
+                    selected: !controller.viewOnlyMode,
+                    onTap: () => controller.setViewOnlyMode(false),
+                  ),
+                  _SelectPill(
+                    label: '纯观看模式（禁止操控）',
+                    selected: controller.viewOnlyMode,
+                    onTap: () => controller.setViewOnlyMode(true),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
 
 /// Clean UU Remote light-theme settings page where EVERY option persists automatically to disk
 /// and takes immediate real effect on the live remote desktop session.

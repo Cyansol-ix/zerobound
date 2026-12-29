@@ -86,7 +86,8 @@ void main(List<String> args) {
       if (viewerArgs != null) {
         runApp(_StandaloneViewerApp(launchArgs: viewerArgs));
       } else {
-        runApp(const ZeroBoundApp());
+        final startHidden = args.contains('--autostart');
+        runApp(ZeroBoundApp(startHidden: startHidden));
       }
     },
     (Object error, StackTrace stack) {
@@ -345,7 +346,9 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
 /// In active streaming mode the root switches to `Colors.transparent` (`alpha = 0`) so the
 /// underlying native GPU video surface or live stream renders cleanly.
 class ZeroBoundApp extends StatefulWidget {
-  const ZeroBoundApp({super.key});
+  const ZeroBoundApp({super.key, this.startHidden = false});
+
+  final bool startHidden;
 
   @override
   State<ZeroBoundApp> createState() => _ZeroBoundAppState();
@@ -361,7 +364,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
     // Restore Windows main window geometry independently from remote viewer windows!
     WinNativeViewer.initWindowState(isViewer: false);
     _controller = SessionController();
-    unawaited(_controller.initializeDesktopServices());
+    unawaited(_controller.initializeDesktopServices(startHidden: widget.startHidden));
   }
 
   @override
@@ -465,11 +468,14 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
     setState(() => _inViewerOverlay = false);
   }
 
-  void _openSettingsModal() {
+  void _openSettingsModal({int initialTab = 0}) {
     showDialog<void>(
       context: context,
       barrierColor: Colors.black26,
-      builder: (BuildContext ctx) => _UuSettingsDialog(controller: widget.controller),
+      builder: (BuildContext ctx) => _UuSettingsDialog(
+        controller: widget.controller,
+        initialTab: initialTab,
+      ),
     );
   }
 
@@ -729,11 +735,11 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                               ),
                             ),
                             IconButton(
-                              tooltip: '画质与帧率设置',
+                              tooltip: '系统与画质设置',
                               visualDensity: VisualDensity.compact,
                               icon: const Icon(Icons.settings_outlined, size: 18),
                               color: const Color(0xFF4B5563),
-                              onPressed: _openSettingsModal,
+                              onPressed: () => _openSettingsModal(initialTab: 0),
                             ),
                             if (isDesktop)
                               IconButton(
@@ -821,7 +827,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
             controller: ctrl,
             host: selectedHost,
             onEnterDesktop: () => unawaited(_connectSelectedHost(selectedHost)),
-            onOpenSettings: _openSettingsModal,
+            onOpenSettings: () => _openSettingsModal(initialTab: 1),
             onRefreshScan: () {
               unawaited(ctrl.refreshAllDevices());
             },
@@ -1444,18 +1450,28 @@ class _HeroActionCell extends StatelessWidget {
   }
 }
 
-/// UU Remote-style 4-Tab Light Settings Dialog (常规 / 安全 / 键盘 / 网络).
+/// UU Remote-style 3-Tab Light Settings Dialog (常规 / 画质与帧率 / 快捷键).
 class _UuSettingsDialog extends StatefulWidget {
-  const _UuSettingsDialog({required this.controller});
+  const _UuSettingsDialog({
+    required this.controller,
+    this.initialTab = 0,
+  });
 
   final SessionController controller;
+  final int initialTab;
 
   @override
   State<_UuSettingsDialog> createState() => _UuSettingsDialogState();
 }
 
 class _UuSettingsDialogState extends State<_UuSettingsDialog> {
-  int _tab = 0; // 0: 画质与帧率, 1: 快捷键
+  late int _tab; // 0: 常规, 1: 画质与帧率, 2: 快捷键
+
+  @override
+  void initState() {
+    super.initState();
+    _tab = widget.initialTab.clamp(0, 2);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1465,10 +1481,10 @@ class _UuSettingsDialogState extends State<_UuSettingsDialog> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: SizedBox(
         width: 640,
-        height: 540,
+        height: 560,
         child: Column(
           children: <Widget>[
-            // Top Title + 4 Icon Tabs
+            // Top Title + Icon Tabs
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 14, 14, 10),
               child: Row(
@@ -1495,24 +1511,32 @@ class _UuSettingsDialogState extends State<_UuSettingsDialog> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: <Widget>[
                 _SettingsTopTab(
-                  icon: Icons.tune_rounded,
-                  label: '画质与帧率',
+                  icon: Icons.settings_outlined,
+                  label: '常规与系统',
                   selected: _tab == 0,
                   onTap: () => setState(() => _tab = 0),
                 ),
                 _SettingsTopTab(
-                  icon: Icons.keyboard_alt_outlined,
-                  label: '快捷键',
+                  icon: Icons.tune_rounded,
+                  label: '画质与帧率',
                   selected: _tab == 1,
                   onTap: () => setState(() => _tab = 1),
+                ),
+                _SettingsTopTab(
+                  icon: Icons.keyboard_alt_outlined,
+                  label: '快捷键',
+                  selected: _tab == 2,
+                  onTap: () => setState(() => _tab = 2),
                 ),
               ],
             ),
             const Divider(height: 1),
             Expanded(
-              child: _tab == 1
-                  ? _buildKeyboardTab()
-                  : SettingsPage(controller: widget.controller),
+              child: _tab == 0
+                  ? GeneralSystemSettingsTab(controller: widget.controller)
+                  : (_tab == 1
+                      ? SettingsPage(controller: widget.controller)
+                      : _buildKeyboardTab()),
             ),
           ],
         ),
@@ -1786,11 +1810,72 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
     super.dispose();
   }
 
+  static const Set<String> _reservedLocalNames = <String>{
+    'admin', 'administrator', 'root', 'sysadmin', 'superadmin', 'system', 'sys',
+    'support', 'security', 'staff', 'official', 'zerobound', 'zb', 'postmaster',
+    'hostmaster', 'webmaster', 'abuse', 'noreply', 'owner', 'mod', 'moderator',
+    'operator', 'service', 'help', 'helpdesk', 'info', 'contact', 'billing',
+    'finance', 'legal', 'privacy', 'devops', 'ops', 'api', 'bot', 'daemon',
+    'guest', 'anonymous', 'test', 'testing', 'demo', 'null', 'undefined',
+    'superuser', 'master', 'ceo', 'cto', 'founder', 'kefu', 'guanliyuan', 'guanli', 'houtai',
+  };
+
+  static const List<String> _reservedPrefixes = <String>[
+    'admin', 'root', 'sysadmin', 'superadmin', 'zerobound', 'official', 'support',
+    'staff', 'security', 'moderator', 'postmaster', 'webmaster', 'hostmaster',
+    'noreply', 'kefu', 'guanliyuan',
+  ];
+
+  static String? _validateRegisterEmailClient(String raw) {
+    final email = raw.trim().toLowerCase();
+    if (email.length < 6 || email.length > 64) {
+      return '注册必须使用有效邮箱地址（6-64 位，例如 yourname@qq.com）';
+    }
+    final atIdx = email.indexOf('@');
+    if (atIdx <= 0 || atIdx != email.lastIndexOf('@') || atIdx >= email.length - 1) {
+      return '账号注册仅支持标准邮箱格式（例如 yourname@qq.com）';
+    }
+    final local = email.substring(0, atIdx);
+    final domain = email.substring(atIdx + 1);
+    if (local.length < 2 ||
+        local.length > 48 ||
+        local.contains('..') ||
+        !RegExp(r'^[a-z0-9](?:[a-z0-9._+-]*[a-z0-9])?$').hasMatch(local)) {
+      return '邮箱前缀格式不正确';
+    }
+    if (domain.length < 4 ||
+        !domain.contains('.') ||
+        !RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$')
+            .hasMatch(domain)) {
+      return '邮箱域名格式无效';
+    }
+    final tld = domain.substring(domain.lastIndexOf('.') + 1);
+    if (!RegExp(r'^[a-z]{2,16}$').hasMatch(tld) ||
+        const <String>{'local', 'localhost', 'invalid', 'internal', 'lan'}.contains(tld)) {
+      return '请使用常用有效邮箱域名注册';
+    }
+    final baseLocal = local.split('+').first;
+    final compact = baseLocal.replaceAll(RegExp(r'[._-]'), '');
+    if (_reservedLocalNames.contains(baseLocal) ||
+        _reservedLocalNames.contains(compact) ||
+        compact.endsWith('admin') ||
+        _reservedPrefixes.any((String p) => compact.startsWith(p))) {
+      return '该邮箱前缀属于系统保留或敏感名称（如 admin/root/system 等），请更换其他邮箱';
+    }
+    return null;
+  }
+
   Future<void> _submitAuth() async {
     final user = _userCtrl.text.trim();
     final pass = _passCtrl.text;
-    if (user.length < 3) {
-      setState(() => _error = '账号需至少 3 位字符（邮箱或用户名）');
+    if (_isRegister) {
+      final emailErr = _validateRegisterEmailClient(user);
+      if (emailErr != null) {
+        setState(() => _error = emailErr);
+        return;
+      }
+    } else if (user.length < 3) {
+      setState(() => _error = '请输入注册邮箱或已有账号（至少 3 位字符）');
       return;
     }
     if (pass.length < 6) {
@@ -1954,22 +2039,36 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                     ChoiceChip(
                       label: const Text('登录账号'),
                       selected: !_isRegister,
-                      onSelected: (_) => setState(() => _isRegister = false),
+                      onSelected: (_) => setState(() {
+                        _isRegister = false;
+                        _error = null;
+                      }),
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
-                      label: const Text('注册新账号'),
+                      label: const Text('邮箱注册'),
                       selected: _isRegister,
-                      onSelected: (_) => setState(() => _isRegister = true),
+                      onSelected: (_) => setState(() {
+                        _isRegister = true;
+                        _error = null;
+                      }),
                     ),
                   ],
                 ),
+                if (_isRegister) ...<Widget>[
+                  const SizedBox(height: 8),
+                  const Text(
+                    '为防止恶意注册，新账号需使用真实邮箱；禁止使用 admin / root / system 等保留前缀。',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 TextField(
                   controller: _userCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '账号（用户名或邮箱）',
-                    hintText: '例如 zero@example.com',
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: InputDecoration(
+                    labelText: _isRegister ? '邮箱地址（必填）' : '账号（邮箱或已有用户名）',
+                    hintText: _isRegister ? '例如 yourname@qq.com' : '输入注册邮箱或已有账号',
                     isDense: true,
                   ),
                 ),

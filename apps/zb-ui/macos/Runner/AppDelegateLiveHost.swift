@@ -2848,8 +2848,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
 @main
 class AppDelegate: FlutterAppDelegate {
+  static var closeToTrayEnabled: Bool = true
+  static var allowQuit: Bool = false
+  static weak var primaryMainWindow: NSWindow?
+  private static var statusItem: NSStatusItem?
+  private static var sleepAssertionId: IOPMAssertionID = 0
+  private static weak var sharedDelegate: AppDelegate?
+
   override init() {
     super.init()
+    AppDelegate.sharedDelegate = self
     DispatchQueue.main.async {
       if #available(macOS 12.3, *) {
         MacLiveHost.shared.startIfMainApp(port: 47990)
@@ -2857,8 +2865,154 @@ class AppDelegate: FlutterAppDelegate {
     }
   }
 
+  static func setPreventSleep(_ enabled: Bool) {
+    if enabled {
+      if sleepAssertionId == 0 {
+        var aid: IOPMAssertionID = 0
+        let kr = IOPMAssertionCreateWithName(
+          kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+          IOPMAssertionLevel(kIOPMAssertionLevelOn),
+          "ZeroBound remote desktop prevent idle sleep" as CFString,
+          &aid
+        )
+        if kr == kIOReturnSuccess {
+          sleepAssertionId = aid
+        }
+      }
+    } else if sleepAssertionId != 0 {
+      IOPMAssertionRelease(sleepAssertionId)
+      sleepAssertionId = 0
+    }
+  }
+
+  static func setAutoStart(_ enabled: Bool) -> Bool {
+    let fm = FileManager.default
+    let agentsDir = fm.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library", isDirectory: true)
+      .appendingPathComponent("LaunchAgents", isDirectory: true)
+    let plistUrl = agentsDir.appendingPathComponent("com.zerobound.ui.plist")
+    if !enabled {
+      if fm.fileExists(atPath: plistUrl.path) {
+        try? fm.removeItem(at: plistUrl)
+      }
+      return true
+    }
+    guard let exePath = Bundle.main.executablePath, !exePath.isEmpty else {
+      return false
+    }
+    do {
+      try fm.createDirectory(at: agentsDir, withIntermediateDirectories: true)
+      let dict: [String: Any] = [
+        "Label": "com.zerobound.ui",
+        "ProgramArguments": [exePath, "--autostart"],
+        "RunAtLoad": true,
+        "ProcessType": "Interactive",
+      ]
+      let data = try PropertyListSerialization.data(
+        fromPropertyList: dict,
+        format: .xml,
+        options: 0
+      )
+      try data.write(to: plistUrl, options: .atomic)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  static func configureCloseBehavior(closeToTray: Bool, startHidden: Bool, window: NSWindow?) {
+    if let w = window {
+      primaryMainWindow = w
+    }
+    closeToTrayEnabled = closeToTray
+    if closeToTray {
+      ensureStatusItem()
+      if startHidden, let w = primaryMainWindow {
+        w.orderOut(nil)
+      }
+    } else {
+      removeStatusItem()
+      if let w = primaryMainWindow, !w.isVisible {
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+      }
+    }
+  }
+
+  private static func ensureStatusItem() {
+    if statusItem != nil { return }
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    if let btn = item.button {
+      if let appIcon = NSApp.applicationIconImage?.copy() as? NSImage {
+        appIcon.size = NSSize(width: 18, height: 18)
+        btn.image = appIcon
+      } else if let sym = NSImage(systemSymbolName: "display", accessibilityDescription: "ZeroBound") {
+        sym.isTemplate = true
+        btn.image = sym
+      } else {
+        btn.title = "ZB"
+      }
+      btn.toolTip = "ZeroBound（零界远程）"
+    }
+    let menu = NSMenu()
+    let openItem = NSMenuItem(
+      title: "打开 ZeroBound",
+      action: #selector(AppDelegate.handleTrayOpen(_:)),
+      keyEquivalent: ""
+    )
+    openItem.target = sharedDelegate
+    menu.addItem(openItem)
+    menu.addItem(NSMenuItem.separator())
+    let quitItem = NSMenuItem(
+      title: "退出 ZeroBound",
+      action: #selector(AppDelegate.handleTrayQuit(_:)),
+      keyEquivalent: "q"
+    )
+    quitItem.target = sharedDelegate
+    menu.addItem(quitItem)
+    item.menu = menu
+    statusItem = item
+  }
+
+  private static func removeStatusItem() {
+    if let item = statusItem {
+      NSStatusBar.system.removeStatusItem(item)
+      statusItem = nil
+    }
+  }
+
+  @objc func handleTrayOpen(_ sender: Any?) {
+    if let w = AppDelegate.primaryMainWindow {
+      w.makeKeyAndOrderFront(nil)
+    }
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  @objc func handleTrayQuit(_ sender: Any?) {
+    AppDelegate.allowQuit = true
+    AppDelegate.setPreventSleep(false)
+    AppDelegate.removeStatusItem()
+    NSApp.terminate(nil)
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    if ProcessInfo.processInfo.environment["ZB_VIEWER_MODE"] == "1" {
+      return true
+    }
+    return !AppDelegate.closeToTrayEnabled || AppDelegate.allowQuit
+  }
+
+  override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if !flag, let w = AppDelegate.primaryMainWindow {
+      w.makeKeyAndOrderFront(nil)
+      sender.activate(ignoringOtherApps: true)
+    }
     return true
+  }
+
+  override func applicationWillTerminate(_ notification: Notification) {
+    AppDelegate.setPreventSleep(false)
+    AppDelegate.removeStatusItem()
   }
 
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {

@@ -136,6 +136,12 @@ typedef _SetFullscreenDart = void Function(ffi.Pointer<ffi.Void>, int);
 typedef _SetStatsHudNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
 typedef _SetStatsHudDart = void Function(ffi.Pointer<ffi.Void>, int);
 
+typedef _SetLinkInfoNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32, ffi.Uint32);
+typedef _SetLinkInfoDart = void Function(ffi.Pointer<ffi.Void>, int, int);
+
+typedef _SetViewOnlyNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
+typedef _SetViewOnlyDart = void Function(ffi.Pointer<ffi.Void>, int);
+
 typedef _PollUiEventsNative = ffi.Void Function(
   ffi.Pointer<ffi.Void>,
   ffi.Pointer<ffi.Int32>,
@@ -159,6 +165,10 @@ typedef _WindowStateInitNative = ffi.Int32 Function(ffi.Int32);
 typedef _WindowStateInitDart = int Function(int);
 typedef _WindowStateSaveNative = ffi.Void Function();
 typedef _WindowStateSaveDart = void Function();
+typedef _WinBoolToggleNative = ffi.Int32 Function(ffi.Int32);
+typedef _WinBoolToggleDart = int Function(int);
+typedef _WinTrayConfigNative = ffi.Void Function(ffi.Int32, ffi.Int32);
+typedef _WinTrayConfigDart = void Function(int, int);
 
 typedef _MallocNative = ffi.Pointer<ffi.Void> Function(ffi.Size);
 typedef _MallocDart = ffi.Pointer<ffi.Void> Function(int);
@@ -220,6 +230,8 @@ class WinNativeViewer {
     required _SetTopInsetDart setTopInsetFn,
     required _SetFullscreenDart setFullscreenFn,
     required _SetStatsHudDart setStatsHudFn,
+    _SetLinkInfoDart? setLinkInfoFn,
+    _SetViewOnlyDart? setViewOnlyFn,
     required _PollUiEventsDart pollUiEventsFn,
     required _DestroyDart destroyFn,
     required _FreeDart freeFn,
@@ -241,6 +253,8 @@ class WinNativeViewer {
         _setTopInsetFn = setTopInsetFn,
         _setFullscreenFn = setFullscreenFn,
         _setStatsHudFn = setStatsHudFn,
+        _setLinkInfoFn = setLinkInfoFn,
+        _setViewOnlyFn = setViewOnlyFn,
         _pollUiEventsFn = pollUiEventsFn,
         _destroyFn = destroyFn,
         _freeFn = freeFn,
@@ -263,6 +277,8 @@ class WinNativeViewer {
   final _SetTopInsetDart _setTopInsetFn;
   final _SetFullscreenDart _setFullscreenFn;
   final _SetStatsHudDart _setStatsHudFn;
+  final _SetLinkInfoDart? _setLinkInfoFn;
+  final _SetViewOnlyDart? _setViewOnlyFn;
   final _PollUiEventsDart _pollUiEventsFn;
   final _DestroyDart _destroyFn;
   final _FreeDart _freeFn;
@@ -287,6 +303,9 @@ class WinNativeViewer {
   static ffi.DynamicLibrary? _windowLib;
   static _WindowStateInitDart? _windowStateInitFn;
   static _WindowStateSaveDart? _windowStateSaveFn;
+  static _WinBoolToggleDart? _setAutoStartFn;
+  static _WinBoolToggleDart? _setPreventSleepFn;
+  static _WinTrayConfigDart? _trayConfigureFn;
 
   static void _ensureWindowStateFns() {
     if (!Platform.isWindows || _windowStateInitFn != null) return;
@@ -300,8 +319,60 @@ class WinNativeViewer {
           lib.lookupFunction<_WindowStateInitNative, _WindowStateInitDart>('zb_win_window_state_init');
       _windowStateSaveFn =
           lib.lookupFunction<_WindowStateSaveNative, _WindowStateSaveDart>('zb_win_window_state_save');
+      try {
+        _setAutoStartFn = lib.lookupFunction<_WinBoolToggleNative, _WinBoolToggleDart>('zb_win_set_autostart');
+      } on Object {
+        _setAutoStartFn = null;
+      }
+      try {
+        _setPreventSleepFn =
+            lib.lookupFunction<_WinBoolToggleNative, _WinBoolToggleDart>('zb_win_set_prevent_sleep');
+      } on Object {
+        _setPreventSleepFn = null;
+      }
+      try {
+        _trayConfigureFn = lib.lookupFunction<_WinTrayConfigNative, _WinTrayConfigDart>('zb_win_tray_configure');
+      } on Object {
+        _trayConfigureFn = null;
+      }
     } on Object {
       // Non-fatal if DLL is unavailable during desktop tests
+    }
+  }
+
+  static bool setAutoStart(bool enabled) {
+    if (!Platform.isWindows) return false;
+    _ensureWindowStateFns();
+    final fn = _setAutoStartFn;
+    if (fn == null) return false;
+    try {
+      return fn(enabled ? 1 : 0) != 0;
+    } on Object {
+      return false;
+    }
+  }
+
+  static bool setPreventSleep(bool enabled) {
+    if (!Platform.isWindows) return false;
+    _ensureWindowStateFns();
+    final fn = _setPreventSleepFn;
+    if (fn == null) return false;
+    try {
+      return fn(enabled ? 1 : 0) != 0;
+    } on Object {
+      return false;
+    }
+  }
+
+  static void configureTray({required bool closeToTray, bool startHidden = false}) {
+    if (!Platform.isWindows) return;
+    _ensureWindowStateFns();
+    final fn = _trayConfigureFn;
+    if (fn == null) return;
+    try {
+      fn(closeToTray ? 1 : 0, startHidden ? 1 : 0);
+    } on Object {
+      // Non-fatal
     }
   }
 
@@ -388,6 +459,20 @@ class WinNativeViewer {
           lib.lookupFunction<_SetFullscreenNative, _SetFullscreenDart>('zb_win_viewer_set_fullscreen');
       final setStatsHudFn =
           lib.lookupFunction<_SetStatsHudNative, _SetStatsHudDart>('zb_win_viewer_set_stats_hud');
+      _SetLinkInfoDart? setLinkInfoFn;
+      try {
+        setLinkInfoFn =
+            lib.lookupFunction<_SetLinkInfoNative, _SetLinkInfoDart>('zb_win_viewer_set_link_info');
+      } on Object {
+        setLinkInfoFn = null;
+      }
+      _SetViewOnlyDart? setViewOnlyFn;
+      try {
+        setViewOnlyFn =
+            lib.lookupFunction<_SetViewOnlyNative, _SetViewOnlyDart>('zb_win_viewer_set_view_only');
+      } on Object {
+        setViewOnlyFn = null;
+      }
       final pollUiEventsFn =
           lib.lookupFunction<_PollUiEventsNative, _PollUiEventsDart>('zb_win_viewer_poll_ui_events');
       final destroyFn = lib.lookupFunction<_DestroyNative, _DestroyDart>('zb_win_viewer_destroy');
@@ -444,6 +529,8 @@ class WinNativeViewer {
         setTopInsetFn: setTopInsetFn,
         setFullscreenFn: setFullscreenFn,
         setStatsHudFn: setStatsHudFn,
+        setLinkInfoFn: setLinkInfoFn,
+        setViewOnlyFn: setViewOnlyFn,
         pollUiEventsFn: pollUiEventsFn,
         destroyFn: destroyFn,
         freeFn: freeFn,
@@ -541,6 +628,19 @@ class WinNativeViewer {
   void setStatsHudVisible(bool visible) {
     if (_disposed || _handle == ffi.nullptr) return;
     _setStatsHudFn(_handle, visible ? 1 : 0);
+  }
+
+  void setLinkInfo(int linkBadge, double rttMs) {
+    final fn = _setLinkInfoFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return;
+    final rttX10 = rttMs > 0 ? (rttMs * 10.0).round().clamp(1, 99999) : 0;
+    fn(_handle, linkBadge.clamp(0, 3), rttX10);
+  }
+
+  void setViewOnly(bool enabled) {
+    final fn = _setViewOnlyFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return;
+    fn(_handle, enabled ? 1 : 0);
   }
 
   int openNativeMenu({

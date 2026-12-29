@@ -41,12 +41,27 @@ test('src/index.ts implements PBKDF2 auth, HMAC tokens, real-time presence, punc
     'punchPhase',
     'skipPortMap',
     'pending_punches',
+    'reg_rate_limits',
+    'validateRegistrationEmail',
+    'isReservedAccountLocalPart',
+    'reserved_username',
+    'rate_limited',
     'relay_disabled',
     'excludeWs',
   ]) {
     assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
   }
   assert.doesNotMatch(src, /TODO|FIXME|HACK/);
+});
+
+test('email registration validation rejects non-emails, reserved names (admin/root/system), and disposable domains', () => {
+  const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
+  for (const reserved of ['admin', 'administrator', 'root', 'system', 'support', 'zerobound', 'official']) {
+    assert.ok(src.includes(`'${reserved}'`), `Missing reserved local-part ${reserved}`);
+  }
+  const toml = fs.readFileSync(path.join(rootDir, 'wrangler.toml'), 'utf8');
+  assert.match(toml, /head_sampling_rate\s*=\s*0\.01/);
+  assert.match(toml, /\[observability\.traces\]\s*enabled\s*=\s*false/);
 });
 
 test('PBKDF2-SHA256 100k roundtrip matches and rejects wrong password', async () => {

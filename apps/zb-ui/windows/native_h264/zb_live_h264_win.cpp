@@ -292,15 +292,23 @@ HWND FindCurrentProcessMainHwnd() {
 // ============================================================================
 struct ZbWindowStateManager {
     static constexpr const wchar_t* kPropName = L"ZB_WIN_STATE_MGR_PTR";
+    static constexpr UINT kMsgTrayIcon = WM_APP + 77;
+    static constexpr UINT kTrayIconId = 1001;
+    static constexpr UINT kTrayCmdShow = 40001;
+    static constexpr UINT kTrayCmdExit = 40002;
 
     HWND hwnd = nullptr;
     WNDPROC orig_proc = nullptr;
+    UINT taskbar_created_msg = 0;
     bool is_viewer = false;
     bool initialized = false;
     bool ready_to_save = false;
     bool in_fullscreen = false;
     bool pending_restore_fullscreen = false;
     bool was_maximized = false;
+    bool close_to_tray = true;
+    bool tray_added = false;
+    bool allow_real_close = false;
     RECT normal_rc{0, 0, 0, 0};
 
     static std::wstring GetStateDir() {
@@ -411,6 +419,61 @@ struct ZbWindowStateManager {
         }
     }
 
+    void EnsureTrayIcon() {
+        if (is_viewer || !hwnd || !IsWindow(hwnd) || tray_added) return;
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayIconId;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = kMsgTrayIcon;
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        const int sm_cx = GetSystemMetrics(SM_CXSMICON);
+        const int sm_cy = GetSystemMetrics(SM_CYSMICON);
+        HICON hicon = static_cast<HICON>(LoadImageW(
+            hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, sm_cx, sm_cy, LR_DEFAULTCOLOR | LR_SHARED));
+        if (!hicon) {
+            hicon = LoadIconW(nullptr, IDI_APPLICATION);
+        }
+        nid.hIcon = hicon;
+        wcsncpy_s(nid.szTip, L"ZeroBound（零界远程）", _TRUNCATE);
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+            tray_added = true;
+        }
+    }
+
+    void RemoveTrayIcon() {
+        if (!tray_added || !hwnd) return;
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayIconId;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        tray_added = false;
+    }
+
+    void RestoreFromTray() {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+
+    void ConfigureTray(bool hide_on_close, bool start_hidden) {
+        close_to_tray = hide_on_close;
+        if (is_viewer || !hwnd || !IsWindow(hwnd)) return;
+        if (close_to_tray) {
+            EnsureTrayIcon();
+            if (start_hidden) {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        } else {
+            RemoveTrayIcon();
+            if (!IsWindowVisible(hwnd)) {
+                RestoreFromTray();
+            }
+        }
+    }
+
     void NotifyFullscreen(bool enable) {
         if (!initialized) return;
         pending_restore_fullscreen = false;
@@ -424,8 +487,58 @@ struct ZbWindowStateManager {
     static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<ZbWindowStateManager*>(GetPropW(hwnd, kPropName));
         WNDPROC orig = self ? self->orig_proc : nullptr;
-        if (self && (msg == WM_CLOSE || msg == WM_DESTROY)) {
-            self->SaveNow();
+        if (self) {
+            if (self->taskbar_created_msg != 0 && msg == self->taskbar_created_msg) {
+                if (!self->is_viewer && self->close_to_tray) {
+                    self->tray_added = false;
+                    self->EnsureTrayIcon();
+                }
+            } else if (msg == kMsgTrayIcon) {
+                const UINT ev = LOWORD(lp);
+                if (ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP) {
+                    self->RestoreFromTray();
+                    return 0;
+                }
+                if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                    HMENU menu = CreatePopupMenu();
+                    if (menu) {
+                        AppendMenuW(menu, MF_STRING, kTrayCmdShow, L"打开 ZeroBound");
+                        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                        AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"退出 ZeroBound");
+                        SetForegroundWindow(hwnd);
+                        POINT pt{};
+                        GetCursorPos(&pt);
+                        UINT cmd = TrackPopupMenuEx(
+                            menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                            pt.x, pt.y, hwnd, nullptr);
+                        DestroyMenu(menu);
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                        if (cmd == kTrayCmdShow) {
+                            self->RestoreFromTray();
+                        } else if (cmd == kTrayCmdExit) {
+                            self->allow_real_close = true;
+                            self->SaveNow();
+                            self->RemoveTrayIcon();
+                            SetThreadExecutionState(ES_CONTINUOUS);
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                    }
+                    return 0;
+                }
+            } else if (msg == WM_CLOSE) {
+                self->SaveNow();
+                if (!self->is_viewer && self->close_to_tray && !self->allow_real_close) {
+                    self->EnsureTrayIcon();
+                    ShowWindow(hwnd, SW_HIDE);
+                    return 0;
+                }
+                self->RemoveTrayIcon();
+                SetThreadExecutionState(ES_CONTINUOUS);
+            } else if (msg == WM_DESTROY) {
+                self->SaveNow();
+                self->RemoveTrayIcon();
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
         }
         LRESULT res = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
         if (self) {
@@ -439,6 +552,8 @@ struct ZbWindowStateManager {
                     self->SaveNow();
                 }
             } else if (msg == WM_NCDESTROY) {
+                self->RemoveTrayIcon();
+                SetThreadExecutionState(ES_CONTINUOUS);
                 RemovePropW(hwnd, kPropName);
                 self->hwnd = nullptr;
                 self->orig_proc = nullptr;
@@ -446,6 +561,7 @@ struct ZbWindowStateManager {
                 self->ready_to_save = false;
                 self->in_fullscreen = false;
                 self->pending_restore_fullscreen = false;
+                self->allow_real_close = false;
             }
         }
         return res;
@@ -591,12 +707,14 @@ struct ZbWindowStateManager {
         }
 
         ApplyModernWindowFrame(hwnd);
+        taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
         SetPropW(hwnd, kPropName, this);
         orig_proc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SubclassProc)));
         initialized = true;
         ready_to_save = true;
         in_fullscreen = false;
+        allow_real_close = false;
         pending_restore_fullscreen = (is_viewer && sfs != 0);
         return pending_restore_fullscreen ? 1 : 0;
     }
@@ -2044,6 +2162,8 @@ struct ZbWinNativeViewer {
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> fill_viewport{false};
     std::atomic<bool> need_resize{false};
+    std::atomic<bool> need_repaint{false};
+    std::atomic<bool> view_only{false};
     std::atomic<bool> user_clicked_video{false};
     std::atomic<bool> top_edge_hovered{false};
     std::atomic<bool> is_fullscreen{false};
@@ -2055,6 +2175,9 @@ struct ZbWinNativeViewer {
     std::atomic<uint32_t> fps_x10{0};
     std::atomic<uint32_t> bitrate_kbps{0};
     std::atomic<uint32_t> rtt_x10{10};
+    // Real cross-network P2P badge (0=LAN, 1=IPv6 P2P, 2=NAT P2P, 3=Relay) & P2P RTT override
+    std::atomic<int32_t> link_badge{0};
+    std::atomic<uint32_t> ext_rtt_x10{0};
     // 0=init, 1=D3D11VA zero-copy GPU, 2=GPU NV12 upload
     std::atomic<uint32_t> decode_mode{0};
     std::atomic<uint32_t> decode_ms_x10{0};
@@ -2158,6 +2281,9 @@ struct ZbWinNativeViewer {
     ComPtr<IDXGISwapChain1> swap_chain;
     ComPtr<ID3D11VideoProcessorOutputView> sc_out_view;
     ComPtr<ID3D11Texture2D> upload_nv12;
+    ComPtr<ID3D11Texture2D> last_frame_nv12;
+    uint32_t last_frame_w = 0;
+    uint32_t last_frame_h = 0;
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT reset_token = 0;
     bool allow_tearing = false;
@@ -3099,7 +3225,7 @@ struct ZbWinNativeViewer {
                                   stats_hud_visible.load(std::memory_order_relaxed) &&
                                   state.load(std::memory_order_relaxed) == 1;
             if (show_hud) {
-                const int hw = DipToPx(122);
+                const int hw = DipToPx(148);
                 const int hh = DipToPx(106);
                 const int margin = DipToPx(10);
                 POINT br{std::max(0, cw - hw - margin), std::max(0, ch - hh - margin)};
@@ -3159,6 +3285,17 @@ struct ZbWinNativeViewer {
         }
     }
 
+    void RequestRepaint(bool resize) {
+        {
+            std::lock_guard<std::mutex> lk(rx_mu);
+            if (resize) {
+                need_resize.store(true, std::memory_order_release);
+            }
+            need_repaint.store(true, std::memory_order_release);
+        }
+        rx_cv.notify_one();
+    }
+
     void UpdateVideoRectAndRegion() {
         if (!parent_hwnd || !video_hwnd) return;
         RECT prc{};
@@ -3170,7 +3307,7 @@ struct ZbWinNativeViewer {
             video_hwnd, HWND_TOP, 0, top_px, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetWindowRgn(video_hwnd, nullptr, TRUE);
-        need_resize.store(true, std::memory_order_release);
+        RequestRepaint(true);
         UpdateFloatingOverlays();
     }
 
@@ -3232,6 +3369,30 @@ struct ZbWinNativeViewer {
     void SetStatsHudVisible(bool visible) {
         stats_hud_visible.store(visible, std::memory_order_relaxed);
         UpdateFloatingOverlays();
+    }
+
+    void SetLinkInfo(int32_t badge, uint32_t rtt_x10_val) {
+        link_badge.store(std::clamp(badge, 0, 3), std::memory_order_relaxed);
+        if (rtt_x10_val > 0) {
+            ext_rtt_x10.store(rtt_x10_val, std::memory_order_relaxed);
+        }
+        if (stats_hwnd && stats_hud_visible.load(std::memory_order_relaxed)) {
+            PostMessageW(stats_hwnd, kMsgRefreshStats, 0, 0);
+        }
+    }
+
+    void SetViewOnly(bool enable) {
+        view_only.store(enable, std::memory_order_release);
+        if (enable) {
+            lmb_drag_started = false;
+            if (video_hwnd && GetCapture() == video_hwnd) {
+                ReleaseCapture();
+            }
+            ReleaseAllHeld();
+        }
+        if (stats_hwnd && stats_hud_visible.load(std::memory_order_relaxed)) {
+            PostMessageW(stats_hwnd, kMsgRefreshStats, 0, 0);
+        }
     }
 
     /// Displays a crisp native Windows 11 cascading popup menu directly below the "控制中心"
@@ -3311,6 +3472,11 @@ struct ZbWinNativeViewer {
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_scale), L"窗口与画面");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_tools), L"快捷操作");
         AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(
+            root,
+            MF_STRING | (view_only.load(std::memory_order_relaxed) ? MF_CHECKED : 0),
+            404,
+            L"纯观看模式（禁止键鼠操作）");
         AppendMenuW(root, MF_STRING, 310, fullscreen_on ? L"退出全屏" : L"进入全屏");
         AppendMenuW(root, MF_STRING, 600, L"退出远控");
 
@@ -3476,6 +3642,13 @@ struct ZbWinNativeViewer {
         switch (msg) {
             case WM_ERASEBKGND:
                 return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                BeginPaint(hwnd, &ps);
+                EndPaint(hwnd, &ps);
+                self->RequestRepaint(false);
+                return 0;
+            }
             case WM_MOUSEACTIVATE:
                 SetFocus(hwnd);
                 return MA_ACTIVATE;
@@ -3491,6 +3664,9 @@ struct ZbWinNativeViewer {
                 if (self->top_inset_dip == 0 && my <= self->DipToPx(6)) {
                     self->top_edge_hovered.store(true, std::memory_order_relaxed);
                 }
+                if (self->view_only.load(std::memory_order_relaxed)) {
+                    return 0;
+                }
                 self->SendMouseMoveFromPoint(mx, my, false);
                 return 0;
             }
@@ -3499,6 +3675,9 @@ struct ZbWinNativeViewer {
             case WM_MBUTTONDOWN: {
                 self->user_clicked_video.store(true, std::memory_order_relaxed);
                 SetFocus(hwnd);
+                if (self->view_only.load(std::memory_order_relaxed)) {
+                    return 0;
+                }
                 SetCapture(hwnd);
                 const int32_t btn = (msg == WM_LBUTTONDOWN) ? 0 : (msg == WM_RBUTTONDOWN ? 1 : 2);
                 if (msg == WM_LBUTTONDOWN) {
@@ -3516,6 +3695,13 @@ struct ZbWinNativeViewer {
             case WM_LBUTTONUP:
             case WM_RBUTTONUP:
             case WM_MBUTTONUP: {
+                if (self->view_only.load(std::memory_order_relaxed)) {
+                    self->lmb_drag_started = false;
+                    if (GetCapture() == hwnd) {
+                        ReleaseCapture();
+                    }
+                    return 0;
+                }
                 const int32_t btn = (msg == WM_LBUTTONUP) ? 0 : (msg == WM_RBUTTONUP ? 1 : 2);
                 const int ux = GET_X_LPARAM(lp);
                 const int uy = GET_Y_LPARAM(lp);
@@ -3555,12 +3741,14 @@ struct ZbWinNativeViewer {
                 return 0;
             }
             case WM_MOUSEWHEEL: {
+                if (self->view_only.load(std::memory_order_relaxed)) return 0;
                 const int32_t delta = GET_WHEEL_DELTA_WPARAM(wp);
                 const int32_t steps = (delta > 0) ? std::max(1, delta / 120) : std::min(-1, delta / 120);
                 self->SendInput(3, 0, steps);
                 return 0;
             }
             case WM_MOUSEHWHEEL: {
+                if (self->view_only.load(std::memory_order_relaxed)) return 0;
                 const int32_t delta = GET_WHEEL_DELTA_WPARAM(wp);
                 const int32_t steps = (delta > 0) ? std::max(1, delta / 120) : std::min(-1, delta / 120);
                 self->SendInput(3, steps, 0);
@@ -3568,6 +3756,7 @@ struct ZbWinNativeViewer {
             }
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN: {
+                if (self->view_only.load(std::memory_order_relaxed)) return 0;
                 const uint16_t hid = WinVkToHid(wp, lp);
                 if (hid != 0) {
                     {
@@ -3581,6 +3770,7 @@ struct ZbWinNativeViewer {
             }
             case WM_KEYUP:
             case WM_SYSKEYUP: {
+                if (self->view_only.load(std::memory_order_relaxed)) return 0;
                 const uint16_t hid = WinVkToHid(wp, lp);
                 if (hid != 0) {
                     {
@@ -3597,6 +3787,10 @@ struct ZbWinNativeViewer {
                 self->ReleaseAllHeld();
                 return 0;
             case WM_DROPFILES:
+                if (self->view_only.load(std::memory_order_relaxed)) {
+                    DragFinish(reinterpret_cast<HDROP>(wp));
+                    return 0;
+                }
                 self->HandleDropFilesMessage(reinterpret_cast<HDROP>(wp));
                 return 0;
             default:
@@ -3717,16 +3911,25 @@ struct ZbWinNativeViewer {
                 const int ss = static_cast<int>(elapsed_s % 60);
                 const double fps = self->fps_x10.load(std::memory_order_relaxed) / 10.0;
                 const double mbps = self->bitrate_kbps.load(std::memory_order_relaxed) / 1000.0;
-                const double rtt = self->rtt_x10.load(std::memory_order_relaxed) / 10.0;
+                const uint32_t ext_rtt = self->ext_rtt_x10.load(std::memory_order_relaxed);
+                const double rtt = (ext_rtt > 0 ? ext_rtt : self->rtt_x10.load(std::memory_order_relaxed)) / 10.0;
                 const double dec = self->decode_ms_x10.load(std::memory_order_relaxed) / 10.0;
                 const uint32_t rh = self->remote_h.load(std::memory_order_relaxed);
                 const uint32_t dm = self->decode_mode.load(std::memory_order_relaxed);
+                const int32_t badge = self->link_badge.load(std::memory_order_relaxed);
+                const bool vo = self->view_only.load(std::memory_order_relaxed);
+                const wchar_t* badge_str = L"LAN 直连";
+                if (badge == 1) badge_str = L"IPv6 P2P";
+                else if (badge == 2) badge_str = L"NAT 打洞 P2P";
+                else if (badge == 3) badge_str = L"Relay 兜底";
 
                 wchar_t lines[256]{};
                 swprintf_s(
                     lines,
-                    L"%02d:%02d:%02d\nLAN 直连\n%.0f fps\n%.1f Mbps\n%.1f ms / %.1fms\n%uP · %s",
+                    L"%02d:%02d:%02d%s\n%s\n%.0f fps\n%.1f Mbps\n%.1f ms / %.1fms\n%uP · %s",
                     hh, mm, ss,
+                    vo ? L" · 纯观看" : L"",
+                    badge_str,
                     fps, mbps, rtt, dec,
                     rh > 0 ? rh : 1080u,
                     dm == 1 ? L"D3D11VA" : L"GPU");
@@ -3760,13 +3963,17 @@ struct ZbWinNativeViewer {
     static LRESULT CALLBACK ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<ZbWinNativeViewer*>(GetPropW(hwnd, kParentProp));
         if (self && msg == WM_DROPFILES) {
+            if (self->view_only.load(std::memory_order_relaxed)) {
+                DragFinish(reinterpret_cast<HDROP>(wp));
+                return 0;
+            }
             self->HandleDropFilesMessage(reinterpret_cast<HDROP>(wp));
             return 0;
         }
         WNDPROC orig = self ? self->orig_parent_proc : nullptr;
         LRESULT res = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
         if (self) {
-            if (msg == WM_SIZE || msg == WM_DPICHANGED) {
+            if (msg == WM_SIZE || msg == WM_DPICHANGED || msg == WM_EXITSIZEMOVE) {
                 self->UpdateVideoRectAndRegion();
             } else if (msg == WM_MOVE) {
                 self->UpdateFloatingOverlays();
@@ -3975,7 +4182,6 @@ struct ZbWinNativeViewer {
         sc_out_view.Reset();
         vp.Reset();
         vp_enum.Reset();
-        upload_nv12.Reset();
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -4128,8 +4334,46 @@ struct ZbWinNativeViewer {
         return false;
     }
 
+    void CacheLastFrameGpu(ID3D11Texture2D* tex, UINT subresource_idx, uint32_t disp_w, uint32_t disp_h) {
+        if (!tex || !device || !ctx || tex == last_frame_nv12.Get()) return;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        if (td.Format != DXGI_FORMAT_NV12 || td.Width < 2 || td.Height < 2) return;
+        bool need_alloc = !last_frame_nv12;
+        if (last_frame_nv12) {
+            D3D11_TEXTURE2D_DESC existing{};
+            last_frame_nv12->GetDesc(&existing);
+            if (existing.Width != td.Width || existing.Height != td.Height) {
+                last_frame_nv12.Reset();
+                need_alloc = true;
+            }
+        }
+        if (need_alloc) {
+            D3D11_TEXTURE2D_DESC nd{};
+            nd.Width = td.Width;
+            nd.Height = td.Height;
+            nd.MipLevels = 1;
+            nd.ArraySize = 1;
+            nd.Format = DXGI_FORMAT_NV12;
+            nd.SampleDesc.Count = 1;
+            nd.Usage = D3D11_USAGE_DEFAULT;
+            nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&nd, nullptr, &last_frame_nv12))) {
+                return;
+            }
+        }
+        // Pure GPU-to-GPU VRAM copy (zero CPU readback!) so window resize & WM_PAINT can
+        // immediately re-present at any aspect ratio even on a 0fps static remote desktop.
+        ctx->CopySubresourceRegion(last_frame_nv12.Get(), 0, 0, 0, 0, tex, subresource_idx, nullptr);
+        last_frame_w = disp_w;
+        last_frame_h = disp_h;
+    }
+
     bool PresentNv12Texture(ID3D11Texture2D* tex, UINT subresource_idx, uint32_t w, uint32_t h) {
         ResizeSwapChainIfNeeded();
+        if (tex != last_frame_nv12.Get()) {
+            CacheLastFrameGpu(tex, subresource_idx, w, h);
+        }
         D3D11_TEXTURE2D_DESC td{};
         tex->GetDesc(&td);
         const uint32_t tex_w = std::max(w, td.Width);
@@ -4552,18 +4796,33 @@ struct ZbWinNativeViewer {
 
         while (!stop_flag.load(std::memory_order_acquire)) {
             RxFrame frame;
+            bool has_frame = false;
             {
                 std::unique_lock<std::mutex> lk(rx_mu);
                 rx_cv.wait(lk, [this]() {
-                    return stop_flag.load(std::memory_order_acquire) || rx_eof || !rx_queue.empty();
+                    return stop_flag.load(std::memory_order_acquire) ||
+                           rx_eof ||
+                           !rx_queue.empty() ||
+                           need_resize.load(std::memory_order_acquire) ||
+                           need_repaint.load(std::memory_order_acquire);
                 });
                 if (stop_flag.load(std::memory_order_acquire)) break;
-                if (rx_queue.empty()) {
-                    if (rx_eof) break;
-                    continue;
+                if (!rx_queue.empty()) {
+                    frame = std::move(rx_queue.front());
+                    rx_queue.pop_front();
+                    has_frame = true;
+                } else if (rx_eof) {
+                    break;
                 }
-                frame = std::move(rx_queue.front());
-                rx_queue.pop_front();
+            }
+            if (!has_frame) {
+                need_repaint.store(false, std::memory_order_release);
+                if (last_frame_nv12 && last_frame_w > 0 && last_frame_h > 0) {
+                    PresentNv12Texture(last_frame_nv12.Get(), 0, last_frame_w, last_frame_h);
+                } else {
+                    ResizeSwapChainIfNeeded();
+                }
+                continue;
             }
             rx_space_cv.notify_one();
 
@@ -4622,6 +4881,7 @@ struct ZbWinNativeViewer {
         sc_out_view.Reset();
         vp.Reset();
         vp_enum.Reset();
+        last_frame_nv12.Reset();
         upload_nv12.Reset();
         swap_chain.Reset();
         video_ctx.Reset();
@@ -4881,6 +5141,18 @@ __declspec(dllexport) void zb_win_viewer_send_input(
 __declspec(dllexport) void zb_win_viewer_set_fill(ZbWinNativeViewer* v, int32_t fill) {
     if (!v) return;
     v->fill_viewport.store(fill != 0, std::memory_order_relaxed);
+    v->RequestRepaint(false);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_link_info(
+    ZbWinNativeViewer* v, int32_t link_badge, uint32_t rtt_x10) {
+    if (!v) return;
+    v->SetLinkInfo(link_badge, rtt_x10);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_view_only(ZbWinNativeViewer* v, int32_t enabled) {
+    if (!v) return;
+    v->SetViewOnly(enabled != 0);
 }
 
 __declspec(dllexport) void zb_win_viewer_set_popover_hole(
@@ -4997,6 +5269,50 @@ __declspec(dllexport) int32_t zb_win_window_state_init(int32_t is_viewer) {
 
 __declspec(dllexport) void zb_win_window_state_save() {
     g_win_state_mgr.SaveNow();
+}
+
+__declspec(dllexport) int32_t zb_win_set_autostart(int32_t enabled) {
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0,
+            KEY_SET_VALUE,
+            &hkey) != ERROR_SUCCESS) {
+        return 0;
+    }
+    LSTATUS st = ERROR_SUCCESS;
+    if (enabled != 0) {
+        wchar_t exe_path[MAX_PATH * 2]{};
+        DWORD n = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(sizeof(exe_path) / sizeof(exe_path[0])));
+        if (n == 0 || n >= static_cast<DWORD>(sizeof(exe_path) / sizeof(exe_path[0]))) {
+            RegCloseKey(hkey);
+            return 0;
+        }
+        std::wstring cmd = L"\"";
+        cmd.append(exe_path, n);
+        cmd += L"\" --autostart";
+        const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        st = RegSetValueExW(
+            hkey, L"ZeroBound", 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+    } else {
+        st = RegDeleteValueW(hkey, L"ZeroBound");
+        if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+    }
+    RegCloseKey(hkey);
+    return st == ERROR_SUCCESS ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t zb_win_set_prevent_sleep(int32_t enabled) {
+    EXECUTION_STATE flags = enabled != 0
+        ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        : ES_CONTINUOUS;
+    return SetThreadExecutionState(flags) != 0 ? 1 : 0;
+}
+
+__declspec(dllexport) void zb_win_tray_configure(int32_t close_to_tray, int32_t start_hidden) {
+    g_win_state_mgr.ConfigureTray(close_to_tray != 0, start_hidden != 0);
 }
 
 __declspec(dllexport) void zb_win_viewer_destroy(ZbWinNativeViewer* v) {

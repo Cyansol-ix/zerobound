@@ -17,6 +17,10 @@ class ViewerPrefs {
     this.superScreenEnabled = false,
     this.autoHideTopBar = false,
     this.showStatsHud = true,
+    this.autoStart = false,
+    this.preventSleep = true,
+    this.closeToTray = true,
+    this.viewOnlyMode = false,
   });
 
   final bool followHostResolution;
@@ -28,6 +32,10 @@ class ViewerPrefs {
   final bool superScreenEnabled;
   final bool autoHideTopBar;
   final bool showStatsHud;
+  final bool autoStart;
+  final bool preventSleep;
+  final bool closeToTray;
+  final bool viewOnlyMode;
 
   ViewerPrefs copyWith({
     bool? followHostResolution,
@@ -39,6 +47,10 @@ class ViewerPrefs {
     bool? superScreenEnabled,
     bool? autoHideTopBar,
     bool? showStatsHud,
+    bool? autoStart,
+    bool? preventSleep,
+    bool? closeToTray,
+    bool? viewOnlyMode,
   }) {
     return ViewerPrefs(
       followHostResolution: followHostResolution ?? this.followHostResolution,
@@ -50,6 +62,10 @@ class ViewerPrefs {
       superScreenEnabled: superScreenEnabled ?? this.superScreenEnabled,
       autoHideTopBar: autoHideTopBar ?? this.autoHideTopBar,
       showStatsHud: showStatsHud ?? this.showStatsHud,
+      autoStart: autoStart ?? this.autoStart,
+      preventSleep: preventSleep ?? this.preventSleep,
+      closeToTray: closeToTray ?? this.closeToTray,
+      viewOnlyMode: viewOnlyMode ?? this.viewOnlyMode,
     );
   }
 
@@ -63,6 +79,10 @@ class ViewerPrefs {
         'superScreenEnabled': superScreenEnabled,
         'autoHideTopBar': autoHideTopBar,
         'showStatsHud': showStatsHud,
+        'autoStart': autoStart,
+        'preventSleep': preventSleep,
+        'closeToTray': closeToTray,
+        'viewOnlyMode': viewOnlyMode,
       };
 
   static ViewerPrefs fromJson(Map<String, Object?> json) {
@@ -80,6 +100,10 @@ class ViewerPrefs {
       superScreenEnabled: (json['superScreenEnabled'] as bool?) ?? false,
       autoHideTopBar: (json['autoHideTopBar'] as bool?) ?? false,
       showStatsHud: (json['showStatsHud'] as bool?) ?? true,
+      autoStart: (json['autoStart'] as bool?) ?? false,
+      preventSleep: (json['preventSleep'] as bool?) ?? true,
+      closeToTray: (json['closeToTray'] as bool?) ?? true,
+      viewOnlyMode: (json['viewOnlyMode'] as bool?) ?? false,
     );
   }
 

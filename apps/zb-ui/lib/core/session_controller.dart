@@ -221,6 +221,10 @@ class SessionController extends ChangeNotifier {
     _superScreenEnabled = prefs.superScreenEnabled;
     _autoHideTopBar = prefs.autoHideTopBar;
     _showStatsHud = prefs.showStatsHud;
+    _autoStart = prefs.autoStart;
+    _preventSleep = prefs.preventSleep;
+    _closeToTray = prefs.closeToTray;
+    _viewOnlyMode = prefs.viewOnlyMode;
     _streamConfig = _streamConfig.copyWith(
       width: prefs.width,
       height: prefs.height,
@@ -240,6 +244,10 @@ class SessionController extends ChangeNotifier {
       superScreenEnabled: _superScreenEnabled,
       autoHideTopBar: _autoHideTopBar,
       showStatsHud: _showStatsHud,
+      autoStart: _autoStart,
+      preventSleep: _preventSleep,
+      closeToTray: _closeToTray,
+      viewOnlyMode: _viewOnlyMode,
     ).saveSync();
   }
 
@@ -279,11 +287,16 @@ class SessionController extends ChangeNotifier {
   // Live desktop stream over TCP (matched to MacLiveHost/MainFlutterWindowLive & live_host.rs).
   static const MethodChannel _macVideoChannel = MethodChannel('com.zerobound/live_video');
   static const MethodChannel _macPermChannel = MethodChannel('com.zerobound/permissions');
+  static const MethodChannel _macSystemChannel = MethodChannel('com.zerobound/system');
   bool _macScreenRecordingGranted = true;
   bool _macAccessibilityGranted = true;
   bool _winSuperScreenDriverInstalled = false;
   bool _superScreenEnabled = false;
   bool _followHostResolution = true;
+  bool _autoStart = false;
+  bool _preventSleep = true;
+  bool _closeToTray = true;
+  bool _viewOnlyMode = false;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
   WinNativeViewer? _winNativeViewer;
@@ -359,6 +372,10 @@ class SessionController extends ChangeNotifier {
   bool get isFullscreen => _isFullscreen;
   bool get autoHideTopBar => _autoHideTopBar;
   bool get showStatsHud => _showStatsHud;
+  bool get autoStart => _autoStart;
+  bool get preventSleep => _preventSleep;
+  bool get closeToTray => _closeToTray;
+  bool get viewOnlyMode => _viewOnlyMode;
   bool get fileDropHovering => _fileDropHovering;
   ActiveDragTransferStatus? get activeDragTransfer => _activeDragTransfer;
   set onNativeVideoClicked(VoidCallback? cb) => _onNativeVideoClicked = cb;
@@ -424,6 +441,114 @@ class SessionController extends ChangeNotifier {
     _persistViewerPrefs();
     notifyListeners();
   }
+
+  Future<void> setAutoStart(bool enabled) async {
+    if (_autoStart == enabled) return;
+    _autoStart = enabled;
+    _persistViewerPrefs();
+    if (Platform.isWindows) {
+      WinNativeViewer.setAutoStart(enabled);
+    } else if (Platform.isMacOS) {
+      try {
+        await _macSystemChannel.invokeMethod<bool>(
+          'setAutoStart',
+          <String, Object>{'enabled': enabled},
+        );
+      } on Object {
+        // Ignore if native channel is absent in tests.
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> setPreventSleep(bool enabled) async {
+    if (_preventSleep == enabled) return;
+    _preventSleep = enabled;
+    _persistViewerPrefs();
+    await _applyPreventSleepNative(enabled);
+    notifyListeners();
+  }
+
+  Future<void> _applyPreventSleepNative(bool enabled) async {
+    if (Platform.isWindows) {
+      WinNativeViewer.setPreventSleep(enabled);
+    } else if (Platform.isMacOS) {
+      try {
+        await _macSystemChannel.invokeMethod<bool>(
+          'setPreventSleep',
+          <String, Object>{'enabled': enabled},
+        );
+      } on Object {
+        // Ignore in tests.
+      }
+    }
+  }
+
+  Future<void> setCloseToTray(bool enabled) async {
+    if (_closeToTray == enabled) return;
+    _closeToTray = enabled;
+    _persistViewerPrefs();
+    await _applyCloseBehaviorNative(closeToTray: enabled, startHidden: false);
+    notifyListeners();
+  }
+
+  Future<void> _applyCloseBehaviorNative({
+    required bool closeToTray,
+    required bool startHidden,
+  }) async {
+    if (Platform.isWindows) {
+      WinNativeViewer.configureTray(closeToTray: closeToTray, startHidden: startHidden);
+    } else if (Platform.isMacOS) {
+      try {
+        await _macSystemChannel.invokeMethod<bool>(
+          'configureCloseBehavior',
+          <String, Object>{
+            'closeToTray': closeToTray,
+            'startHidden': startHidden,
+          },
+        );
+      } on Object {
+        // Ignore in tests.
+      }
+    }
+  }
+
+  Future<void> _syncMacViewOnly(bool enabled) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _macSystemChannel.invokeMethod<void>(
+        'setViewOnly',
+        <String, Object>{'enabled': enabled},
+      );
+    } on Object {
+      // Ignore if native channel is absent in tests.
+    }
+  }
+
+  void setViewOnlyMode(bool enabled) {
+    if (_viewOnlyMode == enabled) return;
+    _viewOnlyMode = enabled;
+    if (enabled) {
+      releaseAllKeys();
+    }
+    _winNativeViewer?.setViewOnly(enabled);
+    unawaited(_syncMacViewOnly(enabled));
+    _persistViewerPrefs();
+    notifyListeners();
+  }
+
+  static int _linkBadgeToNativeInt(ZbLinkBadge badge) {
+    switch (badge) {
+      case ZbLinkBadge.lanDirect:
+        return 0;
+      case ZbLinkBadge.ipv6P2p:
+        return 1;
+      case ZbLinkBadge.natPunchP2p:
+        return 2;
+      case ZbLinkBadge.relayFallback:
+        return 3;
+    }
+  }
   int get remoteScreenWidth => _remoteScreenWidth;
   int get remoteScreenHeight => _remoteScreenHeight;
   int get jpegQuality => _jpegQuality;
@@ -461,6 +586,7 @@ class SessionController extends ChangeNotifier {
       bitrateKbps: _metrics.bitrateKbps,
       packetLossPct: _metrics.packetLossPct,
     );
+    _winNativeViewer?.setLinkInfo(_linkBadgeToNativeInt(badge), _liveRttMs);
     notifyListeners();
   }
 
@@ -507,7 +633,23 @@ class SessionController extends ChangeNotifier {
   /// Initializes desktop background services: local LAN IP detection, auto-launching bundled
   /// `zb-agent` (replacing any stale older `zb-agent` on macOS so TCC permissions are inherited),
   /// and starting UDP `47988` LAN broadcast discovery.
-  Future<void> initializeDesktopServices() async {
+  Future<void> initializeDesktopServices({bool startHidden = false}) async {
+    await _applyPreventSleepNative(_preventSleep);
+    await _applyCloseBehaviorNative(closeToTray: _closeToTray, startHidden: startHidden);
+    if (_autoStart) {
+      if (Platform.isWindows) {
+        WinNativeViewer.setAutoStart(true);
+      } else if (Platform.isMacOS) {
+        try {
+          await _macSystemChannel.invokeMethod<bool>(
+            'setAutoStart',
+            <String, Object>{'enabled': true},
+          );
+        } on Object {
+          // Ignore in tests.
+        }
+      }
+    }
     await _detectLocalLanIp();
     if (Platform.isMacOS) {
       // Ensure the bundled zb-agent matches this ZeroBound.app build and inherits TCC permissions.
@@ -1539,12 +1681,14 @@ class SessionController extends ChangeNotifier {
             final rh = (map['remoteH'] as num?)?.toInt();
             if (rw != null && rw > 0) _remoteScreenWidth = rw;
             if (rh != null && rh > 0) _remoteScreenHeight = rh;
-            _liveRttMs = rtt;
+            if (_externalLinkBadgeOverride == null) {
+              _liveRttMs = rtt;
+            }
             _metrics = ZbSessionMetrics(
               sessionId: _activeSessionId,
               linkBadge: _metrics.linkBadge,
-              rttMs: rtt,
-              pipelineLatencyMs: rtt + 2.5,
+              rttMs: _liveRttMs,
+              pipelineLatencyMs: _liveRttMs + 2.5,
               fps: fps,
               bitrateKbps: kbps,
               packetLossPct: 0.0,
@@ -1617,6 +1761,7 @@ class SessionController extends ChangeNotifier {
             final packedB = ((_streamConfig.height & 0xFFFF) << 16) | (_streamConfig.fps & 0xFFFF);
             _sendLiveInput(8, _streamConfig.width, packedB);
           }
+          unawaited(_syncMacViewOnly(_viewOnlyMode));
           notifyListeners();
           return true;
         }
@@ -1680,6 +1825,11 @@ class SessionController extends ChangeNotifier {
             bitrateKbps: snap.bitrateKbps,
             packetLossPct: 0.0,
           );
+          nativeViewer.setLinkInfo(
+            _linkBadgeToNativeInt(_metrics.linkBadge),
+            _externalLinkBadgeOverride != null ? _liveRttMs : 0.0,
+          );
+          nativeViewer.setViewOnly(_viewOnlyMode);
           nativeViewer.setStatsHudVisible(_showStatsHud);
           nativeViewer.show();
           if (_superScreenEnabled) {
@@ -2024,7 +2174,9 @@ class SessionController extends ChangeNotifier {
         _decodeEngineBadge = nextBadge;
         _remoteScreenWidth = snap.remoteWidth;
         _remoteScreenHeight = snap.remoteHeight;
-        _liveRttMs = snap.rttMs > 0 ? snap.rttMs : _liveRttMs;
+        if (_externalLinkBadgeOverride == null && snap.rttMs > 0) {
+          _liveRttMs = snap.rttMs;
+        }
         _metrics = ZbSessionMetrics(
           sessionId: _activeSessionId,
           linkBadge: _metrics.linkBadge,
@@ -2071,7 +2223,7 @@ class SessionController extends ChangeNotifier {
   }
 
   void pullRemoteSelectedFiles({bool fromEdgeDrag = false}) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     final winV = _winNativeViewer;
     if (winV != null) {
       winV.pullRemoteFiles();
@@ -2261,7 +2413,7 @@ class SessionController extends ChangeNotifier {
   // --- Hot-Path Input Dispatch with Local Anti-Stuck-Key Bitset Tracking ---
 
   void sendMouseAbs(int normX, int normY, {bool immediate = false}) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
       _ffi.pushMouseAbs(_activeSessionId, normX, normY);
       return;
@@ -2275,14 +2427,14 @@ class SessionController extends ChangeNotifier {
   }
 
   void sendMouseRel(int dx, int dy) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
       _ffi.pushMouseRel(_activeSessionId, dx, dy);
     }
   }
 
   void sendMouseButton(int button, bool pressed) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     if (pressed) {
       _pressedMouseButtons.add(button);
     } else {
@@ -2296,12 +2448,12 @@ class SessionController extends ChangeNotifier {
   }
 
   void sendMouseWheel(int dx, int dy) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     _sendLiveInput(3, dx, dy);
   }
 
   void sendKey(int hidScancode, bool pressed, {int modifiers = 0}) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     if (pressed) {
       _pressedHidKeys.add(hidScancode);
     } else {
@@ -2324,7 +2476,7 @@ class SessionController extends ChangeNotifier {
     required int rx,
     required int ry,
   }) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     _ffi.pushGamepad(
       sessionId: _activeSessionId,
       slotIndex: slotIndex,
@@ -2340,7 +2492,7 @@ class SessionController extends ChangeNotifier {
 
   /// Sends `Ctrl+Alt+Del` SAS sequence or triggers remote shortcut via `0x03`/`0x04`.
   void sendShortcutCombo(List<int> hidCodes) {
-    if (!isStreaming) return;
+    if (!isStreaming || _viewOnlyMode) return;
     for (final code in hidCodes) {
       sendKey(code, true);
     }
@@ -2481,6 +2633,10 @@ class SessionController extends ChangeNotifier {
 
     if (isStreaming) {
       await disconnect();
+    }
+    await _applyPreventSleepNative(false);
+    if (Platform.isWindows) {
+      WinNativeViewer.configureTray(closeToTray: false, startHidden: false);
     }
 
     LocalDaemonIpcClient? client;

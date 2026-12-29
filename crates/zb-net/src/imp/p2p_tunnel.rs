@@ -7,17 +7,17 @@
 //! `MainFlutterWindowLive` / `zb_live_h264_win`) stream seamlessly across arbitrary NATs without
 //! modifying any Milestone 0 locked contract files.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use zb_crypto::{
     AntiReplayTracker, CipherSuite, InMemoryTrustStore, LocalDeviceKeypair, NoiseHandshakeSession,
     NoiseIkSession, SessionAead, TrustStore, TrustedPeerRecord, ZbAeadCipher, expand_seq_64,
@@ -55,7 +55,13 @@ const OUTER_HDR_BYTES: usize = 12;
 const MAX_TUNNEL_PLAINTEXT_BYTES: usize = 1140; // 12 + 1140 + 16 = 1168B <= 1200B MTU
 const INNER_DATA_HDR_BYTES: usize = 4; // [stream_seq: u32]
 const INNER_ACK_BYTES: usize = 12; // [ack_seq: u32][sack_bits: u64]
-const MAX_INFLIGHT_PACKETS: usize = 256;
+const MAX_INFLIGHT_PACKETS: usize = 512;
+const PUNCH_TEMP_SOCK_BUF_BYTES: usize = 64 * 1024;
+const ACK_EVERY_N_PACKETS: u32 = 16;
+const MAX_PACKET_RETRANSMITS: u32 = 64;
+const MAX_RX_REORDER_PACKETS: usize = 2048;
+const MAX_LOCAL_TCP_BACKLOG_CHUNKS: usize = 2048;
+const PEER_INACTIVITY_TIMEOUT_SECS: u64 = 45;
 const CGNAT_KEEPALIVE_SECS: u64 = 15;
 const RELAY_UPGRADE_INTERVAL_SECS: u64 = 30;
 const HANDSHAKE_TIMEOUT_MS: u64 = 3_500;
@@ -570,11 +576,15 @@ fn bind_dns_udp_v4_ip(bind_ip: Ipv4Addr) -> std::io::Result<std::net::UdpSocket>
     Ok(std_sock)
 }
 
-fn bind_tuned_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
+fn bind_udp_v4_ip_with_buf(
+    bind_ip: Ipv4Addr,
+    port: u16,
+    buf_bytes: usize,
+) -> std::io::Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
-    let _ = sock.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
-    let _ = sock.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    let _ = sock.set_recv_buffer_size(buf_bytes);
+    let _ = sock.set_send_buffer_size(buf_bytes);
     #[cfg(target_os = "macos")]
     if !bind_ip.is_unspecified() && !bind_ip.is_loopback() {
         if let Some(if_idx) = macos_find_ifindex_for_ip(IpAddr::V4(bind_ip)) {
@@ -589,6 +599,23 @@ fn bind_tuned_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::ne
     windows_disable_udp_connreset(&std_sock);
     std_sock.set_nonblocking(true)?;
     Ok(std_sock)
+}
+
+fn bind_tuned_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
+    bind_udp_v4_ip_with_buf(bind_ip, port, SOCKET_RECV_SEND_BUF_BYTES)
+}
+
+/// Lightweight 64 KiB socket for Tier 4 temporary symmetric punch pools (63 sockets = ~8 MB
+/// instead of ~504 MB of Windows Winsock AFD non-paged buffers); the single winning socket is
+/// immediately promoted to 4 MB via `upgrade_udp_socket_buffers`.
+fn bind_punch_udp_v4_ip(bind_ip: Ipv4Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
+    bind_udp_v4_ip_with_buf(bind_ip, port, PUNCH_TEMP_SOCK_BUF_BYTES)
+}
+
+fn upgrade_udp_socket_buffers(sock: &UdpSocket) {
+    let sock_ref = SockRef::from(sock);
+    let _ = sock_ref.set_recv_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
+    let _ = sock_ref.set_send_buffer_size(SOCKET_RECV_SEND_BUF_BYTES);
 }
 
 fn bind_tuned_udp_v4(port: u16) -> std::io::Result<std::net::UdpSocket> {
@@ -1792,7 +1819,7 @@ async fn execute_p2p_waterfall(
                     // and fire Wave 1 directly at Cone's exact `base_addr`.
                     sym_cone_target = Some(base_addr);
                     for _ in 0..(MAX_SYMMETRIC_SOCKETS - 1) {
-                        if let Ok(std_s) = bind_tuned_udp_v4_ip(sym_bind_ip, 0) {
+                        if let Ok(std_s) = bind_punch_udp_v4_ip(sym_bind_ip, 0) {
                             if let Ok(s) = UdpSocket::from_std(std_s) {
                                 sym_sockets.push(Arc::new(s));
                             }
@@ -1830,7 +1857,7 @@ async fn execute_p2p_waterfall(
                     );
                     let extra_count = (MAX_SYMMETRIC_SOCKETS - 1).min(target_ports.len());
                     for _ in 0..extra_count {
-                        if let Ok(std_s) = bind_tuned_udp_v4_ip(sym_bind_ip, 0) {
+                        if let Ok(std_s) = bind_punch_udp_v4_ip(sym_bind_ip, 0) {
                             if let Ok(s) = UdpSocket::from_std(std_s) {
                                 sym_sockets.push(Arc::new(s));
                             }
@@ -2075,6 +2102,7 @@ async fn execute_p2p_waterfall(
                 let _ = sock.send_to(&ack_bytes, peer_addr).await;
                 let _ = sock.send_to(&ack_bytes, peer_addr).await;
                 sym_sockets.clear();
+                upgrade_udp_socket_buffers(&sock);
                 return PunchHit::Direct {
                     socket: sock,
                     peer_addr,
@@ -2094,6 +2122,7 @@ async fn execute_p2p_waterfall(
 
     // If we received a verified probe from peer right before timeout, promote it to direct.
     if let Some((sock, peer_addr, badge)) = peer_probed_from {
+        upgrade_udp_socket_buffers(&sock);
         return PunchHit::Direct {
             socket: sock,
             peer_addr,
@@ -2398,11 +2427,76 @@ struct SentChunk {
     retransmits: u32,
 }
 
+struct AckSendCtx<'a> {
+    transport: &'a mut ActiveTransport,
+    tx_cipher: &'a ZbAeadCipher,
+    tx_slot: &'a mut PacketSlot,
+    transport_sid: u32,
+    tx_pkt_seq: &'a mut u64,
+}
+
+async fn send_tunnel_ack_frame(
+    ctx: AckSendCtx<'_>,
+    rx_expected_seq: u32,
+    rx_reorder: &BTreeMap<u32, (u8, Vec<u8>)>,
+    flags: u8,
+) -> bool {
+    let mut sack_bits: u64 = 0;
+    for &seq_k in rx_reorder.keys() {
+        if seq_k > rx_expected_seq {
+            let diff = seq_k - rx_expected_seq;
+            if diff <= 64 {
+                sack_bits |= 1u64 << (diff - 1);
+            }
+        }
+    }
+    let mut ack_pt = [0u8; INNER_ACK_BYTES];
+    ack_pt[0..4].copy_from_slice(&rx_expected_seq.to_le_bytes());
+    ack_pt[4..12].copy_from_slice(&sack_bits.to_le_bytes());
+    if let Ok(wire_len) = encrypt_tunnel_packet(
+        ctx.tx_cipher,
+        ctx.tx_slot,
+        TUNNEL_CH_ACK,
+        flags,
+        ctx.transport_sid,
+        *ctx.tx_pkt_seq,
+        &ack_pt,
+    ) {
+        *ctx.tx_pkt_seq += 1;
+        let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
+        return ctx
+            .transport
+            .send_packet(&ctx.tx_slot.buf[aad_start..aad_start + wire_len])
+            .await
+            .is_ok();
+    }
+    false
+}
+
+fn drain_tcp_write_backlog(
+    local_tx: &mpsc::Sender<Option<Vec<u8>>>,
+    backlog: &mut VecDeque<Option<Vec<u8>>>,
+) -> bool {
+    while let Some(front) = backlog.pop_front() {
+        match local_tx.try_send(front) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                backlog.push_front(item);
+                return true;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn run_encrypted_stream_bridge(
     mut transport: ActiveTransport,
     tx_cipher: ZbAeadCipher,
     rx_cipher: ZbAeadCipher,
-    mut local_stream: TcpStream,
+    local_stream: TcpStream,
     ctx: BridgeContext,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -2416,6 +2510,27 @@ async fn run_encrypted_stream_bridge(
         upgraded_atomic,
     } = ctx;
     let _ = local_stream.set_nodelay(true);
+    // Decouple local TCP writes from the UDP/ACK loop so brief viewer pauses (e.g. Windows
+    // SwapChain resize or D3D11VA decode bursts) NEVER block UDP intake or SACK flushing!
+    let (mut local_read, mut local_write) = local_stream.into_split();
+    let (local_tx, mut local_rx) = mpsc::channel::<Option<Vec<u8>>>(512);
+    let writer_task = tokio::spawn(async move {
+        while let Some(item) = local_rx.recv().await {
+            match item {
+                Some(chunk) => {
+                    if !chunk.is_empty() && local_write.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let _ = local_write.shutdown().await;
+                    break;
+                }
+            }
+        }
+    });
+    let mut tcp_write_backlog: VecDeque<Option<Vec<u8>>> = VecDeque::new();
+
     let mut tx_slot = Box::new(PacketSlot::default());
     let mut rx_slot = Box::new(PacketSlot::default());
     let mut replay = AntiReplayTracker::new();
@@ -2429,9 +2544,12 @@ async fn run_encrypted_stream_bridge(
     let mut tcp_read_buf = vec![0u8; MAX_TUNNEL_PLAINTEXT_BYTES - INNER_DATA_HDR_BYTES];
     let mut wire_rx_buf = [0u8; 1500];
     let mut ack_dirty = false;
+    let mut unacked_rx_count: u32 = 0;
     let mut last_tx_activity = Instant::now();
+    let mut last_rx_activity = Instant::now();
     let mut last_upgrade_try = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(8));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut upgrade_buf = [0u8; 256];
     let sender_flags = if cfg.is_host { PUNCH_FLAG_IS_HOST_SENDER } else { 0 };
 
@@ -2439,12 +2557,15 @@ async fn run_encrypted_stream_bridge(
         if *shutdown_rx.borrow() {
             break;
         }
+        if !drain_tcp_write_backlog(&local_tx, &mut tcp_write_backlog) {
+            break;
+        }
 
         let can_read_tcp = inflight.len() < MAX_INFLIGHT_PACKETS;
 
+        // Fair select (NO `biased;`): prevents high-bitrate incoming H.264 bursts from starving
+        // `tick.tick()` SACK flushes, retransmits, and outgoing control/input frames!
         tokio::select! {
-            biased;
-
             _ = shutdown_rx.changed() => {
                 break;
             }
@@ -2486,6 +2607,7 @@ async fn run_encrypted_stream_bridge(
                             &wire_rx_buf[..n],
                             transport_sid,
                         ) {
+                            last_rx_activity = Instant::now();
                             // 0-RTT Address Migration: authenticated AEAD packet from a new source
                             // atomically migrates UDP peer_addr without re-handshaking!
                             if let (ActiveTransport::Udp { peer_addr, .. }, Some(src)) =
@@ -2503,21 +2625,75 @@ async fn run_encrypted_stream_bridge(
                             if ch == TUNNEL_CH_DATA && pt.len() >= INNER_DATA_HDR_BYTES {
                                 let sseq = u32::from_le_bytes([pt[0], pt[1], pt[2], pt[3]]);
                                 let data = &pt[INNER_DATA_HDR_BYTES..];
-                                if sseq >= rx_expected_seq && !rx_reorder.contains_key(&sseq) {
+                                let is_out_of_order = sseq > rx_expected_seq;
+                                if sseq >= rx_expected_seq
+                                    && rx_reorder.len() < MAX_RX_REORDER_PACKETS
+                                    && !rx_reorder.contains_key(&sseq)
+                                {
                                     rx_reorder.insert(sseq, (flags, data.to_vec()));
                                 }
                                 ack_dirty = true;
+                                unacked_rx_count = unacked_rx_count.saturating_add(1);
 
-                                // Deliver all contiguous in-order chunks to local TCP stream
+                                // Deliver all contiguous in-order chunks to local TCP writer non-blockingly
+                                let mut got_fin = false;
                                 while let Some((f, chunk)) = rx_reorder.remove(&rx_expected_seq) {
                                     rx_expected_seq = rx_expected_seq.wrapping_add(1);
-                                    if !chunk.is_empty() && local_stream.write_all(&chunk).await.is_err() {
-                                        return;
+                                    if !chunk.is_empty() {
+                                        if tcp_write_backlog.is_empty() {
+                                            match local_tx.try_send(Some(chunk)) {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                                    tcp_write_backlog.push_back(item);
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    got_fin = true;
+                                                    break;
+                                                }
+                                            }
+                                        } else if tcp_write_backlog.len() < MAX_LOCAL_TCP_BACKLOG_CHUNKS {
+                                            tcp_write_backlog.push_back(Some(chunk));
+                                        } else {
+                                            // Local viewer stalled beyond 2048-chunk (~2.3 MB) buffer
+                                            got_fin = true;
+                                            break;
+                                        }
                                     }
                                     if (f & DATA_FLAG_FIN) != 0 {
-                                        let _ = local_stream.shutdown().await;
-                                        return;
+                                        if tcp_write_backlog.is_empty() {
+                                            let _ = local_tx.try_send(None);
+                                        } else {
+                                            tcp_write_backlog.push_back(None);
+                                        }
+                                        got_fin = true;
+                                        break;
                                     }
+                                }
+
+                                // Immediate SACK every 16 packets or on any reordering gap so
+                                // high-bitrate Win->Win streams never stall waiting for an 8ms tick!
+                                if (unacked_rx_count >= ACK_EVERY_N_PACKETS || is_out_of_order)
+                                    && send_tunnel_ack_frame(
+                                        AckSendCtx {
+                                            transport: &mut transport,
+                                            tx_cipher: &tx_cipher,
+                                            tx_slot: &mut tx_slot,
+                                            transport_sid,
+                                            tx_pkt_seq: &mut tx_pkt_seq,
+                                        },
+                                        rx_expected_seq,
+                                        &rx_reorder,
+                                        0,
+                                    )
+                                    .await
+                                {
+                                    ack_dirty = false;
+                                    unacked_rx_count = 0;
+                                    last_tx_activity = Instant::now();
+                                }
+
+                                if got_fin {
+                                    break;
                                 }
                             } else if ch == TUNNEL_CH_ACK && pt.len() >= INNER_ACK_BYTES {
                                 let cum_ack = u32::from_le_bytes([pt[0], pt[1], pt[2], pt[3]]);
@@ -2548,6 +2724,43 @@ async fn run_encrypted_stream_bridge(
                                         inflight.remove(&sacked_seq);
                                     }
                                 }
+                                // Fast retransmit the missing gap head immediately when SACK signals loss
+                                if sack_bits != 0 {
+                                    let cur_rtt_ms = (rtt_us_atomic.load(Ordering::Relaxed) / 1000).max(24) as u64;
+                                    let fast_rto = Duration::from_millis((cur_rtt_ms / 2).clamp(12, 100));
+                                    if let Some(missing) = inflight.get_mut(&cum_ack) {
+                                        if now.duration_since(missing.last_sent) >= fast_rto {
+                                            let mut rpt = Vec::with_capacity(INNER_DATA_HDR_BYTES + missing.payload.len());
+                                            rpt.extend_from_slice(&missing.stream_seq.to_le_bytes());
+                                            rpt.extend_from_slice(&missing.payload);
+                                            if let Ok(wire_len) = encrypt_tunnel_packet(
+                                                &tx_cipher,
+                                                &mut tx_slot,
+                                                TUNNEL_CH_DATA,
+                                                missing.flags,
+                                                transport_sid,
+                                                tx_pkt_seq,
+                                                &rpt,
+                                            ) {
+                                                tx_pkt_seq += 1;
+                                                let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
+                                                let _ = transport
+                                                    .send_packet(&tx_slot.buf[aad_start..aad_start + wire_len])
+                                                    .await;
+                                                missing.last_sent = now;
+                                                missing.retransmits = missing.retransmits.saturating_add(1);
+                                                last_tx_activity = now;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Reply once to a keepalive ping (with flags=0, no ping-pong loop) so
+                                // both sides keep `last_rx_activity` fresh during 0fps static idle!
+                                if (flags & ACK_FLAG_KEEPALIVE) != 0
+                                    && last_tx_activity.elapsed() >= Duration::from_secs(5)
+                                {
+                                    ack_dirty = true;
+                                }
                                 if let Some(rtt) = sample_rtt_us {
                                     let prev = rtt_us_atomic.load(Ordering::Relaxed);
                                     let smooth = if prev == 0 { rtt } else { (prev * 7 + rtt) / 8 };
@@ -2564,7 +2777,7 @@ async fn run_encrypted_stream_bridge(
             }
 
             // 2. Outgoing plaintext bytes from local H.264 Host or Viewer TCP loopback
-            read_res = local_stream.read(&mut tcp_read_buf), if can_read_tcp => {
+            read_res = local_read.read(&mut tcp_read_buf), if can_read_tcp => {
                 match read_res {
                     Ok(0) => {
                         let sseq = next_stream_seq;
@@ -2626,34 +2839,30 @@ async fn run_encrypted_stream_bridge(
             _ = tick.tick() => {
                 let now = Instant::now();
 
-                // Immediate SACK flush
+                // Dead-peer watchdog: avoid permanent freeze if peer disappears mid-session
+                if last_rx_activity.elapsed() >= Duration::from_secs(PEER_INACTIVITY_TIMEOUT_SECS) {
+                    break;
+                }
+
+                // Immediate SACK flush or 15s CGNAT keepalive
                 if ack_dirty || last_tx_activity.elapsed() >= Duration::from_secs(CGNAT_KEEPALIVE_SECS) {
-                    let mut sack_bits: u64 = 0;
-                    for &seq_k in rx_reorder.keys() {
-                        if seq_k > rx_expected_seq {
-                            let diff = seq_k - rx_expected_seq;
-                            if diff <= 64 {
-                                sack_bits |= 1u64 << (diff - 1);
-                            }
-                        }
-                    }
-                    let mut ack_pt = [0u8; INNER_ACK_BYTES];
-                    ack_pt[0..4].copy_from_slice(&rx_expected_seq.to_le_bytes());
-                    ack_pt[4..12].copy_from_slice(&sack_bits.to_le_bytes());
                     let flags = if ack_dirty { 0 } else { ACK_FLAG_KEEPALIVE };
-                    if let Ok(wire_len) = encrypt_tunnel_packet(
-                        &tx_cipher,
-                        &mut tx_slot,
-                        TUNNEL_CH_ACK,
+                    if send_tunnel_ack_frame(
+                        AckSendCtx {
+                            transport: &mut transport,
+                            tx_cipher: &tx_cipher,
+                            tx_slot: &mut tx_slot,
+                            transport_sid,
+                            tx_pkt_seq: &mut tx_pkt_seq,
+                        },
+                        rx_expected_seq,
+                        &rx_reorder,
                         flags,
-                        transport_sid,
-                        tx_pkt_seq,
-                        &ack_pt,
-                    ) {
-                        tx_pkt_seq += 1;
-                        let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
-                        let _ = transport.send_packet(&tx_slot.buf[aad_start..aad_start + wire_len]).await;
+                    )
+                    .await
+                    {
                         ack_dirty = false;
+                        unacked_rx_count = 0;
                         last_tx_activity = now;
                     }
                 }
@@ -2662,8 +2871,13 @@ async fn run_encrypted_stream_bridge(
                 let cur_rtt_ms = (rtt_us_atomic.load(Ordering::Relaxed) / 1000).max(16) as u64;
                 let rto = Duration::from_millis((cur_rtt_ms * 2).clamp(24, 250));
                 let mut resend_count = 0usize;
+                let mut peer_unresponsive = false;
                 for chunk in inflight.values_mut() {
-                    if resend_count >= 12 {
+                    if chunk.retransmits >= MAX_PACKET_RETRANSMITS {
+                        peer_unresponsive = true;
+                        break;
+                    }
+                    if resend_count >= 16 {
                         break;
                     }
                     if now.duration_since(chunk.last_sent) >= rto {
@@ -2687,6 +2901,9 @@ async fn run_encrypted_stream_bridge(
                             resend_count += 1;
                         }
                     }
+                }
+                if peer_unresponsive {
+                    break;
                 }
 
                 // Tier 5 -> Direct P2P 30-second silent background upgrader (0-RTT SessionID switchover)
@@ -2751,6 +2968,22 @@ async fn run_encrypted_stream_bridge(
                 }
             }
         }
+    }
+    for item in tcp_write_backlog {
+        if tokio::time::timeout(Duration::from_millis(50), local_tx.send(item))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    drop(local_tx);
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(Duration::from_millis(150), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
     }
 }
 
