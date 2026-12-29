@@ -461,17 +461,56 @@ class CloudSignalClient extends ChangeNotifier {
     }
   }
 
-  /// Registers a new ZeroBound account on the Cloudflare SignalHub Worker and connects immediately.
+  /// Sends a 6-digit email verification code via Resend API on the Cloudflare SignalHub Worker.
+  Future<({String? error, int cooldownSec})> sendRegisterCode({
+    required String signalUrl,
+    required String email,
+  }) async {
+    final httpBase = normalizeSignalHttpBase(signalUrl);
+    if (httpBase.isEmpty) {
+      return (error: '未配置信令服务地址', cooldownSec: 0);
+    }
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final uri = Uri.parse('$httpBase/api/auth/send-code');
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(<String, String>{'email': email.trim()}));
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final bodyText = await utf8.decoder.bind(resp).join();
+      final decoded = jsonDecode(bodyText);
+      if (decoded is! Map<String, Object?>) {
+        return (error: '信令服务器返回格式异常 (HTTP ${resp.statusCode})', cooldownSec: 0);
+      }
+      if (resp.statusCode != 200 || decoded['ok'] != true) {
+        final retrySec = (decoded['retryAfterSec'] as num?)?.toInt() ?? 0;
+        final msg = (decoded['message'] as String?) ??
+            (decoded['error'] as String?) ??
+            '发送验证码失败 (HTTP ${resp.statusCode})';
+        return (error: msg, cooldownSec: retrySec);
+      }
+      final cooldown = (decoded['cooldownSec'] as num?)?.toInt() ?? 60;
+      return (error: null, cooldownSec: cooldown);
+    } on Object catch (err) {
+      return (error: '无法连接信令服务: $err', cooldownSec: 0);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Registers a new ZeroBound account with a verified 6-digit email OTP and connects immediately.
   Future<String?> registerAccount({
     required String signalUrl,
     required String username,
     required String password,
+    required String verificationCode,
   }) async {
     return _authenticate(
       path: '/api/auth/register',
       signalUrl: signalUrl,
       username: username,
       password: password,
+      verificationCode: verificationCode,
     );
   }
 
@@ -494,6 +533,7 @@ class CloudSignalClient extends ChangeNotifier {
     required String signalUrl,
     required String username,
     required String password,
+    String? verificationCode,
   }) async {
     final httpBase = normalizeSignalHttpBase(signalUrl);
     if (httpBase.isEmpty) {
@@ -505,8 +545,11 @@ class CloudSignalClient extends ChangeNotifier {
       final req = await client.postUrl(uri);
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(<String, String>{
+        'email': username.trim(),
         'username': username.trim(),
         'password': password,
+        if (verificationCode != null && verificationCode.trim().isNotEmpty)
+          'code': verificationCode.trim(),
       }));
       final resp = await req.close().timeout(const Duration(seconds: 10));
       final bodyText = await utf8.decoder.bind(resp).join();

@@ -13,6 +13,7 @@ class AllDevicesPage extends StatelessWidget {
     super.key,
     required this.controller,
     required this.onConnectHost,
+    required this.onWatchHost,
     required this.onInspectHost,
     required this.onOpenRemoteAssist,
     required this.onOpenSettings,
@@ -21,6 +22,7 @@ class AllDevicesPage extends StatelessWidget {
 
   final SessionController controller;
   final Future<void> Function(DiscoveredHost host) onConnectHost;
+  final Future<void> Function(DiscoveredHost host) onWatchHost;
   final void Function(DiscoveredHost host) onInspectHost;
   final VoidCallback onOpenRemoteAssist;
   final VoidCallback onOpenSettings;
@@ -329,6 +331,7 @@ class AllDevicesPage extends StatelessWidget {
                                     host: host,
                                     connecting: connecting,
                                     onConnect: () => unawaited(onConnectHost(host)),
+                                    onWatchOnly: () => unawaited(onWatchHost(host)),
                                     onInspect: () => onInspectHost(host),
                                   ),
                                 ),
@@ -422,12 +425,14 @@ class _DeviceGridCard extends StatelessWidget {
     required this.host,
     required this.connecting,
     required this.onConnect,
+    required this.onWatchOnly,
     required this.onInspect,
   });
 
   final DiscoveredHost host;
   final bool connecting;
   final VoidCallback onConnect;
+  final VoidCallback onWatchOnly;
   final VoidCallback onInspect;
 
   @override
@@ -618,12 +623,30 @@ class _DeviceGridCard extends StatelessWidget {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: '纯观看模式（仅看画面不操控）',
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF0F766E),
+                          side: const BorderSide(color: Color(0xFF99F6E4)),
+                          backgroundColor: const Color(0xFFF0FDFA),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                        ),
+                        onPressed: (connecting || !host.isOnline) ? null : onWatchOnly,
+                        icon: const Icon(Icons.visibility_outlined, size: 15),
+                        label: const Text('观看', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     OutlinedButton(
                       style: OutlinedButton.styleFrom(
                         foregroundColor: const Color(0xFF475569),
                         side: const BorderSide(color: Color(0xFFE2E8F0)),
-                        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(9),
                         ),

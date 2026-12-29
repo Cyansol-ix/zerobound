@@ -30,6 +30,7 @@ test('src/index.ts implements PBKDF2 auth, HMAC tokens, real-time presence, punc
   for (const required of [
     'PBKDF2',
     'constantTimeEqual',
+    '/api/auth/send-code',
     '/api/auth/register',
     '/api/auth/login',
     '/api/account/devices',
@@ -42,6 +43,15 @@ test('src/index.ts implements PBKDF2 auth, HMAC tokens, real-time presence, punc
     'skipPortMap',
     'pending_punches',
     'reg_rate_limits',
+    'email_verifications',
+    'otp_rate_limits',
+    'RESEND_API_KEY',
+    'https://api.resend.com/emails',
+    'email_service_unconfigured',
+    'verification_code_expired',
+    'verification_code_mismatch',
+    'verification_code_locked',
+    'generateSixDigitOtp',
     'validateRegistrationEmail',
     'isReservedAccountLocalPart',
     'reserved_username',
@@ -62,6 +72,26 @@ test('email registration validation rejects non-emails, reserved names (admin/ro
   const toml = fs.readFileSync(path.join(rootDir, 'wrangler.toml'), 'utf8');
   assert.match(toml, /head_sampling_rate\s*=\s*0\.01/);
   assert.match(toml, /\[observability\.traces\]\s*enabled\s*=\s*false/);
+  assert.match(toml, /EMAIL_FROM\s*=/);
+});
+
+test('CSPRNG 6-digit OTP generation produces uniform 6-digit strings', () => {
+  const buf = new Uint32Array(1);
+  const seen = new Set();
+  for (let i = 0; i < 64; i++) {
+    let v = 0;
+    for (;;) {
+      crypto.getRandomValues(buf);
+      if (buf[0] < 4_294_000_000) {
+        v = buf[0] % 1_000_000;
+        break;
+      }
+    }
+    const otp = String(v).padStart(6, '0');
+    assert.match(otp, /^[0-9]{6}$/);
+    seen.add(otp);
+  }
+  assert.ok(seen.size > 50, 'OTP generator must not return constant codes');
 });
 
 test('PBKDF2-SHA256 100k roundtrip matches and rejects wrong password', async () => {

@@ -501,7 +501,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent ev) {
     if (widget.controller.viewOnlyMode) return KeyEventResult.ignored;
-    final hid = ev.physicalKey.usbHidUsage & 0xFF;
+    final usage = ev.physicalKey.usbHidUsage;
+    // Strictly forward USB HID Usage Page 0x07 (Keyboard/Keypad, including Numpad 0x53..0x67,
+    // F1-F12 0x3A..0x45, and navigation keys 0x49..0x52) without Consumer-page collisions.
+    if ((usage & 0xFFFF0000) != 0x00070000) return KeyEventResult.ignored;
+    final hid = usage & 0xFF;
     if (hid == 0) return KeyEventResult.ignored;
     if (ev is KeyDownEvent || ev is KeyRepeatEvent) {
       widget.controller.sendKey(hid, true);

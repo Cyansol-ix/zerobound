@@ -19,6 +19,7 @@ class _ViewerLaunchArgs {
     required this.displayName,
     this.pin,
     this.isP2p = false,
+    this.viewOnly = false,
     this.signalUrl = '',
     this.accountToken = '',
     this.targetDeviceId = '',
@@ -30,6 +31,7 @@ class _ViewerLaunchArgs {
   final String displayName;
   final String? pin;
   final bool isP2p;
+  final bool viewOnly;
   final String signalUrl;
   final String accountToken;
   final String targetDeviceId;
@@ -44,6 +46,7 @@ class _ViewerLaunchArgs {
         displayName: env['ZB_VIEWER_NAME'] ?? '远程桌面',
         pin: env['ZB_VIEWER_PIN'],
         isP2p: env['ZB_VIEWER_P2P'] == '1',
+        viewOnly: env['ZB_VIEWER_VIEW_ONLY'] == '1',
         signalUrl: env['ZB_VIEWER_SIGNAL_URL'] ?? '',
         accountToken: env['ZB_VIEWER_ACCOUNT_TOKEN'] ?? '',
         targetDeviceId: env['ZB_VIEWER_TARGET_DEVICE_ID'] ?? '',
@@ -55,6 +58,7 @@ class _ViewerLaunchArgs {
     int port = 47990;
     String name = '远程桌面';
     String? pin;
+    bool viewOnly = args.contains('--view-only');
     for (final arg in args) {
       if (arg.startsWith('--host=')) {
         host = arg.substring('--host='.length);
@@ -71,6 +75,7 @@ class _ViewerLaunchArgs {
       port: port,
       displayName: name,
       pin: pin,
+      viewOnly: viewOnly,
     );
   }
 }
@@ -128,6 +133,9 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
     // SessionController automatically loads persisted ViewerPrefs from disk so every new
     // remote window retains the user's saved resolution, FPS, quality, Super Screen & HUD!
     _controller = SessionController();
+    if (widget.launchArgs.viewOnly) {
+      _controller.setViewOnlyMode(true);
+    }
     unawaited(_startSession());
   }
 
@@ -487,7 +495,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
     );
   }
 
-  Future<void> _connectSelectedHost(DiscoveredHost host) async {
+  Future<void> _connectSelectedHost(DiscoveredHost host, {bool viewOnly = false}) async {
     if (!host.isOnline) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -502,6 +510,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           targetDeviceId: host.cloudDeviceId ?? '',
           targetCode9: host.deviceCode9,
           displayName: host.displayName,
+          viewOnly: viewOnly,
         );
         if (!launched && mounted && widget.controller.lastError != null) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -522,6 +531,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         hostAddr: host.address,
         port: host.port,
         displayName: host.displayName,
+        viewOnly: viewOnly,
       );
       if (!launched && mounted && widget.controller.lastError != null) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -530,6 +540,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
       }
       return;
     }
+    widget.controller.setViewOnlyMode(viewOnly);
     final cfg = widget.controller.streamConfig.copyWith(
       hostId: host.hostId,
       targetAddr: host.address,
@@ -827,6 +838,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
             controller: ctrl,
             host: selectedHost,
             onEnterDesktop: () => unawaited(_connectSelectedHost(selectedHost)),
+            onWatchOnly: () => unawaited(_connectSelectedHost(selectedHost, viewOnly: true)),
             onOpenSettings: () => _openSettingsModal(initialTab: 1),
             onRefreshScan: () {
               unawaited(ctrl.refreshAllDevices());
@@ -836,6 +848,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         return AllDevicesPage(
           controller: ctrl,
           onConnectHost: _connectSelectedHost,
+          onWatchHost: (DiscoveredHost h) => _connectSelectedHost(h, viewOnly: true),
           onInspectHost: (DiscoveredHost h) {
             setState(() {
               _selectedHostId = h.hostId;
@@ -850,6 +863,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         return AllDevicesPage(
           controller: ctrl,
           onConnectHost: _connectSelectedHost,
+          onWatchHost: (DiscoveredHost h) => _connectSelectedHost(h, viewOnly: true),
           onInspectHost: (DiscoveredHost h) {
             setState(() {
               _selectedHostId = h.hostId;
@@ -1073,6 +1087,7 @@ class _UuDeviceDetailPane extends StatelessWidget {
     required this.controller,
     required this.host,
     required this.onEnterDesktop,
+    required this.onWatchOnly,
     required this.onOpenSettings,
     required this.onRefreshScan,
   });
@@ -1080,6 +1095,7 @@ class _UuDeviceDetailPane extends StatelessWidget {
   final SessionController controller;
   final DiscoveredHost host;
   final VoidCallback onEnterDesktop;
+  final VoidCallback onWatchOnly;
   final VoidCallback onOpenSettings;
   final VoidCallback onRefreshScan;
 
@@ -1301,7 +1317,7 @@ class _UuDeviceDetailPane extends StatelessWidget {
                         ),
                       ),
 
-                      // Attached Action Strip (100% real working actions)
+                      // Attached 4-Column Action Strip (100% real working actions)
                       Container(
                         height: 52,
                         color: Colors.white,
@@ -1311,6 +1327,12 @@ class _UuDeviceDetailPane extends StatelessWidget {
                               icon: Icons.play_circle_outline_rounded,
                               label: '进入桌面',
                               onTap: onEnterDesktop,
+                            ),
+                            const VerticalDivider(width: 1, indent: 14, endIndent: 14),
+                            _HeroActionCell(
+                              icon: Icons.visibility_outlined,
+                              label: '观看模式',
+                              onTap: onWatchOnly,
                             ),
                             const VerticalDivider(width: 1, indent: 14, endIndent: 14),
                             _HeroActionCell(
@@ -1791,9 +1813,14 @@ class _CloudAccountDialog extends StatefulWidget {
 
 class _CloudAccountDialogState extends State<_CloudAccountDialog> {
   late final TextEditingController _userCtrl;
+  final TextEditingController _codeCtrl = TextEditingController();
   final TextEditingController _passCtrl = TextEditingController();
   bool _isRegister = false;
   bool _busy = false;
+  bool _sendingCode = false;
+  int _cooldownSec = 0;
+  Timer? _cooldownTimer;
+  String? _codeSentNotice;
   String? _error;
 
   @override
@@ -1805,9 +1832,62 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
 
   @override
   void dispose() {
+    _cooldownTimer?.cancel();
     _userCtrl.dispose();
+    _codeCtrl.dispose();
     _passCtrl.dispose();
     super.dispose();
+  }
+
+  void _startCooldown(int seconds) {
+    if (seconds <= 0) return;
+    _cooldownTimer?.cancel();
+    setState(() => _cooldownSec = seconds);
+    _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (Timer t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      if (_cooldownSec <= 1) {
+        t.cancel();
+        setState(() => _cooldownSec = 0);
+      } else {
+        setState(() => _cooldownSec -= 1);
+      }
+    });
+  }
+
+  Future<void> _requestEmailCode() async {
+    final email = _userCtrl.text.trim();
+    final emailErr = _validateRegisterEmailClient(email);
+    if (emailErr != null) {
+      setState(() {
+        _error = emailErr;
+        _codeSentNotice = null;
+      });
+      return;
+    }
+    setState(() {
+      _sendingCode = true;
+      _error = null;
+      _codeSentNotice = null;
+    });
+    final cloud = widget.controller.cloudSignal;
+    final url = cloud.account.signalUrl.trim().isNotEmpty
+        ? cloud.account.signalUrl.trim()
+        : kDefaultCloudSignalUrl;
+    final res = await cloud.sendRegisterCode(signalUrl: url, email: email);
+    if (!mounted) return;
+    setState(() => _sendingCode = false);
+    if (res.error != null) {
+      setState(() => _error = res.error);
+      if (res.cooldownSec > 0) {
+        _startCooldown(res.cooldownSec);
+      }
+    } else {
+      setState(() => _codeSentNotice = '验证码已发送至 $email，10 分钟内有效（若未收到请检查垃圾箱）');
+      _startCooldown(res.cooldownSec > 0 ? res.cooldownSec : 60);
+    }
   }
 
   static const Set<String> _reservedLocalNames = <String>{
@@ -1868,10 +1948,15 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
   Future<void> _submitAuth() async {
     final user = _userCtrl.text.trim();
     final pass = _passCtrl.text;
+    final code = _codeCtrl.text.trim();
     if (_isRegister) {
       final emailErr = _validateRegisterEmailClient(user);
       if (emailErr != null) {
         setState(() => _error = emailErr);
+        return;
+      }
+      if (!RegExp(r'^[0-9]{6}$').hasMatch(code)) {
+        setState(() => _error = '请输入 6 位邮箱验证码（请先点击「获取验证码」）');
         return;
       }
     } else if (user.length < 3) {
@@ -1891,7 +1976,12 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
         ? cloud.account.signalUrl.trim()
         : kDefaultCloudSignalUrl;
     final err = _isRegister
-        ? await cloud.registerAccount(signalUrl: url, username: user, password: pass)
+        ? await cloud.registerAccount(
+            signalUrl: url,
+            username: user,
+            password: pass,
+            verificationCode: code,
+          )
         : await cloud.loginAccount(signalUrl: url, username: user, password: pass);
     if (!mounted) return;
     if (err != null) {
@@ -2042,6 +2132,7 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                       onSelected: (_) => setState(() {
                         _isRegister = false;
                         _error = null;
+                        _codeSentNotice = null;
                       }),
                     ),
                     const SizedBox(width: 8),
@@ -2058,7 +2149,7 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                 if (_isRegister) ...<Widget>[
                   const SizedBox(height: 8),
                   const Text(
-                    '为防止恶意注册，新账号需使用真实邮箱；禁止使用 admin / root / system 等保留前缀。',
+                    '为防止恶意注册，新账号需通过真实邮箱验证码验证；禁止使用 admin / root / system 等保留前缀。',
                     style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
                   ),
                 ],
@@ -2072,6 +2163,50 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
                     isDense: true,
                   ),
                 ),
+                if (_isRegister) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: _codeCtrl,
+                          keyboardType: TextInputType.number,
+                          maxLength: 6,
+                          decoration: const InputDecoration(
+                            labelText: '邮箱验证码（6 位）',
+                            hintText: '输入邮件中的 6 位数字',
+                            counterText: '',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      OutlinedButton(
+                        onPressed: (_sendingCode || _cooldownSec > 0 || _busy)
+                            ? null
+                            : () => unawaited(_requestEmailCode()),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        child: Text(
+                          _sendingCode
+                              ? '发送中...'
+                              : (_cooldownSec > 0 ? '${_cooldownSec}s 后重发' : '获取验证码'),
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_codeSentNotice != null) ...<Widget>[
+                    const SizedBox(height: 6),
+                    Text(
+                      _codeSentNotice!,
+                      style: const TextStyle(fontSize: 11.5, color: Color(0xFF15803D)),
+                    ),
+                  ],
+                ],
                 const SizedBox(height: 10),
                 TextField(
                   controller: _passCtrl,

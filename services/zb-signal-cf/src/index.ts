@@ -15,6 +15,8 @@ export interface Env {
   SIGNAL_HUB: DurableObjectNamespace;
   ZB_AUTH_SECRET?: string;
   STUN_SERVERS?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
 }
 
 export interface NetCandidateWire {
@@ -67,6 +69,11 @@ const STALE_DEVICE_MS = 95_000; // > 2 missed 45s heartbeats + leeway
 const RELAY_ROOM_TTL_MS = 120_000; // unclaimed room expiry
 const REG_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const REG_RATE_LIMIT_MAX_PER_WINDOW = 5;
+const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_WRONG_ATTEMPTS = 5;
+const OTP_IP_RATE_LIMIT_MAX = 10; // per hour per IP
+const DEFAULT_EMAIL_FROM = 'ZeroBound <noreply@168211.xyz>';
 
 const RESERVED_ACCOUNT_NAMES = new Set([
   'admin',
@@ -441,6 +448,22 @@ function randomU32NonZero(): number {
   return arr[0] === 0 ? 1 : arr[0];
 }
 
+/** Generates a cryptographically uniform 6-digit numeric OTP using rejection sampling. */
+export function generateSixDigitOtp(): string {
+  const buf = new Uint32Array(1);
+  // 4_294_000_000 is the largest multiple of 1_000_000 below 2^32 (eliminates modulo bias).
+  for (;;) {
+    crypto.getRandomValues(buf);
+    if (buf[0] < 4_294_000_000) {
+      return String(buf[0] % 1_000_000).padStart(6, '0');
+    }
+  }
+}
+
+export function isValidSixDigitOtp(raw: unknown): raw is string {
+  return typeof raw === 'string' && /^[0-9]{6}$/.test(raw.trim());
+}
+
 // ---------------------------------------------------------------------------
 // Worker Fetch Entrypoint -> routes to global SQLite Durable Object SignalHub
 // ---------------------------------------------------------------------------
@@ -465,6 +488,7 @@ export default {
         storage: 'durable-object-sqlite',
         r2: false,
         relayEnabled: false,
+        emailVerificationEnabled: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim().length > 0),
         stunServers: stuns,
         serverUnixMs: Date.now(),
       });
@@ -486,6 +510,7 @@ export class SignalHub implements DurableObject {
   private readonly env: Env;
   private readonly sql: SqlStorage;
   private authSecretHex: string | null = null;
+  private readonly inFlightOtpEmails = new Set<string>();
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
@@ -534,6 +559,18 @@ export class SignalHub implements DurableObject {
         window_start_ms INTEGER NOT NULL,
         attempt_count INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS email_verifications (
+        email TEXT PRIMARY KEY,
+        code_hash TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        last_sent_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS otp_rate_limits (
+        ip_hash TEXT PRIMARY KEY,
+        window_start_ms INTEGER NOT NULL,
+        send_count INTEGER NOT NULL
+      );
     `);
   }
 
@@ -581,6 +618,9 @@ export class SignalHub implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/api/auth/send-code' && request.method === 'POST') {
+      return this.handleSendVerificationCode(request);
+    }
     if (url.pathname === '/api/auth/register' && request.method === 'POST') {
       return this.handleRegister(request);
     }
@@ -602,7 +642,191 @@ export class SignalHub implements DurableObject {
     return jsonResponse({ ok: false, error: 'not_found' }, 404);
   }
 
-  // ---- Account Registration & Login (PBKDF2-SHA256 + HMAC-SHA256) ----
+  // ---- Email Verification OTP (Resend API) & Account Registration/Login ----
+
+  private async handleSendVerificationCode(request: Request): Promise<Response> {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+    }
+    const rawEmail = typeof body.email === 'string' && body.email.trim().length > 0
+      ? body.email
+      : (typeof body.username === 'string' ? body.username : '');
+    const emailCheck = validateRegistrationEmail(rawEmail);
+    if (!emailCheck.ok) {
+      return jsonResponse({ ok: false, error: emailCheck.error, message: emailCheck.message }, 400);
+    }
+    const email = emailCheck.email;
+    const resendKey = this.env.RESEND_API_KEY?.trim() ?? '';
+    if (!resendKey) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'email_service_unconfigured',
+          message: '邮箱验证码服务尚未配置 Resend API Key，请先在服务端配置 RESEND_API_KEY 密钥',
+        },
+        503,
+      );
+    }
+
+    // Compute per-IP hash BEFORE synchronous SQLite check+reservation so concurrent requests
+    // cannot interleave across awaits and bypass either cooldown or hourly IP limits!
+    const clientIp =
+      request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'unknown';
+    const ipHash = await hmacHex(this.getAuthSecretHex(), `otp-ip:${clientIp}`);
+    const otp = generateSixDigitOtp();
+    const codeHash = await hmacHex(this.getAuthSecretHex(), `otp:${email}:${otp}`);
+
+    // Synchronous critical section (zero awaits): verify account/cooldown/IP quota & reserve slots
+    const nowMs = Date.now();
+    if (this.inFlightOtpEmails.has(email)) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'cooldown',
+          retryAfterSec: 60,
+          message: '验证码正在发送中，请稍候再试',
+        },
+        429,
+      );
+    }
+
+    const existingAccount = this.sql
+      .exec<{ account_id: string }>(`SELECT account_id FROM accounts WHERE username = ? LIMIT 1`, email)
+      .toArray()[0];
+    if (existingAccount) {
+      return jsonResponse({ ok: false, error: 'account_exists', message: '该邮箱已注册，请直接登录' }, 409);
+    }
+
+    const prevOtp = this.sql
+      .exec<{ last_sent_ms: number }>(`SELECT last_sent_ms FROM email_verifications WHERE email = ? LIMIT 1`, email)
+      .toArray()[0];
+    if (prevOtp && nowMs - prevOtp.last_sent_ms < OTP_RESEND_COOLDOWN_MS) {
+      const retryAfterSec = Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - (nowMs - prevOtp.last_sent_ms)) / 1000));
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'cooldown',
+          retryAfterSec,
+          message: `发送过于频繁，请 ${retryAfterSec} 秒后再重新获取验证码`,
+        },
+        429,
+      );
+    }
+
+    const ipRl = this.sql
+      .exec<{ window_start_ms: number; send_count: number }>(
+        `SELECT window_start_ms, send_count FROM otp_rate_limits WHERE ip_hash = ? LIMIT 1`,
+        ipHash,
+      )
+      .toArray()[0];
+    if (
+      ipRl &&
+      nowMs - ipRl.window_start_ms < REG_RATE_LIMIT_WINDOW_MS &&
+      ipRl.send_count >= OTP_IP_RATE_LIMIT_MAX
+    ) {
+      return jsonResponse(
+        { ok: false, error: 'rate_limited', message: '当前网络获取验证码过于频繁，请 1 小时后再试' },
+        429,
+      );
+    }
+
+    // Reserve per-IP rate-limit slot & in-flight email guard synchronously BEFORE calling Resend
+    this.inFlightOtpEmails.add(email);
+    const nextWindowStart =
+      ipRl && nowMs - ipRl.window_start_ms < REG_RATE_LIMIT_WINDOW_MS ? ipRl.window_start_ms : nowMs;
+    const nextSendCount =
+      ipRl && nowMs - ipRl.window_start_ms < REG_RATE_LIMIT_WINDOW_MS ? ipRl.send_count + 1 : 1;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO otp_rate_limits (ip_hash, window_start_ms, send_count) VALUES (?, ?, ?)`,
+      ipHash,
+      nextWindowStart,
+      nextSendCount,
+    );
+
+    const fromAddr = this.env.EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
+    const htmlBody = [
+      '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#0f172a;">',
+      '<h2 style="margin:0 0 12px;font-size:18px;color:#0f172a;">ZeroBound 邮箱注册验证码</h2>',
+      '<p style="margin:0 0 16px;font-size:14px;color:#475569;line-height:1.6;">您正在注册 ZeroBound 跨网远控账号，请在 10 分钟内输入以下 6 位数字验证码：</p>',
+      `<div style="font-size:28px;font-weight:700;letter-spacing:8px;padding:14px 20px;background:#f1f5f9;border-radius:10px;text-align:center;color:#1677ff;">${otp}</div>`,
+      '<p style="margin:16px 0 0;font-size:12px;color:#64748b;line-height:1.5;">如非本人操作，请忽略此邮件，请勿向他人泄露验证码。</p>',
+      '</div>',
+    ].join('');
+    const textBody = `ZeroBound 邮箱注册验证码：${otp}\n\n验证码 10 分钟内有效。如非本人操作，请忽略此邮件。`;
+
+    try {
+      let resendResp: Response;
+      try {
+        resendResp = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${resendKey}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: fromAddr,
+            to: [email],
+            subject: 'ZeroBound 注册验证码',
+            html: htmlBody,
+            text: textBody,
+          }),
+        });
+      } catch {
+        this.sql.exec(
+          `UPDATE otp_rate_limits SET send_count = CASE WHEN send_count > 0 THEN send_count - 1 ELSE 0 END WHERE ip_hash = ?`,
+          ipHash,
+        );
+        return jsonResponse(
+          { ok: false, error: 'email_delivery_failed', message: '连接邮件服务失败，请稍后重试' },
+          502,
+        );
+      }
+
+      if (!resendResp.ok) {
+        this.sql.exec(
+          `UPDATE otp_rate_limits SET send_count = CASE WHEN send_count > 0 THEN send_count - 1 ELSE 0 END WHERE ip_hash = ?`,
+          ipHash,
+        );
+        let providerHint = '';
+        try {
+          const errJson = (await resendResp.json()) as Record<string, unknown>;
+          if (typeof errJson.message === 'string' && errJson.message.length <= 160) {
+            providerHint = errJson.message;
+          }
+        } catch {
+          // Ignore body parse errors
+        }
+        const msg = resendResp.status === 403
+          ? '发信域名尚未在 Resend 完成验证（请检查发信域名 DNS 记录）'
+          : (providerHint ? `验证码发送失败：${providerHint}` : '验证码邮件发送失败，请稍后重试');
+        return jsonResponse({ ok: false, error: 'email_delivery_failed', message: msg }, 502);
+      }
+
+      const sentAtMs = Date.now();
+      this.sql.exec(
+        `INSERT OR REPLACE INTO email_verifications (email, code_hash, expires_at_ms, last_sent_ms, attempts) VALUES (?, ?, ?, ?, 0)`,
+        email,
+        codeHash,
+        sentAtMs + OTP_TTL_MS,
+        sentAtMs,
+      );
+      this.sql.exec(`DELETE FROM email_verifications WHERE expires_at_ms < ?`, sentAtMs - OTP_TTL_MS);
+      this.sql.exec(`DELETE FROM otp_rate_limits WHERE window_start_ms < ?`, sentAtMs - REG_RATE_LIMIT_WINDOW_MS * 2);
+
+      return jsonResponse({
+        ok: true,
+        expiresInSec: Math.trunc(OTP_TTL_MS / 1000),
+        cooldownSec: Math.trunc(OTP_RESEND_COOLDOWN_MS / 1000),
+      });
+    } finally {
+      this.inFlightOtpEmails.delete(email);
+    }
+  }
 
   private async handleRegister(request: Request): Promise<Response> {
     let body: Record<string, unknown>;
@@ -623,14 +847,27 @@ export class SignalHub implements DurableObject {
     if (password.length < 6 || password.length > MAX_PASSWORD_LEN) {
       return jsonResponse({ ok: false, error: 'invalid_password', message: '密码长度需在 6-128 位之间' }, 400);
     }
+    const rawCode = typeof body.code === 'string'
+      ? body.code.trim()
+      : (typeof body.verificationCode === 'string' ? body.verificationCode.trim() : '');
+    if (!isValidSixDigitOtp(rawCode)) {
+      return jsonResponse(
+        { ok: false, error: 'invalid_verification_code', message: '请输入 6 位邮箱验证码' },
+        400,
+      );
+    }
 
-    const nowMs = Date.now();
-    // Anti-abuse per-IP registration rate limit (hashed via HMAC, never stores raw user IP)
+    // Precompute all async WebCrypto digests BEFORE entering the synchronous SQLite verification
+    // & consumption turn so concurrent requests CANNOT race attempts/consumption!
     const clientIp =
       request.headers.get('cf-connecting-ip')?.trim() ||
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       'unknown';
     const ipHash = await hmacHex(this.getAuthSecretHex(), `reg-ip:${clientIp}`);
+    const expectedCodeHash = await hmacHex(this.getAuthSecretHex(), `otp:${username}:${rawCode}`);
+
+    // Synchronous atomic verification & OTP consumption (zero awaits in between!)
+    const nowMs = Date.now();
     const rlRow = this.sql
       .exec<{ window_start_ms: number; attempt_count: number }>(
         `SELECT window_start_ms, attempt_count FROM reg_rate_limits WHERE ip_hash = ? LIMIT 1`,
@@ -655,37 +892,98 @@ export class SignalHub implements DurableObject {
       return jsonResponse({ ok: false, error: 'account_exists', message: '该邮箱已注册，请直接登录' }, 409);
     }
 
+    const otpRow = this.sql
+      .exec<{ code_hash: string; expires_at_ms: number; attempts: number }>(
+        `SELECT code_hash, expires_at_ms, attempts FROM email_verifications WHERE email = ? LIMIT 1`,
+        username,
+      )
+      .toArray()[0];
+    if (!otpRow || nowMs > otpRow.expires_at_ms) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'verification_code_expired',
+          message: '邮箱验证码已过期或尚未获取，请点击「获取验证码」',
+        },
+        400,
+      );
+    }
+    if (otpRow.attempts >= OTP_MAX_WRONG_ATTEMPTS || otpRow.code_hash.length === 0) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'verification_code_locked',
+          message: '验证码错误次数过多，请等待冷却后重新获取验证码',
+        },
+        429,
+      );
+    }
+    if (!constantTimeEqual(hexToBytes(expectedCodeHash), hexToBytes(otpRow.code_hash))) {
+      const nextAttempts = otpRow.attempts + 1;
+      if (nextAttempts >= OTP_MAX_WRONG_ATTEMPTS) {
+        // Keep row (with last_sent_ms intact) while wiping code_hash so 60s resend cooldown cannot be bypassed!
+        this.sql.exec(
+          `UPDATE email_verifications SET attempts = ?, code_hash = '' WHERE email = ?`,
+          nextAttempts,
+          username,
+        );
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'verification_code_locked',
+            message: '验证码错误次数过多，请等待冷却后重新获取验证码',
+          },
+          429,
+        );
+      }
+      this.sql.exec(
+        `UPDATE email_verifications SET attempts = ? WHERE email = ?`,
+        nextAttempts,
+        username,
+      );
+      return jsonResponse(
+        { ok: false, error: 'verification_code_mismatch', message: '邮箱验证码错误，请核对后重试' },
+        400,
+      );
+    }
+    // Consume OTP atomically (preserving no active code) BEFORE async PBKDF2 hashing
+    this.sql.exec(`DELETE FROM email_verifications WHERE email = ?`, username);
+
     const accountId = `acc_${randomHex(12)}`;
     const { saltHex, hashHex } = await hashPasswordPbkdf2(password);
+    const createdAtMs = Date.now();
+    try {
+      this.sql.exec(
+        `INSERT INTO accounts (account_id, username, password_salt, password_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)`,
+        accountId,
+        username,
+        saltHex,
+        hashHex,
+        createdAtMs,
+      );
+    } catch {
+      return jsonResponse({ ok: false, error: 'account_exists', message: '该邮箱已注册，请直接登录' }, 409);
+    }
     this.sql.exec(
-      `INSERT INTO accounts (account_id, username, password_salt, password_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)`,
-      accountId,
-      username,
-      saltHex,
-      hashHex,
-      nowMs,
-    );
-    const nextWindowStart =
-      rlRow && nowMs - rlRow.window_start_ms < REG_RATE_LIMIT_WINDOW_MS
-        ? rlRow.window_start_ms
-        : nowMs;
-    const nextAttemptCount =
-      rlRow && nowMs - rlRow.window_start_ms < REG_RATE_LIMIT_WINDOW_MS
-        ? rlRow.attempt_count + 1
-        : 1;
-    this.sql.exec(
-      `INSERT OR REPLACE INTO reg_rate_limits (ip_hash, window_start_ms, attempt_count) VALUES (?, ?, ?)`,
+      `INSERT INTO reg_rate_limits (ip_hash, window_start_ms, attempt_count) VALUES (?, ?, 1)
+       ON CONFLICT(ip_hash) DO UPDATE SET
+         attempt_count = CASE WHEN ? - window_start_ms < ? THEN attempt_count + 1 ELSE 1 END,
+         window_start_ms = CASE WHEN ? - window_start_ms < ? THEN window_start_ms ELSE ? END`,
       ipHash,
-      nextWindowStart,
-      nextAttemptCount,
+      createdAtMs,
+      createdAtMs,
+      REG_RATE_LIMIT_WINDOW_MS,
+      createdAtMs,
+      REG_RATE_LIMIT_WINDOW_MS,
+      createdAtMs,
     );
     this.sql.exec(
       `DELETE FROM reg_rate_limits WHERE window_start_ms < ?`,
-      nowMs - REG_RATE_LIMIT_WINDOW_MS * 2,
+      createdAtMs - REG_RATE_LIMIT_WINDOW_MS * 2,
     );
 
     const token = await signAuthToken(
-      { sub: accountId, usr: username, exp: nowMs + TOKEN_TTL_MS },
+      { sub: accountId, usr: username, exp: createdAtMs + TOKEN_TTL_MS },
       this.getAuthSecretHex(),
     );
     return jsonResponse({
@@ -693,7 +991,7 @@ export class SignalHub implements DurableObject {
       accountId,
       username,
       token,
-      expiresAtMs: nowMs + TOKEN_TTL_MS,
+      expiresAtMs: createdAtMs + TOKEN_TTL_MS,
       stunServers: this.getStunServers(),
     });
   }

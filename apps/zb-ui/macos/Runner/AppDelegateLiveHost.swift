@@ -759,6 +759,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var activeFileTransfer: IncomingFileTransfer? = nil
     private let fileOutQueue = DispatchQueue(label: "com.zerobound.livehost.fileout", qos: .utility)
     private var nextHostTransferId: UInt32 = 1
+    // Bidirectional text & image clipboard sync (0x06, <= 32 MiB, anti-loop; active only during session)
+    private let clipQueue = DispatchQueue(label: "com.zerobound.livehost.clip", qos: .utility)
+    private let clipLock = NSLock()
+    private var clipTimer: DispatchSourceTimer?
+    private var clipStopped: Bool = false
+    private var clipLastChangeCount: Int = -1
+    private var clipLastSyncedHash: UInt64 = 0
+    private var clipLastRemoteSeq: UInt32 = 0
+    private var clipOutSeq: UInt32 = 0
     private let vtLock = NSLock()
     private let encodeSem = DispatchSemaphore(value: 2)
     private let encodeQueue = DispatchQueue(
@@ -925,12 +934,25 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // 3. Start GPU ScreenCaptureKit stream using cached SCDisplay whenever available.
         startScreenCaptureStream()
+        startClipboardMonitor()
 
-        // 3. Read 10B real-time input, dynamic config & 0x04 drag-drop file transfer packets
+        // 4. Read 10B real-time input, dynamic config, 0x04 drag-drop files & 0x06 clipboard packets
         var pkt = [UInt8](repeating: 0, count: 10)
         var filePayloadBuf = [UInt8]()
         while !isSessionClosed() && readExact(&pkt, count: 10) {
             if pkt[0] == 0x05 { continue } // Ping
+            if pkt[0] == 0x06 {
+                let clipKind = pkt[1]
+                let clipSeq = UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self) })
+                let clipLen = Int(UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt32.self) }))
+                if clipLen <= 0 || clipLen > 32 * 1024 * 1024 {
+                    break
+                }
+                var clipBuf = [UInt8](repeating: 0, count: clipLen)
+                guard readExact(&clipBuf, count: clipLen) else { break }
+                handleIncomingClipboard(kind: clipKind, remoteSeq: clipSeq, data: Data(clipBuf))
+                continue
+            }
             if pkt[0] == 0x04 {
                 let subKind = pkt[1]
                 let transferId = UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self) })
@@ -2540,7 +2562,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: isDown) {
                     ev.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                    ev.flags = activeModifiers
+                    var keyFlags = activeModifiers
+                    if (0x53...0x63).contains(hid) || hid == 0x67 {
+                        // macOS Numpad keys MUST carry `.maskNumericPad` so Terminal/Calc/IDEs accept keypad input.
+                        keyFlags.insert(.maskNumericPad)
+                    } else if (0x4F...0x52).contains(hid) {
+                        keyFlags.insert([.maskNumericPad, .maskSecondaryFn])
+                    } else if (0x3A...0x45).contains(hid) || (0x49...0x4E).contains(hid) {
+                        keyFlags.insert(.maskSecondaryFn)
+                    }
+                    ev.flags = keyFlags
                     if directPidMode {
                         let front = MacLiveHost.shared.getFrontmostState()
                         let targetPid: pid_t
@@ -2745,11 +2776,50 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         case 0x37: return 0x2F // .
         case 0x38: return 0x2C // /
         case 0x39: return 0x39 // CapsLock
+        case 0x3A: return 0x7A // F1
+        case 0x3B: return 0x78 // F2
+        case 0x3C: return 0x63 // F3
+        case 0x3D: return 0x76 // F4
+        case 0x3E: return 0x60 // F5
+        case 0x3F: return 0x61 // F6
+        case 0x40: return 0x62 // F7
+        case 0x41: return 0x64 // F8
+        case 0x42: return 0x65 // F9
+        case 0x43: return 0x6D // F10
+        case 0x44: return 0x67 // F11
+        case 0x45: return 0x6F // F12
+        case 0x46: return 0x69 // PrintScreen -> F13
+        case 0x47: return 0x6B // ScrollLock -> F14
+        case 0x48: return 0x71 // Pause -> F15
+        case 0x49: return 0x72 // Insert / Help
+        case 0x4A: return 0x73 // Home
+        case 0x4B: return 0x74 // PageUp
         case 0x4C: return 0x75 // Forward Delete
+        case 0x4D: return 0x77 // End
+        case 0x4E: return 0x79 // PageDown
         case 0x4F: return 0x7C // Right Arrow
         case 0x50: return 0x7B // Left Arrow
         case 0x51: return 0x7D // Down Arrow
         case 0x52: return 0x7E // Up Arrow
+        case 0x53: return 0x47 // Keypad Clear / NumLock
+        case 0x54: return 0x4B // Keypad /
+        case 0x55: return 0x43 // Keypad *
+        case 0x56: return 0x4E // Keypad -
+        case 0x57: return 0x45 // Keypad +
+        case 0x58: return 0x4C // Keypad Enter
+        case 0x59: return 0x53 // Keypad 1
+        case 0x5A: return 0x54 // Keypad 2
+        case 0x5B: return 0x55 // Keypad 3
+        case 0x5C: return 0x56 // Keypad 4
+        case 0x5D: return 0x57 // Keypad 5
+        case 0x5E: return 0x58 // Keypad 6
+        case 0x5F: return 0x59 // Keypad 7
+        case 0x60: return 0x5B // Keypad 8
+        case 0x61: return 0x5C // Keypad 9
+        case 0x62: return 0x52 // Keypad 0
+        case 0x63: return 0x41 // Keypad .
+        case 0x64: return 0x0A // Non-US \ (ISO Section)
+        case 0x67: return 0x51 // Keypad =
         case 0xE0: return 0x3B // Left Control
         case 0xE1: return 0x38 // Left Shift
         case 0xE2: return 0x3A // Left Option
@@ -2791,6 +2861,169 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return true
     }
 
+    // ---- Bidirectional Text & Image Clipboard Sync (0x06, <= 32 MiB, Anti-Loop) ----
+
+    private static func clipHash(kind: UInt8, data: Data) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        h ^= UInt64(kind)
+        h &*= 0x00000100000001b3
+        data.withUnsafeBytes { raw in
+            for b in raw {
+                h ^= UInt64(b)
+                h &*= 0x00000100000001b3
+            }
+        }
+        return h
+    }
+
+    private func startClipboardMonitor() {
+        let initialCount: Int = Thread.isMainThread
+            ? NSPasteboard.general.changeCount
+            : DispatchQueue.main.sync { NSPasteboard.general.changeCount }
+        clipLock.lock()
+        if clipStopped || isSessionClosed() {
+            clipLock.unlock()
+            return
+        }
+        clipLastChangeCount = initialCount
+        let timer = DispatchSource.makeTimerSource(queue: clipQueue)
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.pollLocalClipboard()
+        }
+        clipTimer = timer
+        clipLock.unlock()
+        timer.resume()
+    }
+
+    private func stopClipboardMonitor() {
+        clipLock.lock()
+        clipStopped = true
+        let t = clipTimer
+        clipTimer = nil
+        clipLock.unlock()
+        t?.cancel()
+    }
+
+    private func pollLocalClipboard() {
+        if isSessionClosed() { return }
+        let maxBytes = 32 * 1024 * 1024
+        // Read raw pasteboard bytes on main thread ONLY; offload heavy TIFF->PNG encoding to clipQueue.
+        let rawSnap: (changed: Bool, rawKind: UInt8, rawData: Data?, text: String?) = DispatchQueue.main.sync {
+            if self.isSessionClosed() { return (false, 0, nil, nil) }
+            let pb = NSPasteboard.general
+            let cnt = pb.changeCount
+            self.clipLock.lock()
+            let prev = self.clipLastChangeCount
+            if cnt == prev {
+                self.clipLock.unlock()
+                return (false, 0, nil, nil)
+            }
+            self.clipLastChangeCount = cnt
+            self.clipLock.unlock()
+
+            // Skip Finder file copies (Finder exposes filename as .string & file icon as .tiff).
+            if let types = pb.types, types.contains(.fileURL), pb.data(forType: .png) == nil {
+                return (true, 0, nil, nil)
+            }
+            if let png = pb.data(forType: .png), !png.isEmpty, png.count <= maxBytes {
+                return (true, 2, png, nil)
+            }
+            if let tiff = pb.data(forType: .tiff), !tiff.isEmpty, tiff.count <= 96 * 1024 * 1024 {
+                return (true, 3, tiff, nil)
+            }
+            if let text = pb.string(forType: .string), !text.isEmpty {
+                return (true, 1, nil, text)
+            }
+            return (true, 0, nil, nil)
+        }
+        guard rawSnap.changed, rawSnap.rawKind != 0 else { return }
+
+        var finalKind: UInt8 = 0
+        var finalPayload: Data? = nil
+        autoreleasepool {
+            if rawSnap.rawKind == 2, let png = rawSnap.rawData, !png.isEmpty, png.count <= maxBytes {
+                finalKind = 2
+                finalPayload = png
+            } else if rawSnap.rawKind == 3, let tiff = rawSnap.rawData,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]),
+                      !png.isEmpty, png.count <= maxBytes {
+                finalKind = 2
+                finalPayload = png
+            } else if rawSnap.rawKind == 1, let text = rawSnap.text,
+                      let utf8 = text.data(using: .utf8), !utf8.isEmpty, utf8.count <= maxBytes {
+                finalKind = 1
+                finalPayload = utf8
+            }
+        }
+        guard finalKind != 0, let payload = finalPayload, !payload.isEmpty else { return }
+
+        let h = Self.clipHash(kind: finalKind, data: payload)
+        clipLock.lock()
+        if h == clipLastSyncedHash {
+            clipLock.unlock()
+            return
+        }
+        clipLastSyncedHash = h
+        clipOutSeq &+= 1
+        let seq = clipOutSeq
+        clipLock.unlock()
+
+        var frame = Data(capacity: 5 + payload.count)
+        frame.append(finalKind)
+        var seqLe = seq.littleEndian
+        withUnsafeBytes(of: &seqLe) { frame.append(contentsOf: $0) }
+        frame.append(payload)
+        enqueueControlFrame(frameType: 0x06, payload: frame)
+    }
+
+    private func handleIncomingClipboard(kind: UInt8, remoteSeq: UInt32, data: Data) {
+        guard (kind == 1 || kind == 2), !data.isEmpty, data.count <= 32 * 1024 * 1024 else { return }
+        let h = Self.clipHash(kind: kind, data: data)
+        clipLock.lock()
+        if (remoteSeq != 0 && remoteSeq == clipLastRemoteSeq) || h == clipLastSyncedHash {
+            clipLock.unlock()
+            return
+        }
+        if remoteSeq != 0 {
+            clipLastRemoteSeq = remoteSeq
+        }
+        clipLastSyncedHash = h
+        clipLock.unlock()
+
+        // Pre-decode UTF-8 / TIFF off the AppKit main thread inside autoreleasepool so UI never stalls.
+        var decodedText: String? = nil
+        var decodedTiff: Data? = nil
+        autoreleasepool {
+            if kind == 1 {
+                decodedText = String(data: data, encoding: .utf8)
+            } else if kind == 2 {
+                decodedTiff = NSImage(data: data)?.tiffRepresentation
+            }
+        }
+
+        let newCount: Int = DispatchQueue.main.sync {
+            if self.isSessionClosed() { return -1 }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            if kind == 1, let str = decodedText {
+                pb.setString(str, forType: .string)
+            } else if kind == 2 {
+                pb.setData(data, forType: .png)
+                if let tiff = decodedTiff {
+                    pb.setData(tiff, forType: .tiff)
+                }
+            }
+            return pb.changeCount
+        }
+        if newCount >= 0 {
+            clipLock.lock()
+            clipLastChangeCount = newCount
+            clipLock.unlock()
+        }
+    }
+
     private func closeSession() {
         streamLock.lock()
         if closed {
@@ -2805,6 +3038,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         pendingConfigUpdate = false
         streamLock.unlock()
 
+        stopClipboardMonitor()
         releaseHeldInputs()
         cleanupActiveFileTransfer()
         txQueueLock.lock()

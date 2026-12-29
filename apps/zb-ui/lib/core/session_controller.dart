@@ -224,7 +224,6 @@ class SessionController extends ChangeNotifier {
     _autoStart = prefs.autoStart;
     _preventSleep = prefs.preventSleep;
     _closeToTray = prefs.closeToTray;
-    _viewOnlyMode = prefs.viewOnlyMode;
     _streamConfig = _streamConfig.copyWith(
       width: prefs.width,
       height: prefs.height,
@@ -247,7 +246,6 @@ class SessionController extends ChangeNotifier {
       autoStart: _autoStart,
       preventSleep: _preventSleep,
       closeToTray: _closeToTray,
-      viewOnlyMode: _viewOnlyMode,
     ).saveSync();
   }
 
@@ -533,7 +531,6 @@ class SessionController extends ChangeNotifier {
     }
     _winNativeViewer?.setViewOnly(enabled);
     unawaited(_syncMacViewOnly(enabled));
-    _persistViewerPrefs();
     notifyListeners();
   }
 
@@ -881,6 +878,7 @@ class SessionController extends ChangeNotifier {
     required int port,
     required String displayName,
     String? pinCode,
+    bool viewOnly = false,
   }) async {
     if (!Platform.isMacOS && !Platform.isWindows) {
       return false;
@@ -902,6 +900,7 @@ class SessionController extends ChangeNotifier {
         'ZB_VIEWER_QUALITY': '$_jpegQuality',
         'ZB_VIEWER_FOLLOW_HOST': _followHostResolution ? '1' : '0',
         if (_fillViewport) 'ZB_VIEWER_FILL': '1',
+        if (viewOnly) 'ZB_VIEWER_VIEW_ONLY': '1',
       };
       await Process.start(
         Platform.resolvedExecutable,
@@ -925,6 +924,7 @@ class SessionController extends ChangeNotifier {
     int targetCode9 = 0,
     required String displayName,
     String? pinCode,
+    bool viewOnly = false,
   }) async {
     if (!Platform.isMacOS && !Platform.isWindows) {
       return false;
@@ -955,6 +955,7 @@ class SessionController extends ChangeNotifier {
         'ZB_VIEWER_QUALITY': '$_jpegQuality',
         'ZB_VIEWER_FOLLOW_HOST': _followHostResolution ? '1' : '0',
         if (_fillViewport) 'ZB_VIEWER_FILL': '1',
+        if (viewOnly) 'ZB_VIEWER_VIEW_ONLY': '1',
       };
       await Process.start(
         Platform.resolvedExecutable,
@@ -2024,12 +2025,13 @@ class SessionController extends ChangeNotifier {
 
     while (len - offset >= 13) {
       final ftype = _rxPending[offset];
-      if (ftype != 0x01 && ftype != 0x02) {
+      if (ftype != 0x01 && ftype != 0x02 && ftype != 0x04 && ftype != 0x06) {
         _rxPending = Uint8List(0);
         return;
       }
       final frameLen = bd.getUint32(offset + 1, Endian.little);
-      if (frameLen == 0 || frameLen > 16 * 1024 * 1024) {
+      final maxFrameLen = ftype == 0x06 ? 33 * 1024 * 1024 : 16 * 1024 * 1024;
+      if (frameLen == 0 || frameLen > maxFrameLen) {
         _rxPending = Uint8List(0);
         return;
       }
@@ -2037,13 +2039,15 @@ class SessionController extends ChangeNotifier {
       if (len - offset < totalNeed) {
         break;
       }
-      final payload = Uint8List.fromList(
-        _rxPending.sublist(offset + 13, offset + totalNeed),
-      );
-      if (ftype == 0x02) {
-        h264Frames.add(payload);
-      } else {
-        newestJpeg = payload;
+      if (ftype == 0x01 || ftype == 0x02) {
+        final payload = Uint8List.fromList(
+          _rxPending.sublist(offset + 13, offset + totalNeed),
+        );
+        if (ftype == 0x02) {
+          h264Frames.add(payload);
+        } else {
+          newestJpeg = payload;
+        }
       }
       offset += totalNeed;
       _rxBytesInWindow += totalNeed;

@@ -17,6 +17,7 @@ new_sqlite_classes = ["SignalHub"]
 
 [vars]
 STUN_SERVERS = "stun.hitv.com:3478,stun.chat.bilibili.com:3478,stun.douyucdn.cn:18000,stun.miwifi.com:3478,stun.cloudflare.com:3478"
+EMAIL_FROM = "ZeroBound <noreply@168211.xyz>"
 
 [[routes]]
 pattern = "zb-signal.168211.xyz"

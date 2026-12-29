@@ -21,6 +21,207 @@ const FRAME_TYPE_H264: u8 = 0x02;
 const FRAME_TYPE_INPUT: u8 = 0x03;
 const FRAME_TYPE_FILE: u8 = 0x04;
 const FRAME_TYPE_PING: u8 = 0x05;
+const FRAME_TYPE_CLIPBOARD: u8 = 0x06;
+
+const CLIP_KIND_TEXT: u8 = 1;
+const CLIP_KIND_PNG: u8 = 2;
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024; // 32 MiB per AGENTS.md §4.5
+
+pub(crate) fn fnv1a_64_clip(kind: u8, data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= u64::from(kind);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Maps USB HID Usage Page 0x07 scancodes (including full Numpad, F1-F24, navigation, and
+/// extended keys) to Windows Virtual-Key codes plus `KEYEVENTF_EXTENDEDKEY` flag.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn hid_to_win_vk_pure(hid: u16) -> (u16, bool) {
+    match hid {
+        0x04..=0x1D => (0x41 + (hid - 0x04), false), // A-Z
+        0x1E..=0x26 => (0x31 + (hid - 0x1E), false), // 1-9
+        0x27 => (0x30, false),                       // 0
+        0x28 => (0x0D, false),                       // Return
+        0x29 => (0x1B, false),                       // Escape
+        0x2A => (0x08, false),                       // Backspace
+        0x2B => (0x09, false),                       // Tab
+        0x2C => (0x20, false),                       // Space
+        0x2D => (0xBD, false),                       // -
+        0x2E => (0xBB, false),                       // =
+        0x2F => (0xDB, false),                       // [
+        0x30 => (0xDD, false),                       // ]
+        0x31 => (0xDC, false),                       // \
+        0x33 => (0xBA, false),                       // ;
+        0x34 => (0xDE, false),                       // '
+        0x35 => (0xC0, false),                       // `
+        0x36 => (0xBC, false),                       // ,
+        0x37 => (0xBE, false),                       // .
+        0x38 => (0xBF, false),                       // /
+        0x39 => (0x14, false),                       // CapsLock
+        0x3A..=0x45 => (0x70 + (hid - 0x3A), false), // F1-F12
+        0x46 => (0x2C, true),                        // PrintScreen (VK_SNAPSHOT)
+        0x47 => (0x91, false),                       // ScrollLock (VK_SCROLL)
+        0x48 => (0x13, false),                       // Pause (VK_PAUSE)
+        0x49 => (0x2D, true),                        // Insert
+        0x4A => (0x24, true),                        // Home
+        0x4B => (0x21, true),                        // PageUp (VK_PRIOR)
+        0x4C => (0x2E, true),                        // Delete
+        0x4D => (0x23, true),                        // End
+        0x4E => (0x22, true),                        // PageDown (VK_NEXT)
+        0x4F => (0x27, true),                        // Right Arrow
+        0x50 => (0x25, true),                        // Left Arrow
+        0x51 => (0x28, true),                        // Down Arrow
+        0x52 => (0x26, true),                        // Up Arrow
+        0x53 => (0x90, true),                        // NumLock (VK_NUMLOCK)
+        0x54 => (0x6F, true),                        // Keypad / (VK_DIVIDE)
+        0x55 => (0x6A, false),                       // Keypad * (VK_MULTIPLY)
+        0x56 => (0x6D, false),                       // Keypad - (VK_SUBTRACT)
+        0x57 => (0x6B, false),                       // Keypad + (VK_ADD)
+        0x58 => (0x0D, true),                        // Keypad Enter (VK_RETURN + EXTENDED)
+        0x59..=0x61 => (0x61 + (hid - 0x59), false), // Keypad 1-9 (VK_NUMPAD1..VK_NUMPAD9)
+        0x62 => (0x60, false),                       // Keypad 0 (VK_NUMPAD0)
+        0x63 => (0x6E, false),                       // Keypad . (VK_DECIMAL)
+        0x64 => (0xE2, false),                       // Non-US \ (VK_OEM_102)
+        0x65 => (0x5D, true),                        // Application / Context Menu (VK_APPS)
+        0x67 => (0xBB, false),                       // Keypad =
+        0x68..=0x73 => (0x7C + (hid - 0x68), false), // F13-F24
+        0xE0 => (0xA2, false),                       // LCtrl
+        0xE1 => (0xA0, false),                       // LShift
+        0xE2 => (0xA4, false),                       // LAlt
+        0xE3 => (0x5B, true),                        // LWin
+        0xE4 => (0xA3, true),                        // RCtrl
+        0xE5 => (0xA1, false),                       // RShift
+        0xE6 => (0xA5, true),                        // RAlt
+        0xE7 => (0x5C, true),                        // RWin
+        _ => (0, false),
+    }
+}
+
+/// Maps USB HID Usage Page 0x07 scancodes to macOS CoreGraphics virtual keycodes (`CGKeyCode`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn hid_to_mac_keycode_pure(hid: u16) -> Option<u16> {
+    let code = match hid {
+        0x04 => 0x00,
+        0x05 => 0x0B,
+        0x06 => 0x08,
+        0x07 => 0x02,
+        0x08 => 0x0E,
+        0x09 => 0x03,
+        0x0A => 0x05,
+        0x0B => 0x04,
+        0x0C => 0x22,
+        0x0D => 0x26,
+        0x0E => 0x28,
+        0x0F => 0x25,
+        0x10 => 0x2E,
+        0x11 => 0x2D,
+        0x12 => 0x1F,
+        0x13 => 0x23,
+        0x14 => 0x0C,
+        0x15 => 0x0F,
+        0x16 => 0x01,
+        0x17 => 0x11,
+        0x18 => 0x20,
+        0x19 => 0x09,
+        0x1A => 0x0D,
+        0x1B => 0x07,
+        0x1C => 0x10,
+        0x1D => 0x06,
+        0x1E => 0x12,
+        0x1F => 0x13,
+        0x20 => 0x14,
+        0x21 => 0x15,
+        0x22 => 0x17,
+        0x23 => 0x16,
+        0x24 => 0x1A,
+        0x25 => 0x1C,
+        0x26 => 0x19,
+        0x27 => 0x1D,
+        0x28 => 0x24,
+        0x29 => 0x35,
+        0x2A => 0x33,
+        0x2B => 0x30,
+        0x2C => 0x31,
+        0x2D => 0x1B,
+        0x2E => 0x18,
+        0x2F => 0x21,
+        0x30 => 0x1E,
+        0x31 => 0x2A,
+        0x33 => 0x29,
+        0x34 => 0x27,
+        0x35 => 0x32,
+        0x36 => 0x2B,
+        0x37 => 0x2F,
+        0x38 => 0x2C,
+        0x39 => 0x39,
+        0x3A => 0x7A,
+        0x3B => 0x78,
+        0x3C => 0x63,
+        0x3D => 0x76,
+        0x3E => 0x60,
+        0x3F => 0x61,
+        0x40 => 0x62,
+        0x41 => 0x64,
+        0x42 => 0x65,
+        0x43 => 0x6D,
+        0x44 => 0x67,
+        0x45 => 0x6F,
+        0x46 => 0x69,
+        0x47 => 0x6B,
+        0x48 => 0x71,
+        0x49 => 0x72,
+        0x4A => 0x73,
+        0x4B => 0x74,
+        0x4C => 0x75,
+        0x4D => 0x77,
+        0x4E => 0x79,
+        0x4F => 0x7C,
+        0x50 => 0x7B,
+        0x51 => 0x7D,
+        0x52 => 0x7E,
+        0x53 => 0x47,
+        0x54 => 0x4B,
+        0x55 => 0x43,
+        0x56 => 0x4E,
+        0x57 => 0x45,
+        0x58 => 0x4C,
+        0x59 => 0x53,
+        0x5A => 0x54,
+        0x5B => 0x55,
+        0x5C => 0x56,
+        0x5D => 0x57,
+        0x5E => 0x58,
+        0x5F => 0x59,
+        0x60 => 0x5B,
+        0x61 => 0x5C,
+        0x62 => 0x52,
+        0x63 => 0x41,
+        0x64 => 0x0A,
+        0x67 => 0x51,
+        0xE0 => 0x3B,
+        0xE1 => 0x38,
+        0xE2 => 0x3A,
+        0xE3 => 0x37,
+        0xE4 => 0x3E,
+        0xE5 => 0x3C,
+        0xE6 => 0x3D,
+        0xE7 => 0x36,
+        _ => return None,
+    };
+    Some(code)
+}
+
+struct ClipboardAntiLoop {
+    last_synced_hash: std::sync::atomic::AtomicU64,
+    last_remote_seq: std::sync::atomic::AtomicU32,
+    last_os_seq: std::sync::atomic::AtomicU32,
+    out_seq: std::sync::atomic::AtomicU32,
+}
 
 const FILE_SUB_START: u8 = 1;
 const FILE_SUB_CHUNK: u8 = 2;
@@ -146,8 +347,16 @@ async fn handle_live_client(
     let pull_in_progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let next_host_tid = Arc::new(std::sync::atomic::AtomicU32::new(1));
     let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (clip_tx, mut clip_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let clip_loop = Arc::new(ClipboardAntiLoop {
+        last_synced_hash: std::sync::atomic::AtomicU64::new(0),
+        last_remote_seq: std::sync::atomic::AtomicU32::new(0),
+        last_os_seq: std::sync::atomic::AtomicU32::new(platform::clipboard_seq()),
+        out_seq: std::sync::atomic::AtomicU32::new(0),
+    });
+    let clip_loop_in = Arc::clone(&clip_loop);
 
-    // 2. Spawn real-time input injection, live config & bidirectional 0x04 file transfer task
+    // 2. Spawn real-time input injection, live config, 0x04 file transfer & 0x06 clipboard task
     let input_task = tokio::spawn(async move {
         let mut hdr = [0u8; 10];
         let mut active_file: Option<ActiveIncomingFile> = None;
@@ -270,6 +479,47 @@ async fn handle_live_client(
                         );
                     }
                 }
+                FRAME_TYPE_CLIPBOARD => {
+                    let clip_kind = hdr[1];
+                    let clip_seq = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+                    let payload_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+                    if payload_len == 0 || payload_len > MAX_CLIPBOARD_BYTES {
+                        break;
+                    }
+                    let mut clip_data = vec![0u8; payload_len];
+                    if reader.read_exact(&mut clip_data).await.is_err() {
+                        break;
+                    }
+                    if clip_kind == CLIP_KIND_TEXT || clip_kind == CLIP_KIND_PNG {
+                        let hash = fnv1a_64_clip(clip_kind, &clip_data);
+                        let prev_seq = clip_loop_in
+                            .last_remote_seq
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let prev_hash = clip_loop_in
+                            .last_synced_hash
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        if (clip_seq == 0 || clip_seq != prev_seq) && prev_hash != hash {
+                            if clip_seq != 0 {
+                                clip_loop_in
+                                    .last_remote_seq
+                                    .store(clip_seq, std::sync::atomic::Ordering::Release);
+                            }
+                            clip_loop_in
+                                .last_synced_hash
+                                .store(hash, std::sync::atomic::Ordering::Release);
+                            let tracker = Arc::clone(&clip_loop_in);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if platform::clipboard_write(clip_kind, &clip_data) {
+                                    let seq = platform::clipboard_seq();
+                                    tracker
+                                        .last_os_seq
+                                        .store(seq, std::sync::atomic::Ordering::Release);
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                }
                 FRAME_TYPE_PING => {
                     // Keepalive ping from client
                 }
@@ -364,17 +614,82 @@ async fn handle_live_client(
     }
     drop(frame_tx);
 
+    // Active-session Host -> Client clipboard monitor (zero standby wakeups when idle).
+    if platform::clipboard_supported() {
+        let clip_stop = Arc::clone(&stop_flag);
+        let clip_tracker = Arc::clone(&clip_loop);
+        if let Ok(h) = std::thread::Builder::new()
+            .name("zb-live-clip".to_string())
+            .spawn(move || {
+                let mut scratch = Vec::<u8>::new();
+                while !clip_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..4 {
+                        if clip_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let seq = platform::clipboard_seq();
+                    if seq == 0
+                        || seq
+                            == clip_tracker
+                                .last_os_seq
+                                .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    clip_tracker
+                        .last_os_seq
+                        .store(seq, std::sync::atomic::Ordering::Release);
+                    if let Some((kind, len)) = platform::clipboard_read_into(&mut scratch) {
+                        if len > 0 && len <= MAX_CLIPBOARD_BYTES {
+                            let data = &scratch[..len];
+                            let hash = fnv1a_64_clip(kind, data);
+                            if hash
+                                != clip_tracker
+                                    .last_synced_hash
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                clip_tracker
+                                    .last_synced_hash
+                                    .store(hash, std::sync::atomic::Ordering::Release);
+                                let out_seq = clip_tracker
+                                    .out_seq
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    .wrapping_add(1);
+                                let mut pkt = Vec::with_capacity(5 + len);
+                                pkt.push(kind);
+                                pkt.extend_from_slice(&out_seq.to_le_bytes());
+                                pkt.extend_from_slice(data);
+                                let _ = clip_tx.try_send(pkt);
+                            }
+                        }
+                    }
+                    if scratch.capacity() > 1024 * 1024 {
+                        scratch = Vec::new();
+                    }
+                }
+            })
+        {
+            capture_handles.push(h);
+        }
+    } else {
+        drop(clip_tx);
+    }
+
     loop {
         if input_task.is_finished() {
             break;
         }
         enum OutPacket {
             ControlAck(Vec<u8>),
+            Clipboard(Vec<u8>),
             VideoFrame(u64, u8, Vec<u8>),
         }
         let next_out = tokio::select! {
             biased;
             Some(ack_bytes) = ack_rx.recv() => Some(OutPacket::ControlAck(ack_bytes)),
+            Some(clip_bytes) = clip_rx.recv() => Some(OutPacket::Clipboard(clip_bytes)),
             f = frame_rx.recv() => f.map(|(seq, ftype, bytes)| OutPacket::VideoFrame(seq, ftype, bytes)),
             _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
         };
@@ -383,6 +698,7 @@ async fn handle_live_client(
         };
         let (ftype, bytes) = match out_pkt {
             OutPacket::ControlAck(ack_bytes) => (FRAME_TYPE_FILE, ack_bytes),
+            OutPacket::Clipboard(clip_bytes) => (FRAME_TYPE_CLIPBOARD, clip_bytes),
             OutPacket::VideoFrame(seq, ftype, bytes) => {
                 let prev = last_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
                 if seq <= prev {
@@ -1547,10 +1863,12 @@ mod platform {
                     }
                 }
                 INPUT_KEY => {
-                    let ev = CGEventCreateKeyboardEvent(std::ptr::null(), a as u16, b != 0);
-                    if !ev.is_null() {
-                        CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
-                        CFRelease(ev);
+                    if let Some(vk) = hid_to_mac_keycode_pure((a & 0xFF) as u16) {
+                        let ev = CGEventCreateKeyboardEvent(std::ptr::null(), vk, b != 0);
+                        if !ev.is_null() {
+                            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+                            CFRelease(ev);
+                        }
                     }
                 }
                 _ => {}
@@ -1579,6 +1897,22 @@ mod platform {
 
     pub fn selected_shell_files() -> Vec<std::path::PathBuf> {
         Vec::new()
+    }
+
+    pub fn clipboard_supported() -> bool {
+        false
+    }
+
+    pub fn clipboard_seq() -> u32 {
+        0
+    }
+
+    pub fn clipboard_read_into(_buf: &mut Vec<u8>) -> Option<(u8, usize)> {
+        None
+    }
+
+    pub fn clipboard_write(_kind: u8, _data: &[u8]) -> bool {
+        false
     }
 }
 
@@ -1623,6 +1957,7 @@ mod platform {
         fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
@@ -1935,6 +2270,7 @@ mod platform {
         const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
         const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
         const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+        const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
         const KEYEVENTF_KEYUP: u32 = 0x0002;
 
         let inp = match kind {
@@ -1998,17 +2334,23 @@ mod platform {
                 },
             },
             INPUT_KEY => {
-                let vk = hid_to_win_vk((a & 0xFF) as u16);
+                let (vk, is_extended) = hid_to_win_vk_pure((a & 0xFF) as u16);
                 if vk == 0 {
                     return;
+                }
+                // SAFETY: `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC=0)` is a pure read-only lookup.
+                let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) as u16 };
+                let mut flags = if b == 0 { KEYEVENTF_KEYUP } else { 0 };
+                if is_extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
                 }
                 WinInput {
                     r#type: INPUT_KEYBOARD,
                     u: InputUnion {
                         ki: std::mem::ManuallyDrop::new(KeybdInput {
                             w_vk: vk,
-                            w_scan: 0,
-                            dw_flags: if b == 0 { KEYEVENTF_KEYUP } else { 0 },
+                            w_scan: scan,
+                            dw_flags: flags,
                             time: 0,
                             dw_extra_info: 0,
                         }),
@@ -2023,46 +2365,10 @@ mod platform {
         }
     }
 
-    fn hid_to_win_vk(hid: u16) -> u16 {
-        match hid {
-            0x04..=0x1D => 0x41 + (hid - 0x04), // A-Z
-            0x1E..=0x26 => 0x31 + (hid - 0x1E), // 1-9
-            0x27 => 0x30,                       // 0
-            0x28 => 0x0D,                       // Return
-            0x29 => 0x1B,                       // Escape
-            0x2A => 0x08,                       // Backspace
-            0x2B => 0x09,                       // Tab
-            0x2C => 0x20,                       // Space
-            0x2D => 0xBD,                       // -
-            0x2E => 0xBB,                       // =
-            0x2F => 0xDB,                       // [
-            0x30 => 0xDD,                       // ]
-            0x31 => 0xDC,                       // \
-            0x33 => 0xBA,                       // ;
-            0x34 => 0xDE,                       // '
-            0x35 => 0xC0,                       // `
-            0x36 => 0xBC,                       // ,
-            0x37 => 0xBE,                       // .
-            0x38 => 0xBF,                       // /
-            0x39 => 0x14,                       // CapsLock
-            0x4C => 0x2E,                       // Delete
-            0x4F => 0x27,                       // Right
-            0x50 => 0x25,                       // Left
-            0x51 => 0x28,                       // Down
-            0x52 => 0x26,                       // Up
-            0xE0 => 0xA2,                       // LCtrl
-            0xE1 => 0xA0,                       // LShift
-            0xE2 => 0xA4,                       // LAlt
-            0xE3 => 0x5B,                       // LWin
-            0xE4 => 0xA3,                       // RCtrl
-            0xE5 => 0xA1,                       // RShift
-            0xE6 => 0xA5,                       // RAlt
-            0xE7 => 0x5C,                       // RWin
-            _ => 0,
-        }
-    }
-
     type ShellQueryFn = unsafe extern "C" fn(*mut u8, u32) -> i32;
+    type ClipSeqFn = unsafe extern "C" fn() -> u32;
+    type ClipReadFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> i32;
+    type ClipWriteFn = unsafe extern "C" fn(u8, *const u8, u32) -> i32;
 
     fn load_live_h264_module() -> Option<*mut c_void> {
         static MOD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2071,6 +2377,83 @@ mod platform {
             unsafe { LoadLibraryA(c"zb_live_h264.dll".as_ptr().cast::<u8>()) as usize }
         });
         (raw != 0).then_some(raw as *mut c_void)
+    }
+
+    pub fn clipboard_supported() -> bool {
+        let Some(hmod) = load_live_h264_module() else {
+            return false;
+        };
+        // SAFETY: Symbol existence checks on loaded zb_live_h264.dll.
+        unsafe {
+            !GetProcAddress(hmod, c"zb_win_clipboard_seq".as_ptr().cast::<u8>()).is_null()
+                && !GetProcAddress(hmod, c"zb_win_clipboard_read".as_ptr().cast::<u8>()).is_null()
+                && !GetProcAddress(hmod, c"zb_win_clipboard_write".as_ptr().cast::<u8>()).is_null()
+        }
+    }
+
+    pub fn clipboard_seq() -> u32 {
+        let Some(hmod) = load_live_h264_module() else {
+            return 0;
+        };
+        // SAFETY: Valid symbol lookup & C ABI call into zb_live_h264.dll.
+        unsafe {
+            let p_fn = GetProcAddress(hmod, c"zb_win_clipboard_seq".as_ptr().cast::<u8>());
+            if p_fn.is_null() {
+                return 0;
+            }
+            let f = std::mem::transmute::<*const c_void, ClipSeqFn>(p_fn);
+            f()
+        }
+    }
+
+    pub fn clipboard_read_into(buf: &mut Vec<u8>) -> Option<(u8, usize)> {
+        let hmod = load_live_h264_module()?;
+        // SAFETY: Valid symbol lookup & bounded buffer call into zb_live_h264.dll.
+        let f = unsafe {
+            let p_fn = GetProcAddress(hmod, c"zb_win_clipboard_read".as_ptr().cast::<u8>());
+            if p_fn.is_null() {
+                return None;
+            }
+            std::mem::transmute::<*const c_void, ClipReadFn>(p_fn)
+        };
+        if buf.len() < 262_144 {
+            buf.resize(262_144, 0);
+        }
+        let mut kind: u8 = 0;
+        // SAFETY: `kind` and `buf` pointers are valid for `buf.len()` bytes.
+        let mut n = unsafe { f(&mut kind, buf.as_mut_ptr(), buf.len() as u32) };
+        if n < -1 {
+            let needed = (-n) as usize;
+            if needed == 0 || needed > MAX_CLIPBOARD_BYTES {
+                return None;
+            }
+            buf.resize(needed, 0);
+            // SAFETY: Retry read with exact required capacity <= 32 MiB.
+            n = unsafe { f(&mut kind, buf.as_mut_ptr(), buf.len() as u32) };
+        }
+        if n <= 0 || (kind != CLIP_KIND_TEXT && kind != CLIP_KIND_PNG) {
+            return None;
+        }
+        let len = (n as usize).min(buf.len());
+        Some((kind, len))
+    }
+
+    pub fn clipboard_write(kind: u8, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > MAX_CLIPBOARD_BYTES {
+            return false;
+        }
+        let Some(hmod) = load_live_h264_module() else {
+            return false;
+        };
+        // SAFETY: Valid symbol lookup & read-only data slice passed to zb_live_h264.dll.
+        unsafe {
+            let p_fn = GetProcAddress(hmod, c"zb_win_clipboard_write".as_ptr().cast::<u8>());
+            if p_fn.is_null() {
+                return false;
+            }
+            let f = std::mem::transmute::<*const c_void, ClipWriteFn>(p_fn);
+            f(kind, data.as_ptr(), data.len() as u32) != 0
+        }
     }
 
     pub fn active_drop_directory() -> Option<std::path::PathBuf> {
@@ -2083,7 +2466,7 @@ mod platform {
         let mut buf = vec![0u8; 4096];
         // SAFETY: `p_fn` matches `ShellQueryFn` ABI exported by zb_live_h264.dll.
         let n = unsafe {
-            let f: ShellQueryFn = std::mem::transmute(p_fn);
+            let f = std::mem::transmute::<*const c_void, ShellQueryFn>(p_fn);
             f(buf.as_mut_ptr(), buf.len() as u32)
         };
         if n <= 0 {
@@ -2109,7 +2492,7 @@ mod platform {
         let mut buf = vec![0u8; 32768];
         // SAFETY: `p_fn` matches `ShellQueryFn` ABI exported by zb_live_h264.dll.
         let n = unsafe {
-            let f: ShellQueryFn = std::mem::transmute(p_fn);
+            let f = std::mem::transmute::<*const c_void, ShellQueryFn>(p_fn);
             f(buf.as_mut_ptr(), buf.len() as u32)
         };
         if n <= 0 {
@@ -2380,6 +2763,22 @@ mod platform {
     pub fn selected_shell_files() -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+
+    pub fn clipboard_supported() -> bool {
+        false
+    }
+
+    pub fn clipboard_seq() -> u32 {
+        0
+    }
+
+    pub fn clipboard_read_into(_buf: &mut Vec<u8>) -> Option<(u8, usize)> {
+        None
+    }
+
+    pub fn clipboard_write(_kind: u8, _data: &[u8]) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -2442,5 +2841,39 @@ mod file_transfer_tests {
         assert!(sanitize_transfer_relpath("D:\\AI Agent\\a.txt").is_none());
         let too_deep = (0..17).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
         assert!(sanitize_transfer_relpath(&too_deep).is_none());
+    }
+
+    #[test]
+    fn hid_numpad_and_extended_key_mappings_cover_win_and_mac() {
+        // Numpad 0..9 + Decimal + Operators + Numpad Enter + NumLock on Windows
+        assert_eq!(hid_to_win_vk_pure(0x62), (0x60, false)); // KP0 -> VK_NUMPAD0
+        for d in 1u16..=9 {
+            assert_eq!(hid_to_win_vk_pure(0x58 + d), (0x60 + d, false));
+        }
+        assert_eq!(hid_to_win_vk_pure(0x63), (0x6E, false)); // KP . -> VK_DECIMAL
+        assert_eq!(hid_to_win_vk_pure(0x54), (0x6F, true));  // KP / -> VK_DIVIDE (extended)
+        assert_eq!(hid_to_win_vk_pure(0x55), (0x6A, false)); // KP * -> VK_MULTIPLY
+        assert_eq!(hid_to_win_vk_pure(0x56), (0x6D, false)); // KP - -> VK_SUBTRACT
+        assert_eq!(hid_to_win_vk_pure(0x57), (0x6B, false)); // KP + -> VK_ADD
+        assert_eq!(hid_to_win_vk_pure(0x58), (0x0D, true));  // KP Enter -> VK_RETURN + EXTENDED
+        assert_eq!(hid_to_win_vk_pure(0x53), (0x90, true));  // NumLock
+        // F1..F12 + Navigation
+        assert_eq!(hid_to_win_vk_pure(0x3A), (0x70, false));
+        assert_eq!(hid_to_win_vk_pure(0x45), (0x7B, false));
+        assert_eq!(hid_to_win_vk_pure(0x49), (0x2D, true));  // Insert
+        assert_eq!(hid_to_win_vk_pure(0x4A), (0x24, true));  // Home
+        assert_eq!(hid_to_win_vk_pure(0x4E), (0x22, true));  // PageDown
+        // Numpad + F1..F12 on macOS
+        assert_eq!(hid_to_mac_keycode_pure(0x62), Some(0x52)); // KP0
+        assert_eq!(hid_to_mac_keycode_pure(0x59), Some(0x53)); // KP1
+        assert_eq!(hid_to_mac_keycode_pure(0x61), Some(0x5C)); // KP9
+        assert_eq!(hid_to_mac_keycode_pure(0x63), Some(0x41)); // KP.
+        assert_eq!(hid_to_mac_keycode_pure(0x58), Some(0x4C)); // KP Enter
+        assert_eq!(hid_to_mac_keycode_pure(0x53), Some(0x47)); // Clear / NumLock
+        assert_eq!(hid_to_mac_keycode_pure(0x3A), Some(0x7A)); // F1
+        assert_eq!(hid_to_mac_keycode_pure(0x45), Some(0x6F)); // F12
+        // Clipboard anti-loop FNV-1a distinguishes text vs PNG payloads
+        assert_ne!(fnv1a_64_clip(CLIP_KIND_TEXT, b"hello"), fnv1a_64_clip(CLIP_KIND_PNG, b"hello"));
+        assert_eq!(fnv1a_64_clip(CLIP_KIND_TEXT, b"abc"), fnv1a_64_clip(CLIP_KIND_TEXT, b"abc"));
     }
 }

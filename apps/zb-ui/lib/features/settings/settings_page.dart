@@ -6,8 +6,8 @@ import 'package:flutter/material.dart';
 import '../../core/session_controller.dart';
 
 /// Clean UU Remote light-theme general & OS integration settings tab:
-/// Auto-start at login, Prevent system sleep, Custom main-window close behavior
-/// (hide to menu bar / system tray vs direct exit), and default View-Only mode.
+/// Auto-start at login, Prevent system sleep, and Custom main-window close behavior
+/// (hide to menu bar / system tray vs direct exit).
 class GeneralSystemSettingsTab extends StatelessWidget {
   const GeneralSystemSettingsTab({
     super.key,
@@ -94,31 +94,6 @@ class GeneralSystemSettingsTab extends StatelessWidget {
                     label: '直接退出程序',
                     selected: !controller.closeToTray,
                     onTap: () => unawaited(controller.setCloseToTray(false)),
-                  ),
-                ],
-              ),
-            ),
-
-            const SizedBox(height: 18),
-            const _SectionHeader(
-              title: '纯观看模式（默认状态）',
-              subtitle: '开启后仅观看远端画面，拦截所有鼠标点击、键盘输入与文件拖放（远控顶栏也可随时切换）',
-            ),
-            const SizedBox(height: 10),
-            _OptionCard(
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  _SelectPill(
-                    label: '正常远控操控',
-                    selected: !controller.viewOnlyMode,
-                    onTap: () => controller.setViewOnlyMode(false),
-                  ),
-                  _SelectPill(
-                    label: '纯观看模式（禁止操控）',
-                    selected: controller.viewOnlyMode,
-                    onTap: () => controller.setViewOnlyMode(true),
                   ),
                 ],
               ),

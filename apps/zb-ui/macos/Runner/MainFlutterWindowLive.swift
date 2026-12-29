@@ -466,7 +466,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             result(true)
 
         case "setViewOnly":
-            self.viewOnlyMode = (args["enabled"] as? Bool) ?? false
+            let enabled = (args["enabled"] as? Bool) ?? false
+            self.viewOnlyMode = enabled
+            liveClient?.setViewOnly(enabled)
             result(nil)
 
         default:
@@ -516,6 +518,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                 }
             )
             self.liveClient = client
+            client.setViewOnly(self.viewOnlyMode)
             client.start(host: host, port: port, pin: pin, width: width, fps: fps, quality: quality) { ok, w, h, rttMs, errMsg in
                 DispatchQueue.main.async {
                     if ok {
@@ -789,9 +792,16 @@ private final class ZBMacLiveClient {
     private let ioQueue = DispatchQueue(label: "com.zerobound.liveclient.io", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "com.zerobound.liveclient.send", qos: .userInteractive)
     private let fileSendQueue = DispatchQueue(label: "com.zerobound.liveclient.filesend", qos: .utility)
+    private let clipQueue = DispatchQueue(label: "com.zerobound.liveclient.clip", qos: .utility)
     private let stateLock = NSLock()
     private var fd: Int32 = -1
     private var stopped = false
+    private var viewOnlyMode = false
+    private var clipTimer: DispatchSourceTimer?
+    private var clipLastChangeCount: Int = -1
+    private var clipLastSyncedHash: UInt64 = 0
+    private var clipLastRemoteSeq: UInt32 = 0
+    private var clipOutSeq: UInt32 = 0
     private var nextTransferId: UInt32 = 1
     private var transferMetaById: [UInt32: (name: String, totalBytes: Int64)] = [:]
 
@@ -894,7 +904,198 @@ private final class ZBMacLiveClient {
             self.sendInput(kind: 7, a: 0, b: 0) // Request immediate IDR keyframe
 
             completion(true, self.remoteW, self.remoteH, self.rttMs, nil)
+            self.startClipboardMonitor()
             self.readLoop(sock: sock)
+        }
+    }
+
+    func setViewOnly(_ enabled: Bool) {
+        stateLock.lock()
+        viewOnlyMode = enabled
+        stateLock.unlock()
+    }
+
+    private static func clipHash(kind: UInt8, data: Data) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        h ^= UInt64(kind)
+        h &*= 0x00000100000001b3
+        data.withUnsafeBytes { raw in
+            for b in raw {
+                h ^= UInt64(b)
+                h &*= 0x00000100000001b3
+            }
+        }
+        return h
+    }
+
+    private func startClipboardMonitor() {
+        let initialCount: Int = DispatchQueue.main.sync { NSPasteboard.general.changeCount }
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            return
+        }
+        clipLastChangeCount = initialCount
+        let timer = DispatchSource.makeTimerSource(queue: clipQueue)
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.pollLocalClipboard()
+        }
+        clipTimer = timer
+        stateLock.unlock()
+        timer.resume()
+    }
+
+    private func pollLocalClipboard() {
+        stateLock.lock()
+        let isStopped = stopped
+        let isViewOnly = viewOnlyMode
+        stateLock.unlock()
+        if isStopped { return }
+
+        let maxBytes = 32 * 1024 * 1024
+        // Read raw pasteboard data on main thread ONLY; perform TIFF->PNG encoding on clipQueue.
+        let rawSnap: (changed: Bool, rawKind: UInt8, rawData: Data?, text: String?) = DispatchQueue.main.sync {
+            let pb = NSPasteboard.general
+            let cnt = pb.changeCount
+            self.stateLock.lock()
+            if self.stopped {
+                self.stateLock.unlock()
+                return (false, 0, nil, nil)
+            }
+            let prev = self.clipLastChangeCount
+            if cnt == prev {
+                self.stateLock.unlock()
+                return (false, 0, nil, nil)
+            }
+            self.clipLastChangeCount = cnt
+            self.stateLock.unlock()
+            if isViewOnly {
+                return (false, 0, nil, nil)
+            }
+            // Skip Finder file copies (Finder exposes filename as .string & file icon as .tiff).
+            if let types = pb.types, types.contains(.fileURL), pb.data(forType: .png) == nil {
+                return (false, 0, nil, nil)
+            }
+            if let png = pb.data(forType: .png), !png.isEmpty, png.count <= maxBytes {
+                return (true, 2, png, nil)
+            }
+            if let tiff = pb.data(forType: .tiff), !tiff.isEmpty, tiff.count <= 96 * 1024 * 1024 {
+                return (true, 3, tiff, nil)
+            }
+            if let text = pb.string(forType: .string), !text.isEmpty {
+                return (true, 1, nil, text)
+            }
+            return (false, 0, nil, nil)
+        }
+        guard rawSnap.changed, rawSnap.rawKind != 0 else { return }
+
+        var finalKind: UInt8 = 0
+        var finalPayload: Data? = nil
+        autoreleasepool {
+            if rawSnap.rawKind == 2, let png = rawSnap.rawData, !png.isEmpty, png.count <= maxBytes {
+                finalKind = 2
+                finalPayload = png
+            } else if rawSnap.rawKind == 3, let tiff = rawSnap.rawData,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]),
+                      !png.isEmpty, png.count <= maxBytes {
+                finalKind = 2
+                finalPayload = png
+            } else if rawSnap.rawKind == 1, let text = rawSnap.text,
+                      let utf8 = text.data(using: .utf8), !utf8.isEmpty, utf8.count <= maxBytes {
+                finalKind = 1
+                finalPayload = utf8
+            }
+        }
+        guard finalKind != 0, let payload = finalPayload, !payload.isEmpty else { return }
+
+        let h = Self.clipHash(kind: finalKind, data: payload)
+        stateLock.lock()
+        if h == clipLastSyncedHash {
+            stateLock.unlock()
+            return
+        }
+        clipLastSyncedHash = h
+        clipOutSeq &+= 1
+        let seq = clipOutSeq
+        stateLock.unlock()
+
+        sendClipboardFrame(kind: finalKind, seq: seq, payload: payload)
+    }
+
+    private func sendClipboardFrame(kind: UInt8, seq: UInt32, payload: Data) {
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let s = self.fd
+            let isStopped = self.stopped
+            self.stateLock.unlock()
+            guard s >= 0 && !isStopped else { return }
+
+            var seqLe = seq.littleEndian
+            var lenLe = UInt32(payload.count).littleEndian
+            var hdr = [UInt8](repeating: 0, count: 10)
+            hdr[0] = 0x06
+            hdr[1] = kind
+            withUnsafeBytes(of: &seqLe) { hdr.replaceSubrange(2..<6, with: $0) }
+            withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(6..<10, with: $0) }
+            guard self.writeAllDirect(sock: s, ptr: &hdr, count: 10) else { return }
+            _ = payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return self.writeAllDirect(sock: s, ptr: base, count: payload.count)
+            }
+        }
+    }
+
+    private func handleIncomingClipboardFrame(_ data: Data) {
+        guard data.count >= 6 else { return }
+        let kind = data[0]
+        guard kind == 1 || kind == 2 else { return }
+        let remoteSeq = UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self) })
+        let payload = data.subdata(in: 5..<data.count)
+        guard !payload.isEmpty, payload.count <= 32 * 1024 * 1024 else { return }
+        let h = Self.clipHash(kind: kind, data: payload)
+        stateLock.lock()
+        if (remoteSeq != 0 && remoteSeq == clipLastRemoteSeq) || h == clipLastSyncedHash {
+            stateLock.unlock()
+            return
+        }
+        if remoteSeq != 0 {
+            clipLastRemoteSeq = remoteSeq
+        }
+        clipLastSyncedHash = h
+        stateLock.unlock()
+
+        // Pre-decode UTF-8 / TIFF off the AppKit main thread inside autoreleasepool so UI stays responsive.
+        var decodedText: String? = nil
+        var decodedTiff: Data? = nil
+        autoreleasepool {
+            if kind == 1 {
+                decodedText = String(data: payload, encoding: .utf8)
+            } else if kind == 2 {
+                decodedTiff = NSImage(data: payload)?.tiffRepresentation
+            }
+        }
+
+        let newCount: Int = DispatchQueue.main.sync {
+            if self.isStopped() { return -1 }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            if kind == 1, let str = decodedText {
+                pb.setString(str, forType: .string)
+            } else if kind == 2 {
+                pb.setData(payload, forType: .png)
+                if let tiff = decodedTiff {
+                    pb.setData(tiff, forType: .tiff)
+                }
+            }
+            return pb.changeCount
+        }
+        if newCount >= 0 {
+            stateLock.lock()
+            clipLastChangeCount = newCount
+            stateLock.unlock()
         }
     }
 
@@ -1624,7 +1825,14 @@ private final class ZBMacLiveClient {
         while !isStopped() && readExact(sock: sock, &hdr, count: 13) {
             let ftype = hdr[0]
             let frameLen = Int(UInt32(littleEndian: hdr.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self) }))
-            guard frameLen > 0 && frameLen <= 12 * 1024 * 1024 else { break }
+            let maxLen = (ftype == 0x06) ? (33 * 1024 * 1024) : (12 * 1024 * 1024)
+            guard frameLen > 0 && frameLen <= maxLen else { break }
+            if ftype == 0x06 {
+                var clipBuf = [UInt8](repeating: 0, count: frameLen)
+                guard readExact(sock: sock, &clipBuf, count: frameLen) else { break }
+                handleIncomingClipboardFrame(Data(clipBuf))
+                continue
+            }
             if payloadBuf.count < frameLen {
                 payloadBuf = [UInt8](repeating: 0, count: frameLen)
             }
@@ -1938,9 +2146,12 @@ private final class ZBMacLiveClient {
         stopped = true
         let s = fd
         fd = -1
+        let timerToStop = clipTimer
+        clipTimer = nil
         let dlToClean = activeDownload
         activeDownload = nil
         stateLock.unlock()
+        timerToStop?.cancel()
         if let cur = dlToClean {
             try? cur.handle?.close()
             try? FileManager.default.removeItem(at: cur.tmpURL)

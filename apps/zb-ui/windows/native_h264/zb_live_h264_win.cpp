@@ -32,6 +32,7 @@
 #include <mferror.h>
 #include <codecapi.h>
 #include <wmcodecdsp.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -208,9 +209,12 @@ uint16_t WinVkToHid(WPARAM vk, LPARAM lparam) {
 
     if (vk >= 'A' && vk <= 'Z') return static_cast<uint16_t>(0x04 + (vk - 'A'));
     if (vk >= '1' && vk <= '9') return static_cast<uint16_t>(0x1E + (vk - '1'));
+    if (vk >= VK_F1 && vk <= VK_F12) return static_cast<uint16_t>(0x3A + (vk - VK_F1));
+    if (vk >= VK_F13 && vk <= VK_F24) return static_cast<uint16_t>(0x68 + (vk - VK_F13));
+    if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9) return static_cast<uint16_t>(0x59 + (vk - VK_NUMPAD1));
     switch (vk) {
         case '0': return 0x27;
-        case VK_RETURN: return 0x28;
+        case VK_RETURN: return extended ? 0x58 : 0x28;  // Numpad Enter vs Main Return
         case VK_ESCAPE: return 0x29;
         case VK_BACK: return 0x2A;
         case VK_TAB: return 0x2B;
@@ -227,11 +231,29 @@ uint16_t WinVkToHid(WPARAM vk, LPARAM lparam) {
         case VK_OEM_PERIOD: return 0x37;
         case VK_OEM_2: return 0x38;
         case VK_CAPITAL: return 0x39;
+        case VK_SNAPSHOT: return 0x46;
+        case VK_SCROLL: return 0x47;
+        case VK_PAUSE: return 0x48;
+        case VK_INSERT: return 0x49;
+        case VK_HOME: return 0x4A;
+        case VK_PRIOR: return 0x4B;
         case VK_DELETE: return 0x4C;
+        case VK_END: return 0x4D;
+        case VK_NEXT: return 0x4E;
         case VK_RIGHT: return 0x4F;
         case VK_LEFT: return 0x50;
         case VK_DOWN: return 0x51;
         case VK_UP: return 0x52;
+        case VK_NUMLOCK: return 0x53;
+        case VK_DIVIDE: return 0x54;
+        case VK_MULTIPLY: return 0x55;
+        case VK_SUBTRACT: return 0x56;
+        case VK_ADD: return 0x57;
+        case VK_CLEAR: return 0x5D;      // Numpad 5 when NumLock is off
+        case VK_NUMPAD0: return 0x62;
+        case VK_DECIMAL: return 0x63;
+        case VK_OEM_102: return 0x64;
+        case VK_APPS: return 0x65;
         case VK_LCONTROL: return 0xE0;
         case VK_LSHIFT: return 0xE1;
         case VK_LMENU: return 0xE2;
@@ -2153,6 +2175,443 @@ struct ZbWinH264Dec {
 };
 
 // ============================================================================
+// 2B. Windows Clipboard Sync Helper (UTF-8 Text + WIC PNG <-> CF_DIB, <= 32 MiB)
+// ============================================================================
+
+struct ZbWinClipboardHelper {
+    static constexpr uint8_t kKindText = 1;
+    static constexpr uint8_t kKindPng = 2;
+    static constexpr size_t kMaxBytes = 32ULL * 1024ULL * 1024ULL;
+
+    static uint64_t HashPayload(uint8_t kind, const uint8_t* data, size_t len) {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        h ^= static_cast<uint64_t>(kind);
+        h *= 0x00000100000001b3ULL;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(data[i]);
+            h *= 0x00000100000001b3ULL;
+        }
+        return h;
+    }
+
+    static UINT PngClipboardFormat() {
+        static UINT fmt = RegisterClipboardFormatW(L"PNG");
+        return fmt;
+    }
+
+    static uint32_t GetSeq() {
+        return static_cast<uint32_t>(GetClipboardSequenceNumber());
+    }
+
+    static bool OpenClipboardRetry() {
+        for (int i = 0; i < 6; ++i) {
+            if (OpenClipboard(nullptr)) return true;
+            Sleep(10);
+        }
+        return false;
+    }
+
+    static uint32_t ExtractMaskedChannel(uint32_t px, uint32_t mask) {
+        if (mask == 0) return 0;
+        unsigned long shift = 0;
+        uint32_t m = mask;
+        while ((m & 1u) == 0u && shift < 32) {
+            m >>= 1u;
+            ++shift;
+        }
+        uint32_t val = (px & mask) >> shift;
+        if (m == 0xFFu) return val;
+        if (m == 0u) return 0;
+        return std::min<uint32_t>(255u, (val * 255u + (m / 2u)) / m);
+    }
+
+    static bool EncodeBgraToPng(
+        const uint8_t* bgra,
+        uint32_t w,
+        uint32_t h,
+        uint32_t stride,
+        std::vector<uint8_t>& out_png) {
+        if (!bgra || w == 0 || h == 0 || w > 16384 || h > 16384 ||
+            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 64000000ULL) {
+            return false;
+        }
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+        bool ok = false;
+        {
+            ComPtr<IWICImagingFactory> fac;
+            ComPtr<IStream> stm;
+            ComPtr<IWICBitmapEncoder> enc;
+            ComPtr<IWICBitmapFrameEncode> frame;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) &&
+                SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stm)) &&
+                SUCCEEDED(fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+                SUCCEEDED(enc->Initialize(stm.Get(), WICBitmapEncoderNoCache)) &&
+                SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) &&
+                SUCCEEDED(frame->Initialize(nullptr)) &&
+                SUCCEEDED(frame->SetSize(w, h))) {
+                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+                if (SUCCEEDED(frame->SetPixelFormat(&fmt)) &&
+                    fmt == GUID_WICPixelFormat32bppBGRA &&
+                    SUCCEEDED(frame->WritePixels(h, stride, stride * h, const_cast<BYTE*>(bgra))) &&
+                    SUCCEEDED(frame->Commit()) &&
+                    SUCCEEDED(enc->Commit())) {
+                    STATSTG st{};
+                    HGLOBAL hglob = nullptr;
+                    if (SUCCEEDED(stm->Stat(&st, STATFLAG_NONAME)) &&
+                        SUCCEEDED(GetHGlobalFromStream(stm.Get(), &hglob)) &&
+                        hglob) {
+                        const SIZE_T glob_sz = GlobalSize(hglob);
+                        const size_t png_sz = static_cast<size_t>(
+                            std::min<uint64_t>(st.cbSize.QuadPart, static_cast<uint64_t>(glob_sz)));
+                        if (png_sz > 0 && png_sz <= kMaxBytes) {
+                            void* ptr = GlobalLock(hglob);
+                            if (ptr) {
+                                out_png.assign(
+                                    static_cast<const uint8_t*>(ptr),
+                                    static_cast<const uint8_t*>(ptr) + png_sz);
+                                GlobalUnlock(hglob);
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (need_uninit) CoUninitialize();
+        return ok;
+    }
+
+    static bool DecodePngToBgra(
+        const uint8_t* png,
+        size_t len,
+        uint32_t& out_w,
+        uint32_t& out_h,
+        std::vector<uint8_t>& out_bgra) {
+        if (!png || len < 8 || len > kMaxBytes) return false;
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+        bool ok = false;
+        {
+            ComPtr<IWICImagingFactory> fac;
+            ComPtr<IWICStream> wstm;
+            ComPtr<IWICBitmapDecoder> dec;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            ComPtr<IWICFormatConverter> conv;
+            UINT w = 0, h = 0;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) &&
+                SUCCEEDED(fac->CreateStream(&wstm)) &&
+                SUCCEEDED(wstm->InitializeFromMemory(const_cast<BYTE*>(png), static_cast<DWORD>(len))) &&
+                SUCCEEDED(fac->CreateDecoderFromStream(wstm.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &frame)) &&
+                SUCCEEDED(frame->GetSize(&w, &h)) &&
+                w > 0 && h > 0 && w <= 16384 && h <= 16384 &&
+                static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= 64000000ULL &&
+                SUCCEEDED(fac->CreateFormatConverter(&conv)) &&
+                SUCCEEDED(conv->Initialize(
+                    frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeMedianCut))) {
+                const uint32_t stride = w * 4u;
+                out_bgra.resize(static_cast<size_t>(stride) * h);
+                if (SUCCEEDED(conv->CopyPixels(
+                        nullptr, stride, static_cast<UINT>(out_bgra.size()), out_bgra.data()))) {
+                    out_w = w;
+                    out_h = h;
+                    ok = true;
+                }
+            }
+        }
+        if (need_uninit) CoUninitialize();
+        return ok;
+    }
+
+    static bool DibToPng(const uint8_t* dib, size_t dib_len, std::vector<uint8_t>& out_png) {
+        if (!dib || dib_len < sizeof(BITMAPINFOHEADER)) return false;
+        BITMAPINFOHEADER bih{};
+        std::memcpy(&bih, dib, sizeof(BITMAPINFOHEADER));
+        if (bih.biSize < sizeof(BITMAPINFOHEADER) || bih.biSize > dib_len) return false;
+        if (bih.biWidth <= 0 || bih.biHeight == 0) return false;
+        const uint32_t w = static_cast<uint32_t>(bih.biWidth);
+        const bool top_down = (bih.biHeight < 0);
+        const uint32_t h = static_cast<uint32_t>(top_down ? -static_cast<int64_t>(bih.biHeight) : bih.biHeight);
+        if (w > 16384 || h > 16384 || static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 64000000ULL) {
+            return false;
+        }
+        if (bih.biBitCount != 24 && bih.biBitCount != 32) return false;
+        if (bih.biCompression != BI_RGB && bih.biCompression != BI_BITFIELDS) return false;
+
+        size_t pix_off = bih.biSize;
+        uint32_t r_mask = 0x00FF0000u, g_mask = 0x0000FF00u, b_mask = 0x000000FFu, a_mask = 0xFF000000u;
+        if (bih.biCompression == BI_BITFIELDS) {
+            if (bih.biSize == sizeof(BITMAPINFOHEADER)) {
+                if (pix_off + 12 > dib_len) return false;
+                std::memcpy(&r_mask, dib + pix_off, 4);
+                std::memcpy(&g_mask, dib + pix_off + 4, 4);
+                std::memcpy(&b_mask, dib + pix_off + 8, 4);
+                a_mask = 0;
+                pix_off += 12;
+            } else if (bih.biSize >= sizeof(BITMAPV4HEADER)) {
+                BITMAPV4HEADER v4{};
+                std::memcpy(&v4, dib, sizeof(BITMAPV4HEADER));
+                r_mask = v4.bV4RedMask;
+                g_mask = v4.bV4GreenMask;
+                b_mask = v4.bV4BlueMask;
+                a_mask = v4.bV4AlphaMask;
+            }
+        }
+        if (bih.biClrUsed > 0) {
+            pix_off += static_cast<size_t>(bih.biClrUsed) * 4u;
+        }
+        const size_t src_stride = (bih.biBitCount == 32)
+            ? static_cast<size_t>(w) * 4u
+            : ((static_cast<size_t>(w) * 3u + 3u) & ~static_cast<size_t>(3u));
+        // Windows PrintScreen / CF_BITMAP->CF_DIBV5 synthesis can emit 3 redundant mask DWORDs
+        // immediately after BITMAPV5HEADER when biCompression == BI_BITFIELDS; skip them if present.
+        if (bih.biCompression == BI_BITFIELDS &&
+            bih.biSize >= sizeof(BITMAPV4HEADER) &&
+            pix_off + 12u <= dib_len &&
+            src_stride * h <= dib_len - (pix_off + 12u)) {
+            uint32_t m0 = 0, m1 = 0, m2 = 0;
+            std::memcpy(&m0, dib + pix_off, 4);
+            std::memcpy(&m1, dib + pix_off + 4, 4);
+            std::memcpy(&m2, dib + pix_off + 8, 4);
+            if (m0 == r_mask && m1 == g_mask && m2 == b_mask) {
+                pix_off += 12u;
+            }
+        }
+        if (pix_off >= dib_len || src_stride * h > dib_len - pix_off) return false;
+
+        const uint8_t* pixels = dib + pix_off;
+        std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4u);
+        bool any_nonzero_alpha = false;
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint32_t src_y = top_down ? y : (h - 1u - y);
+            const uint8_t* src_row = pixels + static_cast<size_t>(src_y) * src_stride;
+            uint8_t* dst_row = bgra.data() + static_cast<size_t>(y) * w * 4u;
+            if (bih.biBitCount == 24) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    dst_row[x * 4 + 0] = src_row[x * 3 + 0];
+                    dst_row[x * 4 + 1] = src_row[x * 3 + 1];
+                    dst_row[x * 4 + 2] = src_row[x * 3 + 2];
+                    dst_row[x * 4 + 3] = 255;
+                }
+                any_nonzero_alpha = true;
+            } else if (bih.biCompression == BI_RGB) {
+                std::memcpy(dst_row, src_row, static_cast<size_t>(w) * 4u);
+                for (uint32_t x = 0; x < w; ++x) {
+                    if (dst_row[x * 4 + 3] != 0) any_nonzero_alpha = true;
+                }
+            } else {
+                for (uint32_t x = 0; x < w; ++x) {
+                    uint32_t px = 0;
+                    std::memcpy(&px, src_row + x * 4, 4);
+                    dst_row[x * 4 + 0] = static_cast<uint8_t>(ExtractMaskedChannel(px, b_mask));
+                    dst_row[x * 4 + 1] = static_cast<uint8_t>(ExtractMaskedChannel(px, g_mask));
+                    dst_row[x * 4 + 2] = static_cast<uint8_t>(ExtractMaskedChannel(px, r_mask));
+                    uint8_t a = a_mask ? static_cast<uint8_t>(ExtractMaskedChannel(px, a_mask)) : 255;
+                    dst_row[x * 4 + 3] = a;
+                    if (a != 0) any_nonzero_alpha = true;
+                }
+            }
+        }
+        // Windows GDI 32bpp screenshots leave rgbReserved = 0; normalize to opaque so macOS never renders invisible PNGs.
+        if (!any_nonzero_alpha) {
+            for (size_t i = 3; i < bgra.size(); i += 4) {
+                bgra[i] = 255;
+            }
+        }
+        return EncodeBgraToPng(bgra.data(), w, h, w * 4u, out_png);
+    }
+
+    static bool Read(uint8_t& out_kind, std::vector<uint8_t>& out_data) {
+        out_kind = 0;
+        out_data.clear();
+        if (!OpenClipboardRetry()) return false;
+
+        // Never treat Windows Explorer file copies (CF_HDROP) as clipboard images/text.
+        if (IsClipboardFormatAvailable(CF_HDROP)) {
+            CloseClipboard();
+            return false;
+        }
+
+        const UINT png_fmt = PngClipboardFormat();
+        std::vector<uint8_t> raw_dib;
+        std::wstring raw_text;
+        bool got_png = false;
+
+        if (png_fmt != 0 && IsClipboardFormatAvailable(png_fmt)) {
+            HANDLE h = GetClipboardData(png_fmt);
+            if (h) {
+                const SIZE_T sz = GlobalSize(h);
+                if (sz > 8 && sz <= kMaxBytes) {
+                    const void* p = GlobalLock(h);
+                    if (p) {
+                        out_data.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + sz);
+                        GlobalUnlock(h);
+                        out_kind = kKindPng;
+                        got_png = true;
+                    }
+                }
+            }
+        }
+        if (!got_png && (IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB))) {
+            UINT fmt = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
+            HANDLE h = GetClipboardData(fmt);
+            if (h) {
+                const SIZE_T sz = GlobalSize(h);
+                if (sz >= sizeof(BITMAPINFOHEADER) && sz <= 128ULL * 1024ULL * 1024ULL) {
+                    const void* p = GlobalLock(h);
+                    if (p) {
+                        raw_dib.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + sz);
+                        GlobalUnlock(h);
+                    }
+                }
+            }
+        }
+        if (!got_png && raw_dib.empty() && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h) {
+                const SIZE_T sz = GlobalSize(h);
+                if (sz >= sizeof(wchar_t) && sz <= kMaxBytes) {
+                    const auto* ws = static_cast<const wchar_t*>(GlobalLock(h));
+                    if (ws) {
+                        const size_t max_chars = sz / sizeof(wchar_t);
+                        const size_t len = wcsnlen(ws, max_chars);
+                        if (len > 0) {
+                            raw_text.assign(ws, len);
+                        }
+                        GlobalUnlock(h);
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+
+        if (got_png) return true;
+        if (!raw_dib.empty()) {
+            if (DibToPng(raw_dib.data(), raw_dib.size(), out_data) && !out_data.empty() && out_data.size() <= kMaxBytes) {
+                out_kind = kKindPng;
+                return true;
+            }
+            return false;
+        }
+        if (!raw_text.empty()) {
+            int needed = WideCharToMultiByte(
+                CP_UTF8, 0, raw_text.data(), static_cast<int>(raw_text.size()),
+                nullptr, 0, nullptr, nullptr);
+            if (needed > 0 && static_cast<size_t>(needed) <= kMaxBytes) {
+                out_data.resize(static_cast<size_t>(needed));
+                WideCharToMultiByte(
+                    CP_UTF8, 0, raw_text.data(), static_cast<int>(raw_text.size()),
+                    reinterpret_cast<char*>(out_data.data()), needed, nullptr, nullptr);
+                out_kind = kKindText;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool Write(uint8_t kind, const uint8_t* data, size_t len) {
+        if (!data || len == 0 || len > kMaxBytes) return false;
+        if (kind == kKindText) {
+            int wlen = MultiByteToWideChar(
+                CP_UTF8, 0, reinterpret_cast<const char*>(data), static_cast<int>(len), nullptr, 0);
+            if (wlen <= 0) return false;
+            HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wlen + 1) * sizeof(wchar_t));
+            if (!hmem) return false;
+            auto* dst = static_cast<wchar_t*>(GlobalLock(hmem));
+            if (!dst) {
+                GlobalFree(hmem);
+                return false;
+            }
+            MultiByteToWideChar(
+                CP_UTF8, 0, reinterpret_cast<const char*>(data), static_cast<int>(len), dst, wlen);
+            dst[wlen] = L'\0';
+            GlobalUnlock(hmem);
+
+            if (!OpenClipboardRetry()) {
+                GlobalFree(hmem);
+                return false;
+            }
+            EmptyClipboard();
+            if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            CloseClipboard();
+            return true;
+        }
+        if (kind == kKindPng) {
+            uint32_t w = 0, h = 0;
+            std::vector<uint8_t> bgra;
+            if (!DecodePngToBgra(data, len, w, h, bgra)) return false;
+
+            const size_t pix_bytes = static_cast<size_t>(w) * h * 4u;
+            HGLOBAL hdib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + pix_bytes);
+            if (!hdib) return false;
+            auto* dib_ptr = static_cast<uint8_t*>(GlobalLock(hdib));
+            if (!dib_ptr) {
+                GlobalFree(hdib);
+                return false;
+            }
+            BITMAPINFOHEADER bih{};
+            bih.biSize = sizeof(BITMAPINFOHEADER);
+            bih.biWidth = static_cast<LONG>(w);
+            bih.biHeight = static_cast<LONG>(h);  // bottom-up standard CF_DIB
+            bih.biPlanes = 1;
+            bih.biBitCount = 32;
+            bih.biCompression = BI_RGB;
+            bih.biSizeImage = static_cast<DWORD>(pix_bytes);
+            std::memcpy(dib_ptr, &bih, sizeof(BITMAPINFOHEADER));
+            uint8_t* dst_pix = dib_ptr + sizeof(BITMAPINFOHEADER);
+            const size_t row_bytes = static_cast<size_t>(w) * 4u;
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* src_row = bgra.data() + static_cast<size_t>(h - 1u - y) * row_bytes;
+                uint8_t* dst_row = dst_pix + static_cast<size_t>(y) * row_bytes;
+                std::memcpy(dst_row, src_row, row_bytes);
+            }
+            GlobalUnlock(hdib);
+
+            HGLOBAL hpng = nullptr;
+            const UINT png_fmt = PngClipboardFormat();
+            if (png_fmt != 0) {
+                hpng = GlobalAlloc(GMEM_MOVEABLE, len);
+                if (hpng) {
+                    void* p = GlobalLock(hpng);
+                    if (p) {
+                        std::memcpy(p, data, len);
+                        GlobalUnlock(hpng);
+                    } else {
+                        GlobalFree(hpng);
+                        hpng = nullptr;
+                    }
+                }
+            }
+
+            if (!OpenClipboardRetry()) {
+                GlobalFree(hdib);
+                if (hpng) GlobalFree(hpng);
+                return false;
+            }
+            EmptyClipboard();
+            bool ok = (SetClipboardData(CF_DIB, hdib) != nullptr);
+            if (!ok) GlobalFree(hdib);
+            if (hpng) {
+                if (SetClipboardData(png_fmt, hpng) != nullptr) {
+                    ok = true;
+                } else {
+                    GlobalFree(hpng);
+                }
+            }
+            CloseClipboard();
+            return ok;
+        }
+        return false;
+    }
+};
+
+// ============================================================================
 // 3. Windows Zero-Copy Native GPU Client Viewer (D3D11VA + IDXGISwapChain1)
 // ============================================================================
 
@@ -2228,6 +2687,7 @@ struct ZbWinNativeViewer {
     int32_t pending_move_y = 0;
     std::deque<PendingInputPkt> input_queue;
     std::chrono::steady_clock::time_point last_move_sent{};
+    std::mutex held_input_mu;
     std::set<uint16_t> pressed_keys;
     std::set<int32_t> pressed_btns;
     std::thread input_worker;
@@ -2270,6 +2730,15 @@ struct ZbWinNativeViewer {
     TransferUiState transfer_state;
     uint32_t next_transfer_id = 1;
     std::thread file_worker;
+
+    // Bidirectional text & image clipboard sync (0x06, <= 32 MiB, anti-loop)
+    std::mutex clip_mu;
+    std::condition_variable clip_cv;
+    std::atomic<uint32_t> clip_last_os_seq{0};
+    std::atomic<uint32_t> clip_last_remote_seq{0};
+    std::atomic<uint64_t> clip_last_synced_hash{0};
+    std::atomic<uint32_t> clip_out_seq{0};
+    std::thread clip_worker;
 
     // D3D11 + DXGI SwapChain + D3D11VA MFT (owned strictly by worker thread)
     ComPtr<ID3D11Device> device;
@@ -2446,6 +2915,81 @@ struct ZbWinNativeViewer {
             return SendPacketRawLocked(data, static_cast<int>(len));
         }
         return true;
+    }
+
+    bool SendClipboardFrame(uint8_t clip_kind, uint32_t seq, const uint8_t* data, uint32_t len) {
+        if (!data || len == 0 || len > ZbWinClipboardHelper::kMaxBytes) return false;
+        uint8_t hdr[10]{};
+        hdr[0] = 0x06;
+        hdr[1] = clip_kind;
+        std::memcpy(hdr + 2, &seq, 4);
+        std::memcpy(hdr + 6, &len, 4);
+        std::lock_guard<std::mutex> lk(send_mu);
+        if (!SendPacketRawLocked(hdr, 10)) return false;
+        return SendPacketRawLocked(data, static_cast<int>(len));
+    }
+
+    void HandleIncomingClipboardFrame(const uint8_t* data, size_t len) {
+        if (!data || len < 6) return;
+        const uint8_t clip_kind = data[0];
+        if (clip_kind != ZbWinClipboardHelper::kKindText && clip_kind != ZbWinClipboardHelper::kKindPng) {
+            return;
+        }
+        uint32_t remote_seq = 0;
+        std::memcpy(&remote_seq, data + 1, 4);
+        const uint8_t* payload = data + 5;
+        const size_t payload_len = len - 5;
+        if (payload_len == 0 || payload_len > ZbWinClipboardHelper::kMaxBytes) return;
+        const uint64_t h = ZbWinClipboardHelper::HashPayload(clip_kind, payload, payload_len);
+        const uint32_t prev_seq = clip_last_remote_seq.load(std::memory_order_acquire);
+        if ((remote_seq != 0 && remote_seq == prev_seq) ||
+            clip_last_synced_hash.load(std::memory_order_acquire) == h) {
+            return;
+        }
+        if (remote_seq != 0) {
+            clip_last_remote_seq.store(remote_seq, std::memory_order_release);
+        }
+        clip_last_synced_hash.store(h, std::memory_order_release);
+        if (ZbWinClipboardHelper::Write(clip_kind, payload, payload_len)) {
+            clip_last_os_seq.store(ZbWinClipboardHelper::GetSeq(), std::memory_order_release);
+        }
+    }
+
+    void ClipboardWorkerLoop() {
+        clip_last_os_seq.store(ZbWinClipboardHelper::GetSeq(), std::memory_order_release);
+        std::vector<uint8_t> buf;
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            {
+                std::unique_lock<std::mutex> lk(clip_mu);
+                clip_cv.wait_for(lk, std::chrono::milliseconds(200), [this]() {
+                    return stop_flag.load(std::memory_order_acquire);
+                });
+            }
+            if (stop_flag.load(std::memory_order_acquire)) break;
+            if (state.load(std::memory_order_acquire) != 1) continue;
+            if (view_only.load(std::memory_order_relaxed)) {
+                // Track sequence while in view-only mode without mutating remote host clipboard.
+                clip_last_os_seq.store(ZbWinClipboardHelper::GetSeq(), std::memory_order_release);
+                continue;
+            }
+            const uint32_t cur_seq = ZbWinClipboardHelper::GetSeq();
+            if (cur_seq == 0 || cur_seq == clip_last_os_seq.load(std::memory_order_acquire)) {
+                continue;
+            }
+            clip_last_os_seq.store(cur_seq, std::memory_order_release);
+            uint8_t kind = 0;
+            if (ZbWinClipboardHelper::Read(kind, buf) && !buf.empty()) {
+                const uint64_t h = ZbWinClipboardHelper::HashPayload(kind, buf.data(), buf.size());
+                if (h != clip_last_synced_hash.load(std::memory_order_acquire)) {
+                    clip_last_synced_hash.store(h, std::memory_order_release);
+                    const uint32_t out_seq = clip_out_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+                    SendClipboardFrame(kind, out_seq, buf.data(), static_cast<uint32_t>(buf.size()));
+                }
+            }
+            if (buf.capacity() > 1024u * 1024u) {
+                std::vector<uint8_t>().swap(buf);
+            }
+        }
     }
 
     void RequestPullFromRemote(bool use_cursor_window) {
@@ -3613,25 +4157,18 @@ struct ZbWinNativeViewer {
         std::vector<uint16_t> keys;
         std::vector<int32_t> btns;
         {
-            std::lock_guard<std::mutex> lk(send_mu);
+            std::lock_guard<std::mutex> lk(held_input_mu);
             keys.assign(pressed_keys.begin(), pressed_keys.end());
             btns.assign(pressed_btns.begin(), pressed_btns.end());
             pressed_keys.clear();
             pressed_btns.clear();
-            for (uint16_t k : keys) {
-                uint8_t pkt[10] = {0x03, 4};
-                int32_t a = k, b = 0;
-                std::memcpy(pkt + 2, &a, 4);
-                std::memcpy(pkt + 6, &b, 4);
-                SendPacketRawLocked(pkt, 10);
-            }
-            for (int32_t btn : btns) {
-                uint8_t pkt[10] = {0x03, 2};
-                int32_t b = 0;
-                std::memcpy(pkt + 2, &btn, 4);
-                std::memcpy(pkt + 6, &b, 4);
-                SendPacketRawLocked(pkt, 10);
-            }
+        }
+        // Enqueue via non-blocking input_worker so WM_KILLFOCUS on the UI thread NEVER stalls on send_mu.
+        for (uint16_t k : keys) {
+            SendInput(4, static_cast<int32_t>(k), 0);
+        }
+        for (int32_t btn : btns) {
+            SendInput(2, btn, 0);
         }
     }
 
@@ -3686,7 +4223,7 @@ struct ZbWinNativeViewer {
                 }
                 self->SendMouseMoveFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), true);
                 {
-                    std::lock_guard<std::mutex> lk(self->send_mu);
+                    std::lock_guard<std::mutex> lk(self->held_input_mu);
                     self->pressed_btns.insert(btn);
                 }
                 self->SendInput(2, btn, 1);
@@ -3728,7 +4265,7 @@ struct ZbWinNativeViewer {
                     self->SendMouseMoveFromPoint(ux, uy, true);
                 }
                 {
-                    std::lock_guard<std::mutex> lk(self->send_mu);
+                    std::lock_guard<std::mutex> lk(self->held_input_mu);
                     self->pressed_btns.erase(btn);
                     if (self->pressed_btns.empty() && GetCapture() == hwnd) {
                         ReleaseCapture();
@@ -3760,7 +4297,7 @@ struct ZbWinNativeViewer {
                 const uint16_t hid = WinVkToHid(wp, lp);
                 if (hid != 0) {
                     {
-                        std::lock_guard<std::mutex> lk(self->send_mu);
+                        std::lock_guard<std::mutex> lk(self->held_input_mu);
                         self->pressed_keys.insert(hid);
                     }
                     self->SendInput(4, hid, 1);
@@ -3774,7 +4311,7 @@ struct ZbWinNativeViewer {
                 const uint16_t hid = WinVkToHid(wp, lp);
                 if (hid != 0) {
                     {
-                        std::lock_guard<std::mutex> lk(self->send_mu);
+                        std::lock_guard<std::mutex> lk(self->held_input_mu);
                         self->pressed_keys.erase(hid);
                     }
                     self->SendInput(4, hid, 0);
@@ -4767,7 +5304,8 @@ struct ZbWinNativeViewer {
                     const uint8_t ftype = hdr[0];
                     uint32_t flen = 0;
                     std::memcpy(&flen, hdr + 1, 4);
-                    if (flen == 0 || flen > 16 * 1024 * 1024) break;
+                    const uint32_t max_flen = (ftype == 0x06) ? (33u * 1024u * 1024u) : (16u * 1024u * 1024u);
+                    if (flen == 0 || flen > max_flen) break;
                     RxFrame frame;
                     frame.ftype = ftype;
                     frame.data.resize(flen);
@@ -4834,6 +5372,10 @@ struct ZbWinNativeViewer {
                 }
                 continue;
             }
+            if (frame.ftype == 0x06) {
+                HandleIncomingClipboardFrame(frame.data.data(), frame.data.size());
+                continue;
+            }
             if (frame.ftype == 0x02) {
                 if (DecodeAndPresentAnnexB(frame.data.data(), static_cast<uint32_t>(frame.data.size()))) {
                     frames_in_win++;
@@ -4897,11 +5439,13 @@ struct ZbWinNativeViewer {
             std::lock_guard<std::mutex> lk1(input_q_mu);
             std::lock_guard<std::mutex> lk2(rx_mu);
             std::lock_guard<std::mutex> lk3(file_q_mu);
+            std::lock_guard<std::mutex> lk4(clip_mu);
             stop_flag.store(true, std::memory_order_release);
             rx_eof = true;
         }
         input_q_cv.notify_all();
         file_q_cv.notify_all();
+        clip_cv.notify_all();
         rx_cv.notify_all();
         rx_space_cv.notify_all();
         // Immediately shutdown(SD_BOTH) via lock-free atomic socket handle BEFORE joining any
@@ -4916,6 +5460,9 @@ struct ZbWinNativeViewer {
         if (file_worker.joinable()) {
             file_worker.join();
         }
+        if (clip_worker.joinable()) {
+            clip_worker.join();
+        }
         if (worker.joinable()) {
             worker.join();
         }
@@ -4923,9 +5470,12 @@ struct ZbWinNativeViewer {
             recv_worker.join();
         }
         {
-            std::lock_guard<std::mutex> lk(send_mu);
+            std::lock_guard<std::mutex> lk(held_input_mu);
             pressed_keys.clear();
             pressed_btns.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(send_mu);
             active_sock.store(INVALID_SOCKET, std::memory_order_release);
             if (sock != INVALID_SOCKET) {
                 closesocket(sock);
@@ -5069,6 +5619,7 @@ __declspec(dllexport) ZbWinNativeViewer* zb_win_viewer_create(
     }
     v->input_worker = std::thread([v]() { v->InputWorkerLoop(); });
     v->file_worker = std::thread([v]() { v->FileWorkerLoop(); });
+    v->clip_worker = std::thread([v]() { v->ClipboardWorkerLoop(); });
     v->worker = std::thread([v]() { v->WorkerLoop(); });
     return v;
 }
@@ -5261,6 +5812,37 @@ __declspec(dllexport) int32_t zb_win_shell_get_selected_files(char* out_buf, uin
     std::memcpy(out_buf, joined.data(), n);
     out_buf[n] = '\0';
     return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) uint32_t zb_win_clipboard_seq() {
+    return ZbWinClipboardHelper::GetSeq();
+}
+
+__declspec(dllexport) int32_t zb_win_clipboard_read(
+    uint8_t* out_kind, uint8_t* out_buf, uint32_t cap) {
+    if (!out_kind || !out_buf || cap == 0) return -1;
+    uint8_t kind = 0;
+    std::vector<uint8_t> data;
+    if (!ZbWinClipboardHelper::Read(kind, data) || data.empty()) {
+        *out_kind = 0;
+        return 0;
+    }
+    if (data.size() > ZbWinClipboardHelper::kMaxBytes) {
+        *out_kind = 0;
+        return 0;
+    }
+    if (data.size() > cap) {
+        *out_kind = kind;
+        return -static_cast<int32_t>(data.size());
+    }
+    *out_kind = kind;
+    std::memcpy(out_buf, data.data(), data.size());
+    return static_cast<int32_t>(data.size());
+}
+
+__declspec(dllexport) int32_t zb_win_clipboard_write(
+    uint8_t kind, const uint8_t* data, uint32_t len) {
+    return ZbWinClipboardHelper::Write(kind, data, len) ? 1 : 0;
 }
 
 __declspec(dllexport) int32_t zb_win_window_state_init(int32_t is_viewer) {
