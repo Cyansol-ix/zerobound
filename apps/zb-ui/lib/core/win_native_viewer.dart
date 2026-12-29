@@ -142,6 +142,20 @@ typedef _SetLinkInfoDart = void Function(ffi.Pointer<ffi.Void>, int, int);
 typedef _SetViewOnlyNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32);
 typedef _SetViewOnlyDart = void Function(ffi.Pointer<ffi.Void>, int);
 
+typedef _SetAudioConfigNative = ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int32, ffi.Int32);
+typedef _SetAudioConfigDart = void Function(ffi.Pointer<ffi.Void>, int, int);
+
+typedef _PollAudioStatusNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Uint32,
+);
+typedef _PollAudioStatusDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  int,
+);
+
 typedef _PollUiEventsNative = ffi.Void Function(
   ffi.Pointer<ffi.Void>,
   ffi.Pointer<ffi.Int32>,
@@ -232,6 +246,8 @@ class WinNativeViewer {
     required _SetStatsHudDart setStatsHudFn,
     _SetLinkInfoDart? setLinkInfoFn,
     _SetViewOnlyDart? setViewOnlyFn,
+    _SetAudioConfigDart? setAudioConfigFn,
+    _PollAudioStatusDart? pollAudioStatusFn,
     required _PollUiEventsDart pollUiEventsFn,
     required _DestroyDart destroyFn,
     required _FreeDart freeFn,
@@ -255,6 +271,8 @@ class WinNativeViewer {
         _setStatsHudFn = setStatsHudFn,
         _setLinkInfoFn = setLinkInfoFn,
         _setViewOnlyFn = setViewOnlyFn,
+        _setAudioConfigFn = setAudioConfigFn,
+        _pollAudioStatusFn = pollAudioStatusFn,
         _pollUiEventsFn = pollUiEventsFn,
         _destroyFn = destroyFn,
         _freeFn = freeFn,
@@ -279,6 +297,8 @@ class WinNativeViewer {
   final _SetStatsHudDart _setStatsHudFn;
   final _SetLinkInfoDart? _setLinkInfoFn;
   final _SetViewOnlyDart? _setViewOnlyFn;
+  final _SetAudioConfigDart? _setAudioConfigFn;
+  final _PollAudioStatusDart? _pollAudioStatusFn;
   final _PollUiEventsDart _pollUiEventsFn;
   final _DestroyDart _destroyFn;
   final _FreeDart _freeFn;
@@ -473,6 +493,22 @@ class WinNativeViewer {
       } on Object {
         setViewOnlyFn = null;
       }
+      _SetAudioConfigDart? setAudioConfigFn;
+      try {
+        setAudioConfigFn = lib.lookupFunction<_SetAudioConfigNative, _SetAudioConfigDart>(
+          'zb_win_viewer_set_audio_config',
+        );
+      } on Object {
+        setAudioConfigFn = null;
+      }
+      _PollAudioStatusDart? pollAudioStatusFn;
+      try {
+        pollAudioStatusFn = lib.lookupFunction<_PollAudioStatusNative, _PollAudioStatusDart>(
+          'zb_win_viewer_poll_audio_status',
+        );
+      } on Object {
+        pollAudioStatusFn = null;
+      }
       final pollUiEventsFn =
           lib.lookupFunction<_PollUiEventsNative, _PollUiEventsDart>('zb_win_viewer_poll_ui_events');
       final destroyFn = lib.lookupFunction<_DestroyNative, _DestroyDart>('zb_win_viewer_destroy');
@@ -531,6 +567,8 @@ class WinNativeViewer {
         setStatsHudFn: setStatsHudFn,
         setLinkInfoFn: setLinkInfoFn,
         setViewOnlyFn: setViewOnlyFn,
+        setAudioConfigFn: setAudioConfigFn,
+        pollAudioStatusFn: pollAudioStatusFn,
         pollUiEventsFn: pollUiEventsFn,
         destroyFn: destroyFn,
         freeFn: freeFn,
@@ -641,6 +679,26 @@ class WinNativeViewer {
     final fn = _setViewOnlyFn;
     if (_disposed || _handle == ffi.nullptr || fn == null) return;
     fn(_handle, enabled ? 1 : 0);
+  }
+
+  void setAudioConfig({required bool remoteAudio, required bool mic}) {
+    final fn = _setAudioConfigFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return;
+    fn(_handle, remoteAudio ? 1 : 0, mic ? 1 : 0);
+  }
+
+  Map<String, Object?>? pollAudioStatus() {
+    final fn = _pollAudioStatusFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return null;
+    final n = fn(_handle, _transferBuf, 1024);
+    if (n <= 0) return null;
+    try {
+      final raw = utf8.decode(_transferBuf.asTypedList(n), allowMalformed: true);
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, Object?> ? decoded : null;
+    } on Object {
+      return null;
+    }
   }
 
   int openNativeMenu({

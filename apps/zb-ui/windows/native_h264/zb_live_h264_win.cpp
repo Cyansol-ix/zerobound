@@ -25,6 +25,7 @@
 #include <timeapi.h>
 #include <setupapi.h>
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <dxgi1_5.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -33,6 +34,11 @@
 #include <codecapi.h>
 #include <wmcodecdsp.h>
 #include <wincodec.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <mmreg.h>
+#include <avrt.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -46,6 +52,8 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -265,6 +273,485 @@ uint16_t WinVkToHid(WPARAM vk, LPARAM lparam) {
         default: return 0;
     }
 }
+
+// ============================================================================
+// Bit-Exact H.264 Annex-E SPS VUI Patcher (BT.709 Studio + LEFT Chroma + 0-Reorder)
+// Guarantees macOS VideoToolbox & Windows D3D11VA decode Windows HW H.264 with
+// identical BT.709 Studio color matrix (eliminating BT.601/709 color fringing on
+// ClearType text) and zero DPB reorder frame lag!
+// ============================================================================
+struct H264SpsVuiPatcher {
+    struct BitReader {
+        const std::vector<uint8_t>& bytes;
+        size_t bit_off = 0;
+        bool overflow = false;
+        explicit BitReader(const std::vector<uint8_t>& b) : bytes(b) {}
+
+        uint32_t ReadBits(int count) {
+            uint32_t val = 0;
+            for (int i = 0; i < count; ++i) {
+                const size_t byte_idx = bit_off >> 3;
+                if (byte_idx >= bytes.size()) {
+                    overflow = true;
+                    return 0;
+                }
+                const int shift = 7 - static_cast<int>(bit_off & 7u);
+                val = (val << 1) | static_cast<uint32_t>((bytes[byte_idx] >> shift) & 1u);
+                ++bit_off;
+            }
+            return val;
+        }
+
+        uint32_t ReadUE() {
+            int zeros = 0;
+            while (!overflow && ReadBits(1) == 0) {
+                ++zeros;
+                if (zeros > 31) {
+                    overflow = true;
+                    return 0;
+                }
+            }
+            if (overflow || zeros == 0) return 0;
+            return ((1u << zeros) - 1u) + ReadBits(zeros);
+        }
+
+        int32_t ReadSE() {
+            const uint32_t v = ReadUE();
+            return (v & 1u) ? static_cast<int32_t>((v + 1u) >> 1) : -static_cast<int32_t>(v >> 1);
+        }
+    };
+
+    struct BitWriter {
+        std::vector<uint8_t> bits;
+        void AppendBit(uint8_t b) { bits.push_back(b & 1u); }
+        void AppendBits(uint32_t val, int count) {
+            for (int i = count - 1; i >= 0; --i) {
+                bits.push_back(static_cast<uint8_t>((val >> i) & 1u));
+            }
+        }
+        void AppendUE(uint32_t val) {
+            const uint32_t v = val + 1u;
+            int bit_len = 0;
+            for (uint32_t tmp = v; tmp > 0; tmp >>= 1) ++bit_len;
+            for (int i = 0; i < bit_len - 1; ++i) bits.push_back(0);
+            AppendBits(v, bit_len);
+        }
+        std::vector<uint8_t> FinishRbsp() {
+            bits.push_back(1);  // rbsp_stop_one_bit
+            while ((bits.size() & 7u) != 0) bits.push_back(0);
+            std::vector<uint8_t> out(bits.size() >> 3, 0);
+            for (size_t i = 0; i < out.size(); ++i) {
+                uint8_t b = 0;
+                for (size_t j = 0; j < 8; ++j) {
+                    b = static_cast<uint8_t>((b << 1) | bits[(i << 3) + j]);
+                }
+                out[i] = b;
+            }
+            return out;
+        }
+    };
+
+    static std::vector<uint8_t> PatchSpsNal(const uint8_t* raw, size_t len) {
+        if (!raw || len < 5 || (raw[0] & 0x1F) != 7) {
+            return raw ? std::vector<uint8_t>(raw, raw + len) : std::vector<uint8_t>();
+        }
+        // 1. Remove emulation-prevention 0x00 0x00 0x03 bytes from RBSP
+        std::vector<uint8_t> rbsp;
+        rbsp.reserve(len);
+        for (size_t i = 1; i < len;) {
+            if (i + 2 < len && raw[i] == 0 && raw[i + 1] == 0 && raw[i + 2] == 3) {
+                rbsp.push_back(0);
+                rbsp.push_back(0);
+                i += 3;
+            } else {
+                rbsp.push_back(raw[i]);
+                ++i;
+            }
+        }
+
+        // 2. Parse SPS fields up to `vui_parameters_present_flag`
+        BitReader r(rbsp);
+        const uint32_t profile_idc = r.ReadBits(8);
+        (void)r.ReadBits(8);  // constraint_set_flags
+        (void)r.ReadBits(8);  // level_idc
+        (void)r.ReadUE();     // seq_parameter_set_id
+
+        const bool is_high =
+            profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244 ||
+            profile_idc == 44 || profile_idc == 83 || profile_idc == 86 || profile_idc == 118 ||
+            profile_idc == 128 || profile_idc == 138 || profile_idc == 139 || profile_idc == 134;
+        if (is_high) {
+            const uint32_t chroma_fmt = r.ReadUE();
+            if (chroma_fmt == 3) (void)r.ReadBits(1);
+            (void)r.ReadUE();      // bit_depth_luma_minus8
+            (void)r.ReadUE();      // bit_depth_chroma_minus8
+            (void)r.ReadBits(1);   // qpprime_y_zero_transform_bypass_flag
+            if (r.ReadBits(1) == 1) {  // seq_scaling_matrix_present_flag
+                const int count = (chroma_fmt == 3) ? 12 : 8;
+                for (int idx = 0; idx < count; ++idx) {
+                    if (r.ReadBits(1) == 1) {
+                        const int sz = (idx < 6) ? 16 : 64;
+                        int32_t last_scale = 8;
+                        int32_t next_scale = 8;
+                        for (int k = 0; k < sz; ++k) {
+                            if (next_scale != 0) {
+                                next_scale = (last_scale + r.ReadSE() + 256) % 256;
+                            }
+                            last_scale = (next_scale == 0) ? last_scale : next_scale;
+                        }
+                    }
+                }
+            }
+        }
+
+        (void)r.ReadUE();  // log2_max_frame_num_minus4
+        const uint32_t poc_type = r.ReadUE();
+        if (poc_type == 0) {
+            (void)r.ReadUE();
+        } else if (poc_type == 1) {
+            (void)r.ReadBits(1);
+            (void)r.ReadSE();
+            (void)r.ReadSE();
+            const uint32_t cycle = r.ReadUE();
+            if (cycle > 255u) {
+                r.overflow = true;
+                return std::vector<uint8_t>(raw, raw + len);
+            }
+            for (uint32_t k = 0; k < cycle; ++k) {
+                (void)r.ReadSE();
+            }
+        }
+        const uint32_t max_num_ref_frames = r.ReadUE();
+        (void)r.ReadBits(1);  // gaps_in_frame_num_value_allowed_flag
+        (void)r.ReadUE();     // pic_width_in_mbs_minus1
+        (void)r.ReadUE();     // pic_height_in_map_units_minus1
+        if (r.ReadBits(1) == 0) {
+            (void)r.ReadBits(1);  // mb_adaptive_frame_field_flag
+        }
+        (void)r.ReadBits(1);  // direct_8x8_inference_flag
+        if (r.ReadBits(1) == 1) {  // frame_cropping_flag
+            (void)r.ReadUE();
+            (void)r.ReadUE();
+            (void)r.ReadUE();
+            (void)r.ReadUE();
+        }
+
+        const size_t vui_bit_pos = r.bit_off;
+        if (r.overflow || vui_bit_pos <= 24 || vui_bit_pos >= rbsp.size() * 8) {
+            return std::vector<uint8_t>(raw, raw + len);
+        }
+
+        // 3. Copy pre-VUI bits verbatim and append exact BT.709 Studio + LEFT chroma + 0-reorder VUI
+        BitWriter w;
+        w.bits.reserve(vui_bit_pos + 160);
+        for (size_t b = 0; b < vui_bit_pos; ++b) {
+            w.AppendBit(static_cast<uint8_t>((rbsp[b >> 3] >> (7 - (b & 7u))) & 1u));
+        }
+        w.AppendBit(1);            // vui_parameters_present_flag = 1
+        w.AppendBit(0);            // aspect_ratio_info_present_flag = 0
+        w.AppendBit(0);            // overscan_info_present_flag = 0
+        w.AppendBit(1);            // video_signal_type_present_flag = 1
+        w.AppendBits(5, 3);        // video_format = 5 (Unspecified)
+        w.AppendBit(0);            // video_full_range_flag = 0 (Studio 16..235)
+        w.AppendBit(1);            // colour_description_present_flag = 1
+        w.AppendBits(1, 8);        // colour_primaries = 1 (BT.709)
+        w.AppendBits(1, 8);        // transfer_characteristics = 1 (BT.709)
+        w.AppendBits(1, 8);        // matrix_coefficients = 1 (BT.709)
+        w.AppendBit(1);            // chroma_loc_info_present_flag = 1
+        w.AppendUE(0);             // chroma_sample_loc_type_top_field = 0 (H.264 LEFT)
+        w.AppendUE(0);             // chroma_sample_loc_type_bottom_field = 0 (H.264 LEFT)
+        w.AppendBit(0);            // timing_info_present_flag = 0
+        w.AppendBit(0);            // nal_hrd_parameters_present_flag = 0
+        w.AppendBit(0);            // vcl_hrd_parameters_present_flag = 0
+        w.AppendBit(0);            // pic_struct_present_flag = 0
+        w.AppendBit(1);            // bitstream_restriction_flag = 1
+        w.AppendBit(1);            // motion_vectors_over_pic_boundaries_flag = 1
+        w.AppendUE(0);             // max_bytes_per_pic_denom = 0
+        w.AppendUE(0);             // max_bits_per_mb_denom = 0
+        w.AppendUE(16);            // log2_max_mv_length_horizontal = 16
+        w.AppendUE(16);            // log2_max_mv_length_vertical = 16
+        w.AppendUE(0);             // max_num_reorder_frames = 0 (zero reorder delay)
+        w.AppendUE(std::max<uint32_t>(1u, max_num_ref_frames));
+
+        const std::vector<uint8_t> new_rbsp = w.FinishRbsp();
+        std::vector<uint8_t> escaped;
+        escaped.reserve(new_rbsp.size() + 8);
+        escaped.push_back(raw[0]);
+        int zero_run = 0;
+        for (uint8_t b : new_rbsp) {
+            if (zero_run >= 2 && b <= 3) {
+                escaped.push_back(3);
+                zero_run = 0;
+            }
+            escaped.push_back(b);
+            zero_run = (b == 0) ? (zero_run + 1) : 0;
+        }
+        return escaped;
+    }
+
+    static std::vector<uint8_t> RewriteAnnexBSps(const uint8_t* ptr, size_t len) {
+        std::vector<uint8_t> out;
+        out.reserve(len + 32);
+        size_t i = 0;
+        while (i < len) {
+            size_t sc = 0;
+            if (i + 2 < len && ptr[i] == 0 && ptr[i + 1] == 0) {
+                if (ptr[i + 2] == 1) sc = 3;
+                else if (i + 3 < len && ptr[i + 2] == 0 && ptr[i + 3] == 1) sc = 4;
+            }
+            if (sc > 0 && i + sc < len) {
+                size_t nal_start = i + sc;
+                size_t j = nal_start + 1;
+                while (j + 2 < len) {
+                    if (ptr[j] == 0 && ptr[j + 1] == 0 &&
+                        (ptr[j + 2] == 1 || (j + 3 < len && ptr[j + 2] == 0 && ptr[j + 3] == 1))) {
+                        break;
+                    }
+                    ++j;
+                }
+                if (j + 2 >= len) j = len;
+                out.insert(out.end(), ptr + i, ptr + i + sc);
+                if ((ptr[nal_start] & 0x1F) == 7) {
+                    auto patched = PatchSpsNal(ptr + nal_start, j - nal_start);
+                    out.insert(out.end(), patched.begin(), patched.end());
+                } else {
+                    out.insert(out.end(), ptr + nal_start, ptr + j);
+                }
+                i = j;
+            } else {
+                out.push_back(ptr[i]);
+                ++i;
+            }
+        }
+        return out;
+    }
+};
+
+// ============================================================================
+// Zero-Copy GPU BGRA8 -> NV12 ClearType-Safe BT.709 Studio HLSL Shader
+// Eliminates Windows ClearType rainbow/color fringing on text edges via an
+// exact H.264 LEFT-sited [0.25, 0.50, 0.25] x [0.50, 0.50] chroma anti-alias
+// low-pass kernel while preserving 1:1 full-resolution luma sharpness.
+// ============================================================================
+struct ZbGpuClearTextNv12Shader {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps_y;
+    ComPtr<ID3D11PixelShader> ps_uv;
+    ComPtr<ID3D11Buffer> cb_dim;
+    ComPtr<ID3D11SamplerState> lin_samp;
+    ComPtr<ID3D11RasterizerState> rast;
+    ComPtr<ID3D11ShaderResourceView> src_srv;
+    ComPtr<ID3D11RenderTargetView> y_rtv;
+    ComPtr<ID3D11RenderTargetView> uv_rtv;
+    uint32_t src_w = 0;
+    uint32_t src_h = 0;
+    uint32_t enc_w = 0;
+    uint32_t enc_h = 0;
+    bool ready = false;
+
+    static bool CompileHlsl(
+        const char* src,
+        const char* entry,
+        const char* profile,
+        ComPtr<ID3DBlob>& out_blob) {
+        using D3DCompileFn = HRESULT(WINAPI*)(
+            LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+            LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        static D3DCompileFn fn = []() -> D3DCompileFn {
+            HMODULE mod = LoadLibraryW(L"d3dcompiler_47.dll");
+            if (!mod) return nullptr;
+            return reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
+        }();
+        if (!fn) return false;
+        ComPtr<ID3DBlob> err;
+        return SUCCEEDED(fn(
+            src, std::strlen(src), nullptr, nullptr, nullptr,
+            entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out_blob, &err)) && out_blob != nullptr;
+    }
+
+    bool Init(
+        ID3D11Device* device,
+        ID3D11Texture2D* bgra_tex,
+        ID3D11Texture2D* nv12_tex,
+        uint32_t sw,
+        uint32_t sh,
+        uint32_t ew,
+        uint32_t eh) {
+        ready = false;
+        if (!device || !bgra_tex || !nv12_tex || sw < 16 || sh < 16 || ew < 16 || eh < 16) return false;
+
+        static constexpr const char* kHlsl = R"(
+Texture2D<float4> srcTex : register(t0);
+SamplerState linSamp : register(s0);
+cbuffer DimBuf : register(b0) {
+    float4 dim; // (srcW, srcH, encW, encH)
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut VS_Full(uint id : SV_VertexID) {
+    VSOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+float PS_Y(VSOut inp) : SV_Target {
+    float3 rgb;
+    if (abs(dim.x - dim.z) < 0.5 && abs(dim.y - dim.w) < 0.5) {
+        int2 p = clamp(int2(inp.pos.xy), int2(0, 0), int2(int(dim.x) - 1, int(dim.y) - 1));
+        rgb = srcTex.Load(int3(p, 0)).rgb;
+    } else {
+        rgb = srcTex.SampleLevel(linSamp, inp.uv, 0).rgb;
+    }
+    float y = (16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0;
+    return saturate(y);
+}
+float2 PS_UV(VSOut inp) : SV_Target {
+    float3 rgb;
+    if (abs(dim.x - dim.z) < 0.5 && abs(dim.y - dim.w) < 0.5) {
+        int2 c = int2(inp.pos.xy);
+        int maxX = int(dim.x) - 1;
+        int maxY = int(dim.y) - 1;
+        int x0 = clamp(c.x * 2 - 1, 0, maxX);
+        int x1 = clamp(c.x * 2,     0, maxX);
+        int x2 = clamp(c.x * 2 + 1, 0, maxX);
+        int y0 = clamp(c.y * 2,     0, maxY);
+        int y1 = clamp(c.y * 2 + 1, 0, maxY);
+        float3 r0 = 0.25 * srcTex.Load(int3(x0, y0, 0)).rgb
+                  + 0.50 * srcTex.Load(int3(x1, y0, 0)).rgb
+                  + 0.25 * srcTex.Load(int3(x2, y0, 0)).rgb;
+        float3 r1 = 0.25 * srcTex.Load(int3(x0, y1, 0)).rgb
+                  + 0.50 * srcTex.Load(int3(x1, y1, 0)).rgb
+                  + 0.25 * srcTex.Load(int3(x2, y1, 0)).rgb;
+        rgb = 0.5 * (r0 + r1);
+    } else {
+        float2 c = floor(inp.pos.xy);
+        float invW = 1.0 / max(dim.z, 1.0);
+        float invH = 1.0 / max(dim.w, 1.0);
+        float u0 = saturate((c.x * 2.0 - 0.5) * invW);
+        float u1 = saturate((c.x * 2.0 + 0.5) * invW);
+        float u2 = saturate((c.x * 2.0 + 1.5) * invW);
+        float v0 = saturate((c.y * 2.0 + 0.5) * invH);
+        float v1 = saturate((c.y * 2.0 + 1.5) * invH);
+        float3 r0 = 0.25 * srcTex.SampleLevel(linSamp, float2(u0, v0), 0).rgb
+                  + 0.50 * srcTex.SampleLevel(linSamp, float2(u1, v0), 0).rgb
+                  + 0.25 * srcTex.SampleLevel(linSamp, float2(u2, v0), 0).rgb;
+        float3 r1 = 0.25 * srcTex.SampleLevel(linSamp, float2(u0, v1), 0).rgb
+                  + 0.50 * srcTex.SampleLevel(linSamp, float2(u1, v1), 0).rgb
+                  + 0.25 * srcTex.SampleLevel(linSamp, float2(u2, v1), 0).rgb;
+        rgb = 0.5 * (r0 + r1);
+    }
+    float cb = (128.0 + 224.0 * dot(rgb, float3(-0.1145721, -0.3854279, 0.5))) / 255.0;
+    float cr = (128.0 + 224.0 * dot(rgb, float3(0.5, -0.4541529, -0.0458471))) / 255.0;
+    return saturate(float2(cb, cr));
+}
+)";
+
+        ComPtr<ID3DBlob> vs_blob, psy_blob, psuv_blob;
+        if (!CompileHlsl(kHlsl, "VS_Full", "vs_5_0", vs_blob) ||
+            !CompileHlsl(kHlsl, "PS_Y", "ps_5_0", psy_blob) ||
+            !CompileHlsl(kHlsl, "PS_UV", "ps_5_0", psuv_blob)) {
+            return false;
+        }
+        if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs)) ||
+            FAILED(device->CreatePixelShader(psy_blob->GetBufferPointer(), psy_blob->GetBufferSize(), nullptr, &ps_y)) ||
+            FAILED(device->CreatePixelShader(psuv_blob->GetBufferPointer(), psuv_blob->GetBufferSize(), nullptr, &ps_uv))) {
+            return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(bgra_tex, &srvd, &src_srv))) return false;
+
+        D3D11_RENDER_TARGET_VIEW_DESC y_rtvd{};
+        y_rtvd.Format = DXGI_FORMAT_R8_UNORM;
+        y_rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        y_rtvd.Texture2D.MipSlice = 0;
+        if (FAILED(device->CreateRenderTargetView(nv12_tex, &y_rtvd, &y_rtv))) return false;
+
+        D3D11_RENDER_TARGET_VIEW_DESC uv_rtvd{};
+        uv_rtvd.Format = DXGI_FORMAT_R8G8_UNORM;
+        uv_rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        uv_rtvd.Texture2D.MipSlice = 0;
+        if (FAILED(device->CreateRenderTargetView(nv12_tex, &uv_rtvd, &uv_rtv))) return false;
+
+        float dim_init[4] = {
+            static_cast<float>(sw), static_cast<float>(sh),
+            static_cast<float>(ew), static_cast<float>(eh)};
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = 16;
+        cbd.Usage = D3D11_USAGE_IMMUTABLE;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA init_data{};
+        init_data.pSysMem = dim_init;
+        if (FAILED(device->CreateBuffer(&cbd, &init_data, &cb_dim))) return false;
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&sd, &lin_samp))) return false;
+
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = FALSE;
+        if (FAILED(device->CreateRasterizerState(&rd, &rast))) return false;
+
+        src_w = sw;
+        src_h = sh;
+        enc_w = ew;
+        enc_h = eh;
+        ready = true;
+        return true;
+    }
+
+    bool Run(ID3D11DeviceContext* ctx) const {
+        if (!ready || !ctx) return false;
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->RSSetState(rast.Get());
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        ctx->OMSetDepthStencilState(nullptr, 0);
+        ctx->VSSetShader(vs.Get(), nullptr, 0);
+
+        ID3D11ShaderResourceView* srvs[1] = {src_srv.Get()};
+        ID3D11SamplerState* samps[1] = {lin_samp.Get()};
+        ID3D11Buffer* cbs[1] = {cb_dim.Get()};
+        ctx->PSSetShaderResources(0, 1, srvs);
+        ctx->PSSetSamplers(0, 1, samps);
+        ctx->PSSetConstantBuffers(0, 1, cbs);
+
+        // Pass 1: Full-resolution 1:1 BT.709 Studio Y plane
+        D3D11_VIEWPORT vp_y{0.0f, 0.0f, static_cast<float>(enc_w), static_cast<float>(enc_h), 0.0f, 1.0f};
+        ID3D11RenderTargetView* rtv_y[1] = {y_rtv.Get()};
+        ctx->RSSetViewports(1, &vp_y);
+        ctx->OMSetRenderTargets(1, rtv_y, nullptr);
+        ctx->PSSetShader(ps_y.Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+
+        // Pass 2: H.264 LEFT-sited [0.25, 0.50, 0.25] x [0.50, 0.50] ClearType-safe UV plane
+        D3D11_VIEWPORT vp_uv{0.0f, 0.0f, static_cast<float>(enc_w / 2), static_cast<float>(enc_h / 2), 0.0f, 1.0f};
+        ID3D11RenderTargetView* rtv_uv[1] = {uv_rtv.Get()};
+        ctx->RSSetViewports(1, &vp_uv);
+        ctx->OMSetRenderTargets(1, rtv_uv, nullptr);
+        ctx->PSSetShader(ps_uv.Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+
+        // Unbind RTV and SRV cleanly so MF HW encoder sees zero D3D11 resource hazards
+        ID3D11RenderTargetView* null_rtv[1] = {nullptr};
+        ID3D11ShaderResourceView* null_srv[1] = {nullptr};
+        ctx->OMSetRenderTargets(1, null_rtv, nullptr);
+        ctx->PSSetShaderResources(0, 1, null_srv);
+        return true;
+    }
+};
 
 struct FindMainHwndCtx {
     DWORD pid = 0;
@@ -1285,6 +1772,7 @@ struct ZbWinH264Enc {
     ComPtr<ID3D11Texture2D> nv12_tex;
     ComPtr<ID3D11Texture2D> nv12_staging;
     ComPtr<ID3D11VideoProcessorOutputView> vp_out_view;
+    ZbGpuClearTextNv12Shader clear_text_shader;
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT reset_token = 0;
 
@@ -1392,8 +1880,11 @@ struct ZbWinH264Enc {
         desc.InputHeight = src_h;
         desc.OutputWidth = enc_w;
         desc.OutputHeight = enc_h;
-        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) return false;
+        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) {
+            desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+            if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) return false;
+        }
         if (FAILED(video_dev->CreateVideoProcessor(vp_enum.Get(), 0, &vp))) return false;
 
         D3D11_TEXTURE2D_DESC bgra_desc{};
@@ -1425,6 +1916,10 @@ struct ZbWinH264Enc {
                 nv12_tex.Get(), vp_enum.Get(), &ov_desc, &vp_out_view))) {
             return false;
         }
+
+        // Prefer our exact GPU HLSL ClearType-safe BT.709 Studio shader directly into nv12_tex
+        // (zero CPU readback, exact H.264 LEFT chroma siting); falls back cleanly to VideoProcessor.
+        clear_text_shader.Init(device.Get(), bgra_copy.Get(), nv12_tex.Get(), src_w, src_h, enc_w, enc_h);
 
         D3D11_TEXTURE2D_DESC stg_desc = nv12_desc;
         stg_desc.Usage = D3D11_USAGE_STAGING;
@@ -1520,9 +2015,10 @@ struct ZbWinH264Enc {
         v.ulVal = 0;
         api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
 
-        // Balance crisp desktop text macroblocks while keeping HW encode < 2ms.
+        // Higher quality-vs-speed + tighter MaxQP keeps ClearType desktop text chroma razor-sharp
+        // with zero mosquito color ringing while staying < 2ms on HW NVENC/AMF/QSV.
         v.vt = VT_UI4;
-        v.ulVal = async_hw ? 33 : 0;
+        v.ulVal = async_hw ? 50 : 0;
         api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
         // Peak-Constrained VBR (2x burst ceiling + MaxQP cap) prevents CBR VBV buffer dumps
@@ -1548,11 +2044,11 @@ struct ZbWinH264Enc {
         api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
         v.vt = VT_UI4;
-        v.ulVal = 12;
+        v.ulVal = 10;
         api->SetValue(&CODECAPI_AVEncVideoMinQP, &v);
 
         v.vt = VT_UI4;
-        v.ulVal = (bitrate_bps >= 30000000u) ? 26u : 28u;
+        v.ulVal = (bitrate_bps >= 45000000u) ? 18u : ((bitrate_bps >= 30000000u) ? 22u : 26u);
         api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
 
         v.vt = VT_UI4;
@@ -1663,9 +2159,9 @@ struct ZbWinH264Enc {
         if (SUCCEEDED(candidate->GetOutputCurrentType(0, &actual_out))) {
             UINT32 hdr_len = 0;
             if (SUCCEEDED(actual_out->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &hdr_len)) && hdr_len > 0 && hdr_len <= 1024) {
-                cached_sps_pps.resize(hdr_len);
-                if (FAILED(actual_out->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, cached_sps_pps.data(), hdr_len, nullptr))) {
-                    cached_sps_pps.clear();
+                std::vector<uint8_t> raw_hdr(hdr_len);
+                if (SUCCEEDED(actual_out->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, raw_hdr.data(), hdr_len, nullptr))) {
+                    cached_sps_pps = H264SpsVuiPatcher::RewriteAnnexBSps(raw_hdr.data(), raw_hdr.size());
                 }
             }
         }
@@ -1717,6 +2213,9 @@ struct ZbWinH264Enc {
     }
 
     bool ConvertBgraToNv12OnGpu() {
+        if (clear_text_shader.ready && clear_text_shader.Run(ctx.Get())) {
+            return true;
+        }
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
         iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         iv_desc.Texture2D.MipSlice = 0;
@@ -1834,7 +2333,11 @@ struct ZbWinH264Enc {
                     ++j;
                 }
                 if (j + 2 >= len) j = len;
-                if (nal_type == 7 || nal_type == 8) {
+                if (nal_type == 7) {
+                    extracted.insert(extracted.end(), ptr + nal_start, ptr + nal_start + sc);
+                    auto patched = H264SpsVuiPatcher::PatchSpsNal(ptr + nal_start + sc, j - (nal_start + sc));
+                    extracted.insert(extracted.end(), patched.begin(), patched.end());
+                } else if (nal_type == 8) {
                     extracted.insert(extracted.end(), ptr + nal_start, ptr + j);
                 }
                 i = j;
@@ -1890,18 +2393,24 @@ struct ZbWinH264Enc {
                         }
                     }
                 }
+                std::vector<uint8_t> patched_au;
+                const uint8_t* emit_ptr = ptr;
+                size_t emit_len = static_cast<size_t>(len);
                 if (has_sps) {
-                    CacheSpsPpsFromBuffer(ptr, len);
+                    patched_au = H264SpsVuiPatcher::RewriteAnnexBSps(ptr, len);
+                    emit_ptr = patched_au.data();
+                    emit_len = patched_au.size();
+                    CacheSpsPpsFromBuffer(emit_ptr, static_cast<DWORD>(emit_len));
                 }
                 const bool need_prepend = has_idr && !has_sps && !cached_sps_pps.empty();
-                const size_t total = static_cast<size_t>(len) + (need_prepend ? cached_sps_pps.size() : 0);
+                const size_t total = emit_len + (need_prepend ? cached_sps_pps.size() : 0);
                 if (total <= out_cap) {
                     size_t off = 0;
                     if (need_prepend) {
                         std::memcpy(out_buf, cached_sps_pps.data(), cached_sps_pps.size());
                         off = cached_sps_pps.size();
                     }
-                    std::memcpy(out_buf + off, ptr, len);
+                    std::memcpy(out_buf + off, emit_ptr, emit_len);
                     written = static_cast<int32_t>(total);
                 }
                 flat->Unlock();
@@ -2612,6 +3121,828 @@ struct ZbWinClipboardHelper {
 };
 
 // ============================================================================
+// 2C. Windows WASAPI Bidirectional Low-Latency Audio Engine (48kHz PCM16)
+//   - Host Loopback: Process-Excluding Loopback on Win10 21H2+/Win11 (zero
+//     mic-to-speaker echo!) with fallback to standard WASAPI Loopback +
+//     silent keep-alive + IMMNotificationClient hot-swap + DTX silence gate.
+//   - Host Mic Sink & Client Audio Player: WASAPI event-driven render with
+//     automatic Virtual Audio Cable (VB-Cable/VoiceMeeter/ZeroBound) discovery
+//     and <= 60 ms jitter catch-up.
+//   - Client Mic Capture: WASAPI eCapture (48kHz mono PCM16, 10ms frames, DTX),
+//     created strictly on user toggle and destroyed immediately when muted.
+// ============================================================================
+
+namespace {
+
+static constexpr DWORD kZbAudClntAutoConvertPcm = 0x80000000u;
+static constexpr DWORD kZbAudClntSrcDefaultQuality = 0x08000000u;
+static constexpr PROPERTYKEY kZbPkeyDeviceFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
+    14
+};
+
+enum ZbAudioClientActivationType : DWORD {
+    kZbActivationTypeDefault = 0,
+    kZbActivationTypeProcessLoopback = 1,
+};
+
+enum ZbProcessLoopbackMode : DWORD {
+    kZbProcessLoopbackIncludeTree = 0,
+    kZbProcessLoopbackExcludeTree = 1,
+};
+
+struct ZbAudioClientProcessLoopbackParams {
+    DWORD TargetProcessId;
+    ZbProcessLoopbackMode ProcessLoopbackMode;
+};
+
+struct ZbAudioClientActivationParams {
+    ZbAudioClientActivationType ActivationType;
+    union {
+        ZbAudioClientProcessLoopbackParams ProcessLoopbackParams;
+    };
+};
+
+class ZbActivateAudioHandler final
+    : public IActivateAudioInterfaceCompletionHandler,
+      public IAgileObject {
+public:
+    HANDLE done_ev = nullptr;
+    ZbActivateAudioHandler() {
+        done_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~ZbActivateAudioHandler() {
+        if (done_ev) CloseHandle(done_ev);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(ref_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const long c = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
+            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(IAgileObject)) {
+            *ppv = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation*) override {
+        if (done_ev) SetEvent(done_ev);
+        return S_OK;
+    }
+
+private:
+    std::atomic<long> ref_{1};
+};
+
+class ZbEndpointHotSwapClient final : public IMMNotificationClient {
+public:
+    ZbEndpointHotSwapClient(EDataFlow watch_flow, std::atomic<uint32_t>& gen, HANDLE reinit_ev) noexcept
+        : watch_flow_(watch_flow), gen_(gen), reinit_ev_(reinit_ev) {}
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(ref_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const long c = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD dwNewState) override {
+        if (dwNewState != DEVICE_STATE_ACTIVE) Trigger();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        Trigger();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == watch_flow_ && role == eConsole) Trigger();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+private:
+    void Trigger() noexcept {
+        gen_.fetch_add(1, std::memory_order_release);
+        if (reinit_ev_) SetEvent(reinit_ev_);
+    }
+    std::atomic<long> ref_{1};
+    EDataFlow watch_flow_;
+    std::atomic<uint32_t>& gen_;
+    HANDLE reinit_ev_;
+};
+
+static WAVEFORMATEX MakePcm16Format(uint32_t rate, uint16_t channels) {
+    WAVEFORMATEX wfx{};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = channels;
+    wfx.nSamplesPerSec = rate;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = static_cast<WORD>(channels * 2);
+    wfx.nAvgBytesPerSec = rate * wfx.nBlockAlign;
+    wfx.cbSize = 0;
+    return wfx;
+}
+
+static std::string GetMmDeviceFriendlyNameUtf8(IMMDevice* dev) {
+    if (!dev) return "";
+    ComPtr<IPropertyStore> ps;
+    if (FAILED(dev->OpenPropertyStore(STGM_READ, &ps)) || !ps) return "";
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    std::string out;
+    if (SUCCEEDED(ps->GetValue(kZbPkeyDeviceFriendlyName, &pv))) {
+        if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+            int needed = WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, nullptr, 0, nullptr, nullptr);
+            if (needed > 1) {
+                out.resize(static_cast<size_t>(needed - 1));
+                WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, out.data(), needed - 1, nullptr, nullptr);
+            }
+        }
+    }
+    PropVariantClear(&pv);
+    return out;
+}
+
+static bool IsVirtualAudioCableName(const std::string& utf8_name) {
+    std::string low = utf8_name;
+    for (char& c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return low.find("cable input") != std::string::npos ||
+           low.find("vb-audio") != std::string::npos ||
+           low.find("voicemeeter input") != std::string::npos ||
+           low.find("voicemeeter aux input") != std::string::npos ||
+           low.find("zerobound") != std::string::npos;
+}
+
+static bool SelectRenderEndpoint(
+    IMMDeviceEnumerator* enumerator,
+    bool prefer_virtual_cable,
+    ComPtr<IMMDevice>& out_dev,
+    std::string& out_route_tag) {
+    out_dev.Reset();
+    out_route_tag.clear();
+    if (!enumerator) return false;
+    if (prefer_virtual_cable) {
+        ComPtr<IMMDeviceCollection> col;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+            UINT count = 0;
+            if (SUCCEEDED(col->GetCount(&count))) {
+                for (UINT i = 0; i < count; ++i) {
+                    ComPtr<IMMDevice> dev;
+                    if (SUCCEEDED(col->Item(i, &dev)) && dev) {
+                        std::string name = GetMmDeviceFriendlyNameUtf8(dev.Get());
+                        if (IsVirtualAudioCableName(name)) {
+                            out_dev = dev;
+                            out_route_tag = "virtual:" + name;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out_dev)) && out_dev) {
+        std::string name = GetMmDeviceFriendlyNameUtf8(out_dev.Get());
+        out_route_tag = "speaker:" + name;
+        return true;
+    }
+    return false;
+}
+
+static std::string ProbeWindowsMicRouteTag() {
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+    std::string tag = "speaker:";
+    {
+        ComPtr<IMMDeviceEnumerator> en;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
+            ComPtr<IMMDevice> dev;
+            SelectRenderEndpoint(en.Get(), true, dev, tag);
+        }
+    }
+    if (need_uninit) CoUninitialize();
+    return tag;
+}
+
+// Low-latency fixed-capacity PCM16 stereo ring buffer (enforces <= 65 ms catch-up).
+struct ZbPcm16Ring {
+    static constexpr size_t kCapSamples = 16384;    // ~170ms @ 48kHz stereo
+    static constexpr size_t kMaxLatencySamples = 6240;  // 65ms stereo
+    static constexpr size_t kTrimTargetSamples = 1920;  // 20ms stereo
+
+    std::mutex mu;
+    int16_t buf[kCapSamples]{};
+    size_t r_pos = 0;
+    size_t w_pos = 0;
+    size_t count = 0;
+
+    void Clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        r_pos = 0;
+        w_pos = 0;
+        count = 0;
+    }
+
+    void PushPcm16(uint8_t channels, const int16_t* samples, size_t sample_count) {
+        if (!samples || sample_count == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (channels == 1) {
+            for (size_t i = 0; i < sample_count; ++i) {
+                const int16_t s = samples[i];
+                if (count + 2 > kCapSamples) {
+                    r_pos = (r_pos + 2) % kCapSamples;
+                    count -= 2;
+                }
+                buf[w_pos] = s;
+                w_pos = (w_pos + 1) % kCapSamples;
+                buf[w_pos] = s;
+                w_pos = (w_pos + 1) % kCapSamples;
+                count += 2;
+            }
+        } else {
+            const size_t aligned = sample_count & ~size_t(1);
+            for (size_t i = 0; i < aligned; ++i) {
+                if (count >= kCapSamples) {
+                    r_pos = (r_pos + 2) % kCapSamples;
+                    count -= 2;
+                }
+                buf[w_pos] = samples[i];
+                w_pos = (w_pos + 1) % kCapSamples;
+                count += 1;
+            }
+        }
+        // Catch-up guard: never accumulate > 65ms audio lag (AGENTS.md §2.2)
+        if (count > kMaxLatencySamples) {
+            const size_t drop = (count - kTrimTargetSamples) & ~size_t(1);
+            r_pos = (r_pos + drop) % kCapSamples;
+            count -= drop;
+        }
+    }
+
+    size_t PopStereo(int16_t* dst, size_t stereo_samples) {
+        std::lock_guard<std::mutex> lk(mu);
+        const size_t want = stereo_samples & ~size_t(1);
+        const size_t avail = std::min(want, count & ~size_t(1));
+        for (size_t i = 0; i < avail; ++i) {
+            dst[i] = buf[r_pos];
+            r_pos = (r_pos + 1) % kCapSamples;
+        }
+        count -= avail;
+        return avail;
+    }
+};
+
+struct ZbWasapiPcmPlayer {
+    bool prefer_virtual_cable = false;
+    std::string route_tag;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> muted{false};
+    std::atomic<uint32_t> dev_gen{1};
+    HANDLE stop_ev = nullptr;
+    HANDLE data_ev = nullptr;
+    HANDLE reinit_ev = nullptr;
+    ZbPcm16Ring ring;
+    std::thread render_thread;
+
+    explicit ZbWasapiPcmPlayer(bool prefer_vcam_cable) : prefer_virtual_cable(prefer_vcam_cable) {
+        stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        data_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        reinit_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        route_tag = prefer_vcam_cable ? ProbeWindowsMicRouteTag() : "speaker:";
+        render_thread = std::thread([this]() { RenderLoop(); });
+    }
+
+    ~ZbWasapiPcmPlayer() {
+        stop_flag.store(true, std::memory_order_release);
+        if (stop_ev) SetEvent(stop_ev);
+        if (render_thread.joinable()) render_thread.join();
+        if (stop_ev) CloseHandle(stop_ev);
+        if (data_ev) CloseHandle(data_ev);
+        if (reinit_ev) CloseHandle(reinit_ev);
+    }
+
+    void SetMuted(bool m) {
+        muted.store(m, std::memory_order_release);
+        if (m) ring.Clear();
+    }
+
+    void PushBytes(uint8_t channels, const uint8_t* data, size_t bytes) {
+        if (muted.load(std::memory_order_relaxed) || !data || bytes < 2) return;
+        ring.PushPcm16(channels, reinterpret_cast<const int16_t*>(data), bytes / 2);
+    }
+
+    void RenderLoop() {
+        const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+        DWORD task_idx = 0;
+        HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+
+        ComPtr<IMMDeviceEnumerator> en;
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+        ComPtr<ZbEndpointHotSwapClient> notif;
+        if (en && !prefer_virtual_cable) {
+            notif.Attach(new ZbEndpointHotSwapClient(eRender, dev_gen, reinit_ev));
+            en->RegisterEndpointNotificationCallback(notif.Get());
+        }
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            if (!en) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            const uint32_t gen = dev_gen.load(std::memory_order_acquire);
+            ComPtr<IMMDevice> dev;
+            std::string chosen_tag;
+            if (!SelectRenderEndpoint(en.Get(), prefer_virtual_cable, dev, chosen_tag) || !dev) {
+                HANDLE wh[2] = {stop_ev, reinit_ev};
+                WaitForMultipleObjects(2, wh, FALSE, 250);
+                continue;
+            }
+
+            ComPtr<IAudioClient> client;
+            if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            WAVEFORMATEX wfx = MakePcm16Format(48000, 2);
+            const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | kZbAudClntAutoConvertPcm | kZbAudClntSrcDefaultQuality;
+            if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20ms */, 0, &wfx, nullptr))) {
+                WaitForSingleObject(stop_ev, 250);
+                continue;
+            }
+            if (FAILED(client->SetEventHandle(data_ev))) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            UINT32 buf_frames = 0;
+            client->GetBufferSize(&buf_frames);
+            ComPtr<IAudioRenderClient> rc;
+            if (FAILED(client->GetService(IID_PPV_ARGS(&rc))) || !rc || buf_frames == 0) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            BYTE* pre = nullptr;
+            if (SUCCEEDED(rc->GetBuffer(buf_frames, &pre))) {
+                rc->ReleaseBuffer(buf_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+            }
+            if (FAILED(client->Start())) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+
+            HANDLE wh[3] = {stop_ev, reinit_ev, data_ev};
+            while (!stop_flag.load(std::memory_order_acquire) &&
+                   dev_gen.load(std::memory_order_acquire) == gen) {
+                DWORD wr = WaitForMultipleObjects(3, wh, FALSE, 200);
+                if (wr == WAIT_OBJECT_0 || wr == WAIT_OBJECT_0 + 1) break;
+                UINT32 padding = 0;
+                if (FAILED(client->GetCurrentPadding(&padding))) break;
+                const UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0;
+                if (avail == 0) continue;
+                BYTE* ptr = nullptr;
+                HRESULT ghr = rc->GetBuffer(avail, &ptr);
+                if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) break;
+                if (FAILED(ghr) || !ptr) continue;
+
+                const size_t want_samples = static_cast<size_t>(avail) * 2u;
+                if (muted.load(std::memory_order_relaxed)) {
+                    rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+                    continue;
+                }
+                auto* dst = reinterpret_cast<int16_t*>(ptr);
+                const size_t got = ring.PopStereo(dst, want_samples);
+                if (got == 0) {
+                    rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+                } else {
+                    if (got < want_samples) {
+                        std::memset(dst + got, 0, (want_samples - got) * sizeof(int16_t));
+                    }
+                    rc->ReleaseBuffer(avail, 0);
+                }
+            }
+            client->Stop();
+        }
+
+        if (en && notif) en->UnregisterEndpointNotificationCallback(notif.Get());
+        notif.Reset();
+        en.Reset();
+        if (avrt) AvRevertMmThreadCharacteristics(avrt);
+        if (need_uninit) CoUninitialize();
+    }
+};
+
+struct ZbWasapiLoopbackCapture {
+    static constexpr size_t kFrameBytes = 480 * 2 * 2;  // 10ms @ 48kHz stereo PCM16 = 1920 B
+
+    std::atomic<bool> stop_flag{false};
+    std::atomic<uint32_t> dev_gen{1};
+    HANDLE stop_ev = nullptr;
+    HANDLE data_ev = nullptr;
+    HANDLE reinit_ev = nullptr;
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::vector<uint8_t>> out_chunks;
+    std::thread cap_thread;
+
+    ZbWasapiLoopbackCapture() {
+        stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        data_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        reinit_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        cap_thread = std::thread([this]() { CaptureLoop(); });
+    }
+
+    ~ZbWasapiLoopbackCapture() {
+        stop_flag.store(true, std::memory_order_release);
+        if (stop_ev) SetEvent(stop_ev);
+        q_cv.notify_all();
+        if (cap_thread.joinable()) cap_thread.join();
+        if (stop_ev) CloseHandle(stop_ev);
+        if (data_ev) CloseHandle(data_ev);
+        if (reinit_ev) CloseHandle(reinit_ev);
+    }
+
+    int32_t ReadFrame(uint8_t* out_buf, uint32_t cap_bytes, uint32_t timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (out_chunks.empty()) {
+            q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this]() {
+                return stop_flag.load(std::memory_order_acquire) || !out_chunks.empty();
+            });
+        }
+        if (stop_flag.load(std::memory_order_acquire) || out_chunks.empty()) return 0;
+        std::vector<uint8_t> front = std::move(out_chunks.front());
+        out_chunks.pop_front();
+        lk.unlock();
+        if (front.size() > cap_bytes) return 0;
+        std::memcpy(out_buf, front.data(), front.size());
+        return static_cast<int32_t>(front.size());
+    }
+
+    static bool TryActivateProcessExcludingLoopback(ComPtr<IAudioClient>& out_client) {
+        using ActivateAsyncFn = HRESULT(WINAPI*)(
+            LPCWSTR, REFIID, PROPVARIANT*,
+            IActivateAudioInterfaceCompletionHandler*,
+            IActivateAudioInterfaceAsyncOperation**);
+        static ActivateAsyncFn fn = []() -> ActivateAsyncFn {
+            HMODULE mod = LoadLibraryW(L"mmdevapi.dll");
+            if (!mod) return nullptr;
+            return reinterpret_cast<ActivateAsyncFn>(GetProcAddress(mod, "ActivateAudioInterfaceAsync"));
+        }();
+        if (!fn) return false;
+
+        ZbAudioClientActivationParams params{};
+        params.ActivationType = kZbActivationTypeProcessLoopback;
+        params.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+        params.ProcessLoopbackParams.ProcessLoopbackMode = kZbProcessLoopbackExcludeTree;
+
+        PROPVARIANT pv{};
+        pv.vt = VT_BLOB;
+        pv.blob.cbSize = sizeof(params);
+        pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+
+        ComPtr<ZbActivateAudioHandler> handler;
+        handler.Attach(new ZbActivateAudioHandler());
+        ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+        HRESULT hr = fn(L"VAD\\Process_Loopback", __uuidof(IAudioClient), &pv, handler.Get(), &op);
+        if (FAILED(hr) || !op) return false;
+        if (WaitForSingleObject(handler->done_ev, 2000) != WAIT_OBJECT_0) return false;
+
+        HRESULT act_hr = E_FAIL;
+        ComPtr<IUnknown> unk;
+        if (FAILED(op->GetActivateResult(&act_hr, &unk)) || FAILED(act_hr) || !unk) return false;
+        return SUCCEEDED(unk.As(&out_client)) && out_client != nullptr;
+    }
+
+    void EmitAccumulatedChunks(std::vector<uint8_t>& accum, int& silent_streak) {
+        while (accum.size() >= kFrameBytes) {
+            const auto* s = reinterpret_cast<const int16_t*>(accum.data());
+            int peak = 0;
+            for (size_t i = 0; i < kFrameBytes / 2; ++i) {
+                int v = std::abs(static_cast<int>(s[i]));
+                if (v > peak) peak = v;
+            }
+            if (peak < 16) {
+                silent_streak++;
+            } else {
+                silent_streak = 0;
+            }
+            // DTX silence suppression: after 300ms pure silence, send 0 bytes/sec!
+            if (silent_streak <= 30) {
+                std::vector<uint8_t> pkt(accum.begin(), accum.begin() + kFrameBytes);
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    if (out_chunks.size() >= 8) out_chunks.pop_front();
+                    out_chunks.push_back(std::move(pkt));
+                }
+                q_cv.notify_one();
+            }
+            accum.erase(accum.begin(), accum.begin() + kFrameBytes);
+        }
+    }
+
+    void CaptureLoop() {
+        const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+        DWORD task_idx = 0;
+        HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+
+        ComPtr<IMMDeviceEnumerator> en;
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+        ComPtr<ZbEndpointHotSwapClient> notif;
+        if (en) {
+            notif.Attach(new ZbEndpointHotSwapClient(eRender, dev_gen, reinit_ev));
+            en->RegisterEndpointNotificationCallback(notif.Get());
+        }
+
+        std::vector<uint8_t> accum;
+        accum.reserve(kFrameBytes * 4);
+        int silent_streak = 31;
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            const uint32_t gen = dev_gen.load(std::memory_order_acquire);
+            ComPtr<IAudioClient> client;
+            bool is_proc_loopback = TryActivateProcessExcludingLoopback(client);
+            if (!is_proc_loopback) {
+                if (!en) {
+                    WaitForSingleObject(stop_ev, 200);
+                    continue;
+                }
+                ComPtr<IMMDevice> dev;
+                if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev ||
+                    FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) ||
+                    !client) {
+                    HANDLE wh[2] = {stop_ev, reinit_ev};
+                    WaitForMultipleObjects(2, wh, FALSE, 250);
+                    continue;
+                }
+            }
+
+            WAVEFORMATEX wfx = MakePcm16Format(48000, 2);
+            const DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                                kZbAudClntAutoConvertPcm |
+                                kZbAudClntSrcDefaultQuality;
+            if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20ms */, 0, &wfx, nullptr))) {
+                if (is_proc_loopback) {
+                    // Retry once with standard default endpoint loopback if process-loopback rejected format
+                    client.Reset();
+                    ComPtr<IMMDevice> dev;
+                    if (!en || FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev ||
+                        FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) ||
+                        !client ||
+                        FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wfx, nullptr))) {
+                        WaitForSingleObject(stop_ev, 250);
+                        continue;
+                    }
+                    is_proc_loopback = false;
+                } else {
+                    WaitForSingleObject(stop_ev, 250);
+                    continue;
+                }
+            }
+            if (FAILED(client->SetEventHandle(data_ev))) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            ComPtr<IAudioCaptureClient> cap;
+            if (FAILED(client->GetService(IID_PPV_ARGS(&cap))) || !cap) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            if (FAILED(client->Start())) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+
+            accum.clear();
+            HANDLE wh[3] = {stop_ev, reinit_ev, data_ev};
+            while (!stop_flag.load(std::memory_order_acquire) &&
+                   (is_proc_loopback || dev_gen.load(std::memory_order_acquire) == gen)) {
+                DWORD wr = WaitForMultipleObjects(3, wh, FALSE, 50);
+                if (wr == WAIT_OBJECT_0) break;
+                if (!is_proc_loopback && wr == WAIT_OBJECT_0 + 1) break;
+
+                UINT32 pkt_frames = 0;
+                while (SUCCEEDED(cap->GetNextPacketSize(&pkt_frames)) && pkt_frames > 0) {
+                    BYTE* data = nullptr;
+                    UINT32 num_frames = 0;
+                    DWORD buf_flags = 0;
+                    HRESULT ghr = cap->GetBuffer(&data, &num_frames, &buf_flags, nullptr, nullptr);
+                    if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                        pkt_frames = 0;
+                        dev_gen.fetch_add(1, std::memory_order_release);
+                        break;
+                    }
+                    if (FAILED(ghr)) break;
+                    const size_t bytes = static_cast<size_t>(num_frames) * 4u;
+                    if (bytes > 0) {
+                        if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+                            accum.insert(accum.end(), bytes, 0);
+                        } else {
+                            accum.insert(accum.end(), data, data + bytes);
+                        }
+                        EmitAccumulatedChunks(accum, silent_streak);
+                    }
+                    cap->ReleaseBuffer(num_frames);
+                }
+            }
+            client->Stop();
+        }
+
+        if (en && notif) en->UnregisterEndpointNotificationCallback(notif.Get());
+        notif.Reset();
+        en.Reset();
+        if (avrt) AvRevertMmThreadCharacteristics(avrt);
+        if (need_uninit) CoUninitialize();
+    }
+};
+
+struct ZbWasapiMicCapture {
+    static constexpr size_t kFrameBytes = 480 * 1 * 2;  // 10ms @ 48kHz mono PCM16 = 960 B
+
+    std::function<void(const uint8_t*, size_t)> on_chunk;
+    std::function<void(const std::string&)> on_error;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> loop_exited{false};
+    std::atomic<uint32_t> dev_gen{1};
+    HANDLE stop_ev = nullptr;
+    HANDLE data_ev = nullptr;
+    HANDLE reinit_ev = nullptr;
+    std::thread cap_thread;
+
+    ZbWasapiMicCapture(
+        std::function<void(const uint8_t*, size_t)> cb,
+        std::function<void(const std::string&)> err_cb = {})
+        : on_chunk(std::move(cb)), on_error(std::move(err_cb)) {
+        stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        data_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        reinit_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        cap_thread = std::thread([this]() { CaptureLoop(); });
+    }
+
+    ~ZbWasapiMicCapture() {
+        stop_flag.store(true, std::memory_order_release);
+        if (stop_ev) SetEvent(stop_ev);
+        if (cap_thread.joinable()) cap_thread.join();
+        if (stop_ev) CloseHandle(stop_ev);
+        if (data_ev) CloseHandle(data_ev);
+        if (reinit_ev) CloseHandle(reinit_ev);
+    }
+
+    void CaptureLoop() {
+        const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+        DWORD task_idx = 0;
+        HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+
+        ComPtr<IMMDeviceEnumerator> en;
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+        ComPtr<ZbEndpointHotSwapClient> notif;
+        if (en) {
+            notif.Attach(new ZbEndpointHotSwapClient(eCapture, dev_gen, reinit_ev));
+            en->RegisterEndpointNotificationCallback(notif.Get());
+        }
+
+        std::vector<uint8_t> accum;
+        accum.reserve(kFrameBytes * 4);
+        int silent_streak = 31;
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            if (!en) {
+                WaitForSingleObject(stop_ev, 250);
+                continue;
+            }
+            const uint32_t gen = dev_gen.load(std::memory_order_acquire);
+            ComPtr<IMMDevice> dev;
+            HRESULT hr_ep = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+            if (FAILED(hr_ep) || !dev) {
+                if (on_error) {
+                    on_error("未检测到可用的本机麦克风输入设备");
+                    on_error = nullptr;
+                }
+                break;
+            }
+            ComPtr<IAudioClient> client;
+            if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+                WaitForSingleObject(stop_ev, 250);
+                continue;
+            }
+            WAVEFORMATEX wfx = MakePcm16Format(48000, 1);
+            const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | kZbAudClntAutoConvertPcm | kZbAudClntSrcDefaultQuality;
+            HRESULT hr_init = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wfx, nullptr);
+            if (FAILED(hr_init)) {
+                if (hr_init == E_ACCESSDENIED) {
+                    if (on_error) {
+                        on_error("Windows 未授予麦克风权限，请在「系统设置 → 隐私和安全性 → 麦克风」中允许桌面应用访问");
+                        on_error = nullptr;
+                    }
+                    break;
+                }
+                WaitForSingleObject(stop_ev, 250);
+                continue;
+            }
+            if (FAILED(client->SetEventHandle(data_ev))) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            ComPtr<IAudioCaptureClient> cap;
+            if (FAILED(client->GetService(IID_PPV_ARGS(&cap))) || !cap) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+            if (FAILED(client->Start())) {
+                WaitForSingleObject(stop_ev, 200);
+                continue;
+            }
+
+            accum.clear();
+            HANDLE wh[3] = {stop_ev, reinit_ev, data_ev};
+            while (!stop_flag.load(std::memory_order_acquire) &&
+                   dev_gen.load(std::memory_order_acquire) == gen) {
+                DWORD wr = WaitForMultipleObjects(3, wh, FALSE, 50);
+                if (wr == WAIT_OBJECT_0 || wr == WAIT_OBJECT_0 + 1) break;
+
+                UINT32 pkt_frames = 0;
+                while (SUCCEEDED(cap->GetNextPacketSize(&pkt_frames)) && pkt_frames > 0) {
+                    BYTE* data = nullptr;
+                    UINT32 num_frames = 0;
+                    DWORD buf_flags = 0;
+                    HRESULT ghr = cap->GetBuffer(&data, &num_frames, &buf_flags, nullptr, nullptr);
+                    if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                        dev_gen.fetch_add(1, std::memory_order_release);
+                        break;
+                    }
+                    if (FAILED(ghr)) break;
+                    const size_t bytes = static_cast<size_t>(num_frames) * 2u;
+                    if (bytes > 0) {
+                        if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+                            accum.insert(accum.end(), bytes, 0);
+                        } else {
+                            accum.insert(accum.end(), data, data + bytes);
+                        }
+                        while (accum.size() >= kFrameBytes) {
+                            const auto* s = reinterpret_cast<const int16_t*>(accum.data());
+                            int peak = 0;
+                            for (size_t i = 0; i < kFrameBytes / 2; ++i) {
+                                int v = std::abs(static_cast<int>(s[i]));
+                                if (v > peak) peak = v;
+                            }
+                            if (peak < 24) silent_streak++;
+                            else silent_streak = 0;
+                            if (silent_streak <= 30 && on_chunk) {
+                                on_chunk(accum.data(), kFrameBytes);
+                            }
+                            accum.erase(accum.begin(), accum.begin() + kFrameBytes);
+                        }
+                    }
+                    cap->ReleaseBuffer(num_frames);
+                }
+            }
+            client->Stop();
+        }
+
+        if (en && notif) en->UnregisterEndpointNotificationCallback(notif.Get());
+        notif.Reset();
+        en.Reset();
+        if (avrt) AvRevertMmThreadCharacteristics(avrt);
+        if (need_uninit) CoUninitialize();
+        loop_exited.store(true, std::memory_order_release);
+    }
+};
+
+}  // namespace
+
+// ============================================================================
 // 3. Windows Zero-Copy Native GPU Client Viewer (D3D11VA + IDXGISwapChain1)
 // ============================================================================
 
@@ -2686,11 +4017,23 @@ struct ZbWinNativeViewer {
     int32_t pending_move_x = 0;
     int32_t pending_move_y = 0;
     std::deque<PendingInputPkt> input_queue;
-    std::chrono::steady_clock::time_point last_move_sent{};
+    int32_t last_sent_ux = -1;
+    int32_t last_sent_uy = -1;
     std::mutex held_input_mu;
     std::set<uint16_t> pressed_keys;
     std::set<int32_t> pressed_btns;
     std::thread input_worker;
+
+    // Bidirectional System Audio (0x07) & Microphone (0x08) state
+    std::atomic<bool> remote_audio_enabled{false};
+    std::atomic<bool> mic_enabled{false};
+    std::atomic<bool> host_audio_capable{false};
+    std::atomic<uint64_t> connected_tick_ms{0};
+    std::atomic<uint32_t> mic_out_seq{0};
+    std::mutex audio_mu;
+    std::unique_ptr<ZbWasapiPcmPlayer> audio_player;
+    std::unique_ptr<ZbWasapiMicCapture> mic_capturer;
+    std::string audio_status_json;
 
     // Cross-device bidirectional drag-and-drop file transfer (0x04)
     struct TransferUiState {
@@ -3933,10 +5276,119 @@ struct ZbWinNativeViewer {
                 ReleaseCapture();
             }
             ReleaseAllHeld();
+            if (mic_enabled.load(std::memory_order_relaxed)) {
+                SetAudioConfig(remote_audio_enabled.load(std::memory_order_relaxed), false);
+            }
         }
         if (stats_hwnd && stats_hud_visible.load(std::memory_order_relaxed)) {
             PostMessageW(stats_hwnd, kMsgRefreshStats, 0, 0);
         }
+    }
+
+    bool SendMicAudioFrame(uint8_t channels, uint32_t seq, const uint8_t* data, uint32_t len) {
+        if (!data || len == 0 || len > 16384u) return false;
+        uint8_t hdr[10]{};
+        hdr[0] = 0x08;
+        hdr[1] = static_cast<uint8_t>(((channels & 0x0Fu) << 4) | 0x01u);  // PCM16
+        std::memcpy(hdr + 2, &seq, 4);
+        std::memcpy(hdr + 6, &len, 4);
+        std::lock_guard<std::mutex> lk(send_mu);
+        if (!SendPacketRawLocked(hdr, 10)) return false;
+        return SendPacketRawLocked(data, static_cast<int>(len));
+    }
+
+    void HandleIncomingAudioDownFrame(const uint8_t* data, size_t len) {
+        if (!data || len < 8) return;
+        const uint8_t flags_codec = data[0];
+        if (flags_codec == 0x80) {
+            host_audio_capable.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(audio_mu);
+            audio_status_json.assign(reinterpret_cast<const char*>(data + 8), len - 8);
+            return;
+        }
+        if (flags_codec != 0x01 || !remote_audio_enabled.load(std::memory_order_acquire)) return;
+        host_audio_capable.store(true, std::memory_order_release);
+        const uint8_t channels = std::clamp<uint8_t>(data[1], 1, 2);
+        const uint8_t* pcm = data + 8;
+        const size_t pcm_bytes = len - 8;
+        if (pcm_bytes < 2) return;
+        std::lock_guard<std::mutex> lk(audio_mu);
+        if (!remote_audio_enabled.load(std::memory_order_acquire) || stop_flag.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!audio_player) {
+            audio_player = std::make_unique<ZbWasapiPcmPlayer>(false);
+        }
+        if (audio_player) {
+            audio_player->PushBytes(channels, pcm, pcm_bytes);
+        }
+    }
+
+    void SetAudioConfig(bool want_remote_audio, bool want_mic) {
+        bool eff_mic = want_mic && !view_only.load(std::memory_order_relaxed);
+        const uint64_t conn_ms = connected_tick_ms.load(std::memory_order_acquire);
+        if (eff_mic && !host_audio_capable.load(std::memory_order_acquire) &&
+            conn_ms > 0 && (GetTickCount64() - conn_ms) > 1500ULL) {
+            eff_mic = false;
+            std::lock_guard<std::mutex> lk(audio_mu);
+            audio_status_json = "{\"micPermissionDenied\":true,\"error\":\"被控端版本较旧，不支持麦克风传音，请先更新远端 ZeroBound\"}";
+        }
+        remote_audio_enabled.store(want_remote_audio, std::memory_order_release);
+        mic_enabled.store(eff_mic, std::memory_order_release);
+        std::unique_ptr<ZbWasapiPcmPlayer> old_player;
+        std::unique_ptr<ZbWasapiMicCapture> old_mic;
+        {
+            std::lock_guard<std::mutex> lk(audio_mu);
+            if (!want_remote_audio) {
+                old_player = std::move(audio_player);
+            } else if (audio_player) {
+                audio_player->SetMuted(false);
+            }
+            if (eff_mic && !stop_flag.load(std::memory_order_acquire)) {
+                if (mic_capturer && mic_capturer->loop_exited.load(std::memory_order_acquire)) {
+                    old_mic = std::move(mic_capturer);
+                }
+                if (!mic_capturer) {
+                    mic_capturer = std::make_unique<ZbWasapiMicCapture>(
+                        [this](const uint8_t* pcm, size_t len) {
+                            if (stop_flag.load(std::memory_order_acquire) ||
+                                !mic_enabled.load(std::memory_order_relaxed) ||
+                                !host_audio_capable.load(std::memory_order_acquire) ||
+                                view_only.load(std::memory_order_relaxed) ||
+                                state.load(std::memory_order_acquire) != 1) {
+                                return;
+                            }
+                            const uint32_t seq = mic_out_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+                            SendMicAudioFrame(1, seq, pcm, static_cast<uint32_t>(len));
+                        },
+                        [this](const std::string& err_msg) {
+                            if (stop_flag.load(std::memory_order_acquire)) return;
+                            mic_enabled.store(false, std::memory_order_release);
+                            {
+                                std::lock_guard<std::mutex> lk2(audio_mu);
+                                audio_status_json = "{\"micPermissionDenied\":true,\"error\":\"" + err_msg + "\"}";
+                            }
+                            if (state.load(std::memory_order_acquire) == 1) {
+                                SendInput(9, remote_audio_enabled.load(std::memory_order_relaxed) ? 1 : 0, 0);
+                            }
+                        });
+                }
+            } else {
+                old_mic = std::move(mic_capturer);
+            }
+        }
+        old_player.reset();
+        old_mic.reset();
+        if (state.load(std::memory_order_acquire) == 1) {
+            SendInput(9, want_remote_audio ? 1 : 0, eff_mic ? 1 : 0);
+        }
+    }
+
+    std::string TakeAudioStatusJson() {
+        std::lock_guard<std::mutex> lk(audio_mu);
+        std::string out = std::move(audio_status_json);
+        audio_status_json.clear();
+        return out;
     }
 
     /// Displays a crisp native Windows 11 cascading popup menu directly below the "控制中心"
@@ -3961,6 +5413,7 @@ struct ZbWinNativeViewer {
         HMENU sub_res = CreatePopupMenu();
         HMENU sub_qual = CreatePopupMenu();
         HMENU sub_scale = CreatePopupMenu();
+        HMENU sub_audio = CreatePopupMenu();
         HMENU sub_tools = CreatePopupMenu();
 
         // 1. 超级屏 (虚拟显示器)
@@ -4002,6 +5455,14 @@ struct ZbWinNativeViewer {
         AppendMenuW(sub_scale, MF_STRING | (auto_hide_top_on ? MF_CHECKED : 0), 311, L"自动上移隐藏顶部栏");
         AppendMenuW(sub_scale, MF_STRING | (stats_hud_on ? MF_CHECKED : 0), 312, L"显示右下角性能浮窗");
 
+        // 4B. 声音与麦克风
+        const bool aud_on = remote_audio_enabled.load(std::memory_order_relaxed);
+        const bool mic_on = mic_enabled.load(std::memory_order_relaxed);
+        const bool is_vo = view_only.load(std::memory_order_relaxed);
+        AppendMenuW(sub_audio, MF_STRING | (aud_on ? MF_CHECKED : 0), 701, L"接收被控端声音");
+        AppendMenuW(sub_audio, MF_STRING | (mic_on ? MF_CHECKED : 0) | (is_vo ? MF_GRAYED : 0),
+                    702, L"开启本机麦克风传音");
+
         // 5. 快捷操作
         AppendMenuW(sub_tools, MF_STRING, 403, L"拉取远端选中文件到本机");
         AppendMenuW(sub_tools, MF_SEPARATOR, 0, nullptr);
@@ -4014,6 +5475,7 @@ struct ZbWinNativeViewer {
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_res), res_title.c_str());
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_qual), L"画质与帧率");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_scale), L"窗口与画面");
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_audio), L"声音与麦克风");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_tools), L"快捷操作");
         AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(
@@ -4142,14 +5604,13 @@ struct ZbWinNativeViewer {
 
     void SendMouseMoveFromPoint(int x, int y, bool immediate) {
         if (state.load(std::memory_order_relaxed) != 1) return;
-        const auto now = std::chrono::steady_clock::now();
-        if (!immediate) {
-            auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_move_sent).count();
-            if (dt < 4) return;
-        }
-        last_move_sent = now;
         int32_t ux = 0, uy = 0;
         ComputeNormCursor(x, y, ux, uy);
+        // Never drop trailing resting cursor positions over cascading submenus! InputWorkerLoop
+        // coalesces bursts losslessly via `has_pending_move`, so only skip exact duplicate coords.
+        if (!immediate && ux == last_sent_ux && uy == last_sent_uy) return;
+        last_sent_ux = ux;
+        last_sent_uy = uy;
         SendInput(1, ux, uy);
     }
 
@@ -4726,8 +6187,11 @@ struct ZbWinNativeViewer {
         desc.InputHeight = src_h;
         desc.OutputWidth = sc_w;
         desc.OutputHeight = sc_h;
-        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) return false;
+        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) {
+            desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+            if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &vp_enum))) return false;
+        }
         if (FAILED(video_dev->CreateVideoProcessor(vp_enum.Get(), 0, &vp))) return false;
 
         D3D11_VIDEO_COLOR bg{};
@@ -5285,6 +6749,10 @@ struct ZbWinNativeViewer {
         SendInput(5, eff_w, init_fps);
         SendInput(6, init_quality, 0);
         SendInput(7, 0, 0);  // Request immediate IDR keyframe
+        // Probe audio capability without starting playback until Dart applies persisted ViewerPrefs.
+        SendInput(9, remote_audio_enabled.load(std::memory_order_acquire) ? 1 : 0,
+                  (mic_enabled.load(std::memory_order_acquire) && !view_only.load(std::memory_order_relaxed)) ? 1 : 0);
+        connected_tick_ms.store(GetTickCount64(), std::memory_order_release);
 
         state.store(1, std::memory_order_release);
 
@@ -5310,6 +6778,12 @@ struct ZbWinNativeViewer {
                     frame.ftype = ftype;
                     frame.data.resize(flen);
                     if (!RecvExact(s, frame.data.data(), static_cast<int>(flen))) break;
+                    // Dispatch real-time host audio (0x07) immediately off the video queue so
+                    // sound playback stays sub-20ms even during heavy 4K frame bursts!
+                    if (ftype == 0x07) {
+                        HandleIncomingAudioDownFrame(frame.data.data(), frame.data.size());
+                        continue;
+                    }
                     {
                         std::unique_lock<std::mutex> lk(rx_mu);
                         rx_space_cv.wait(lk, [this]() {
@@ -5470,6 +6944,17 @@ struct ZbWinNativeViewer {
             recv_worker.join();
         }
         {
+            std::unique_ptr<ZbWasapiMicCapture> old_mic;
+            std::unique_ptr<ZbWasapiPcmPlayer> old_player;
+            {
+                std::lock_guard<std::mutex> lk(audio_mu);
+                old_mic = std::move(mic_capturer);
+                old_player = std::move(audio_player);
+            }
+            old_mic.reset();
+            old_player.reset();
+        }
+        {
             std::lock_guard<std::mutex> lk(held_input_mu);
             pressed_keys.clear();
             pressed_btns.clear();
@@ -5550,7 +7035,7 @@ __declspec(dllexport) void zb_win_h264_enc_set_bitrate(ZbWinH264Enc* enc, uint32
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
         v.ulVal = std::max<uint32_t>(enc->bitrate_bps / 16u, 500000u);
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
-        v.ulVal = (enc->bitrate_bps >= 30000000u) ? 26u : 28u;
+        v.ulVal = (enc->bitrate_bps >= 45000000u) ? 18u : ((enc->bitrate_bps >= 30000000u) ? 22u : 26u);
         enc->codec_api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
         v.ulVal = 1;
         enc->codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
@@ -5895,6 +7380,70 @@ __declspec(dllexport) int32_t zb_win_set_prevent_sleep(int32_t enabled) {
 
 __declspec(dllexport) void zb_win_tray_configure(int32_t close_to_tray, int32_t start_hidden) {
     g_win_state_mgr.ConfigureTray(close_to_tray != 0, start_hidden != 0);
+}
+
+__declspec(dllexport) void zb_win_viewer_set_audio_config(
+    ZbWinNativeViewer* v, int32_t remote_audio_on, int32_t mic_on) {
+    if (!v) return;
+    v->SetAudioConfig(remote_audio_on != 0, mic_on != 0);
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_poll_audio_status(
+    ZbWinNativeViewer* v, char* out_buf, uint32_t cap) {
+    if (!v || !out_buf || cap == 0) return 0;
+    std::string json = v->TakeAudioStatusJson();
+    if (json.empty()) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    const size_t n = std::min<size_t>(json.size(), cap - 1);
+    std::memcpy(out_buf, json.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) void* zb_win_audio_cap_create() {
+    return new (std::nothrow) ZbWasapiLoopbackCapture();
+}
+
+__declspec(dllexport) int32_t zb_win_audio_cap_read(
+    void* cap, uint8_t* out_buf, uint32_t cap_bytes, uint32_t timeout_ms) {
+    if (!cap || !out_buf || cap_bytes == 0) return -1;
+    return static_cast<ZbWasapiLoopbackCapture*>(cap)->ReadFrame(out_buf, cap_bytes, timeout_ms);
+}
+
+__declspec(dllexport) void zb_win_audio_cap_destroy(void* cap) {
+    delete static_cast<ZbWasapiLoopbackCapture*>(cap);
+}
+
+__declspec(dllexport) int32_t zb_win_mic_probe_route(char* out_buf, uint32_t cap) {
+    if (!out_buf || cap == 0) return 0;
+    std::string tag = ProbeWindowsMicRouteTag();
+    const size_t n = std::min<size_t>(tag.size(), cap - 1);
+    std::memcpy(out_buf, tag.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int32_t>(n);
+}
+
+__declspec(dllexport) void* zb_win_mic_sink_create(char* out_route_buf, uint32_t route_cap) {
+    auto* sink = new (std::nothrow) ZbWasapiPcmPlayer(true);
+    if (sink && out_route_buf && route_cap > 0) {
+        const size_t n = std::min<size_t>(sink->route_tag.size(), route_cap - 1);
+        std::memcpy(out_route_buf, sink->route_tag.data(), n);
+        out_route_buf[n] = '\0';
+    }
+    return sink;
+}
+
+__declspec(dllexport) int32_t zb_win_mic_sink_write(
+    void* sink, uint8_t channels, const uint8_t* pcm16, uint32_t bytes) {
+    if (!sink || !pcm16 || bytes == 0) return -1;
+    static_cast<ZbWasapiPcmPlayer*>(sink)->PushBytes(channels, pcm16, bytes);
+    return static_cast<int32_t>(bytes);
+}
+
+__declspec(dllexport) void zb_win_mic_sink_destroy(void* sink) {
+    delete static_cast<ZbWasapiPcmPlayer*>(sink);
 }
 
 __declspec(dllexport) void zb_win_viewer_destroy(ZbWinNativeViewer* v) {

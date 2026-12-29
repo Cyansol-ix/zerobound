@@ -1,5 +1,8 @@
 import ApplicationServices
+import AudioToolbox
+import AVFoundation
 import Cocoa
+import CoreAudio
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -733,6 +736,240 @@ private enum MacInputBridge {
     }
 }
 
+/// Low-latency 48kHz stereo PCM16 ring buffer & CoreAudio output player for MacLiveSession
+/// incoming client microphone audio (`0x08`). Automatically prefers an installed virtual audio
+/// cable (BlackHole / VB-Cable / ZeroBound) so remote macOS apps receive the client's voice as a
+/// system microphone input, falling back cleanly to default speakers (echo-excluded via SCStream).
+@available(macOS 12.3, *)
+private final class ZBMacHostMicPlayer {
+    private let ringLock = NSLock()
+    private var ring = [Int16](repeating: 0, count: 16384)
+    private var rPos = 0
+    private var wPos = 0
+    private var count = 0
+    private let maxLatencySamples = 6240   // 65ms @ 48kHz stereo
+    private let trimTargetSamples = 1920   // 20ms @ 48kHz stereo
+
+    private let engineLock = NSLock()
+    private var engineStopped = false
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var configObserver: NSObjectProtocol?
+    let routeKind: String
+    let deviceName: String
+
+    static func probeRoute() -> (kind: String, name: String, deviceId: AudioDeviceID?) {
+        var propAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return ("speaker", "", nil)
+        }
+        let devCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: devCount)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize, &devices) == noErr else {
+            return ("speaker", "", nil)
+        }
+        for devId in devices {
+            // Require at least 1 output stream channel
+            var outAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var outSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(devId, &outAddr, 0, nil, &outSize) != noErr || outSize == 0 {
+                continue
+            }
+            let rawBuf = UnsafeMutableRawPointer.allocate(byteCount: Int(outSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { rawBuf.deallocate() }
+            let ablPtr = rawBuf.assumingMemoryBound(to: AudioBufferList.self)
+            guard AudioObjectGetPropertyData(devId, &outAddr, 0, nil, &outSize, ablPtr) == noErr else {
+                continue
+            }
+            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+            let outCh = abl.reduce(0) { $0 + Int($1.mNumberChannels) }
+            guard outCh > 0 else { continue }
+
+            var nameAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceNameCFString,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfName: Unmanaged<CFString>?
+            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(devId, &nameAddr, 0, nil, &nameSize, &cfName) == noErr,
+                  let name = cfName?.takeRetainedValue() as String? else {
+                continue
+            }
+            let low = name.lowercased()
+            if low.contains("blackhole") || low.contains("vb-cable") || low.contains("cable input") || low.contains("zerobound") {
+                return ("virtual", name, devId)
+            }
+        }
+        return ("speaker", "系统扬声器", nil)
+    }
+
+    init() {
+        let probed = ZBMacHostMicPlayer.probeRoute()
+        self.routeKind = probed.kind
+        self.deviceName = probed.name
+        startEngine(preferredDeviceId: probed.deviceId)
+    }
+
+    private func startEngine(preferredDeviceId: AudioDeviceID?) {
+        let eng = AVAudioEngine()
+        if let devId = preferredDeviceId, let outUnit = eng.outputNode.audioUnit {
+            var mutableId = devId
+            AudioUnitSetProperty(
+                outUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &mutableId,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+        }
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return }
+        let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard let self = self, abl.count >= 2,
+                  let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                for buf in abl {
+                    if let d = buf.mData { memset(d, 0, Int(buf.mDataByteSize)) }
+                }
+                return noErr
+            }
+            let nFrames = Int(frameCount)
+            self.ringLock.lock()
+            let availFrames = min(nFrames, self.count / 2)
+            let cap = self.ring.count
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<availFrames {
+                let sL = self.ring[self.rPos]
+                self.rPos = (self.rPos + 1) % cap
+                let sR = self.ring[self.rPos]
+                self.rPos = (self.rPos + 1) % cap
+                lPtr[i] = Float(sL) * scale
+                rPtr[i] = Float(sR) * scale
+            }
+            self.count -= availFrames * 2
+            self.ringLock.unlock()
+            if availFrames < nFrames {
+                for i in availFrames..<nFrames {
+                    lPtr[i] = 0
+                    rPtr[i] = 0
+                }
+            }
+            return noErr
+        }
+        eng.attach(node)
+        eng.connect(node, to: eng.mainMixerNode, format: fmt)
+        engineLock.lock()
+        guard !engineStopped else {
+            engineLock.unlock()
+            eng.stop()
+            return
+        }
+        do {
+            try eng.start()
+            self.engine = eng
+            self.sourceNode = node
+            self.configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: eng,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                self.engineLock.lock()
+                let e = self.engineStopped ? nil : self.engine
+                self.engineLock.unlock()
+                if let e = e, !e.isRunning {
+                    try? e.start()
+                }
+            }
+            engineLock.unlock()
+        } catch {
+            engineLock.unlock()
+            eng.stop()
+        }
+    }
+
+    func pushPcm16(channels: Int, data: Data) {
+        let sampleCount = data.count / 2
+        guard sampleCount > 0 else { return }
+        ringLock.lock()
+        let cap = ring.count
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            if channels == 1 {
+                for i in 0..<sampleCount {
+                    let s = Int16(littleEndian: ptr[i])
+                    if count + 2 > cap {
+                        rPos = (rPos + 2) % cap
+                        count -= 2
+                    }
+                    ring[wPos] = s
+                    wPos = (wPos + 1) % cap
+                    ring[wPos] = s
+                    wPos = (wPos + 1) % cap
+                    count += 2
+                }
+            } else {
+                let aligned = sampleCount & ~1
+                for i in 0..<aligned {
+                    if count >= cap {
+                        rPos = (rPos + 2) % cap
+                        count -= 2
+                    }
+                    ring[wPos] = Int16(littleEndian: ptr[i])
+                    wPos = (wPos + 1) % cap
+                    count += 1
+                }
+            }
+        }
+        if count > maxLatencySamples {
+            let drop = (count - trimTargetSamples) & ~1
+            rPos = (rPos + drop) % cap
+            count -= drop
+        }
+        ringLock.unlock()
+    }
+
+    func stop() {
+        engineLock.lock()
+        engineStopped = true
+        let obs = configObserver
+        configObserver = nil
+        let eng = engine
+        engine = nil
+        let node = sourceNode
+        sourceNode = nil
+        engineLock.unlock()
+        if let obs = obs {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        eng?.stop()
+        if let n = node {
+            eng?.detach(n)
+        }
+        ringLock.lock()
+        rPos = 0
+        wPos = 0
+        count = 0
+        ringLock.unlock()
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 @available(macOS 12.3, *)
 private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let fd: Int32
@@ -741,9 +978,20 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let txQueueLock = NSLock()
     private let netSendQueue = DispatchQueue(label: "com.zerobound.livehost.netsend", qos: .userInteractive)
     private var pendingFrames: [(frameType: UInt8, payload: Data, isKey: Bool)] = []
+    private var pendingAudioFrames: [Data] = []
     private var pendingControlFrames: [(frameType: UInt8, payload: Data)] = []
     private var netSendScheduled = false
     private var waitingForKeyFrame = false
+
+    // Bidirectional System Audio (0x07) & Microphone (0x08)
+    private let audioCaptureQueue = DispatchQueue(label: "com.zerobound.livehost.audiocap", qos: .userInteractive)
+    private let audioLock = NSLock()
+    private var remoteAudioEnabled: Bool = false
+    private var micEnabled: Bool = false
+    private var audioAccum = Data()
+    private var audioSilentStreak: Int = 31
+    private var audioOutSeq: UInt32 = 0
+    private var micPlayer: ZBMacHostMicPlayer? = nil
 
     // Cross-device drag-and-drop file receiver state (0x04)
     private struct IncomingFileTransfer {
@@ -941,6 +1189,23 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         var filePayloadBuf = [UInt8]()
         while !isSessionClosed() && readExact(&pkt, count: 10) {
             if pkt[0] == 0x05 { continue } // Ping
+            if pkt[0] == 0x08 {
+                let codecCh = pkt[1]
+                let audioLen = Int(UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt32.self) }))
+                if audioLen <= 0 || audioLen > 16_384 {
+                    break
+                }
+                var audioBuf = [UInt8](repeating: 0, count: audioLen)
+                guard readExact(&audioBuf, count: audioLen) else { break }
+                if (codecCh & 0x0F) == 1 {
+                    let ch = max(1, min(2, Int((codecCh >> 4) & 0x0F)))
+                    audioLock.lock()
+                    let activeMic = micEnabled ? micPlayer : nil
+                    audioLock.unlock()
+                    activeMic?.pushPcm16(channels: ch, data: Data(audioBuf))
+                }
+                continue
+            }
             if pkt[0] == 0x06 {
                 let clipKind = pkt[1]
                 let clipSeq = UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self) })
@@ -1023,6 +1288,48 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     streamLock.unlock()
                     if changed { applyStreamConfiguration() }
                 }
+            } else if kind == 9 {
+                // SET_AUDIO_CONFIG: a = remoteAudioEnabled (0|1), b = micEnabled (0|1)
+                let wantAudio = (a != 0)
+                let wantMic = (b != 0)
+                var audioChanged = false
+                var routeKind = "speaker"
+                var devName = ""
+                var oldPlayer: ZBMacHostMicPlayer? = nil
+                audioLock.lock()
+                if wantAudio != remoteAudioEnabled {
+                    remoteAudioEnabled = wantAudio
+                    audioChanged = true
+                }
+                micEnabled = wantMic
+                if wantMic {
+                    if micPlayer == nil {
+                        micPlayer = ZBMacHostMicPlayer()
+                    }
+                    routeKind = micPlayer?.routeKind ?? "speaker"
+                    devName = micPlayer?.deviceName ?? ""
+                } else {
+                    oldPlayer = micPlayer
+                    micPlayer = nil
+                    let probed = ZBMacHostMicPlayer.probeRoute()
+                    routeKind = probed.kind
+                    devName = probed.name
+                }
+                audioLock.unlock()
+                oldPlayer?.stop()
+                if audioChanged {
+                    applyStreamConfiguration()
+                }
+                let audioSupported: Bool
+                if #available(macOS 13.0, *) {
+                    audioSupported = true
+                } else {
+                    audioSupported = false
+                }
+                let statusJson = "{\"audioSupported\":\(audioSupported ? "true" : "false"),\"micActive\":\(wantMic ? "true" : "false"),\"micRoute\":\"\(Self.jsonEscape(routeKind))\",\"micDevice\":\"\(Self.jsonEscape(devName))\"}"
+                var statusPkt = Data([0x80, 0, 48, 0, 0, 0, 0, 0])
+                statusPkt.append(contentsOf: statusJson.utf8)
+                enqueueControlFrame(frameType: 0x07, payload: statusPkt)
             } else {
                 injectInput(kind: kind, a: a, b: b)
             }
@@ -1070,6 +1377,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(fps, 144))))
         cfg.queueDepth = 4
         cfg.showsCursor = true
+        if #available(macOS 13.0, *) {
+            audioLock.lock()
+            let capAudio = remoteAudioEnabled
+            audioLock.unlock()
+            cfg.capturesAudio = capAudio
+            cfg.sampleRate = 48000
+            cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = true
+        }
         return cfg
     }
 
@@ -1088,6 +1404,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
         do {
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            if #available(macOS 13.0, *) {
+                try? scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioCaptureQueue)
+            }
             self.stream = scStream
             streamLock.unlock()
             scStream.startCapture { [weak self] err in
@@ -1234,7 +1553,119 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return vt
     }
 
+    private func handleCapturedAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        audioLock.lock()
+        let enabled = remoteAudioEnabled
+        audioLock.unlock()
+        guard enabled, !isSessionClosed(),
+              let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else {
+            return
+        }
+        let asbd = asbdPtr.pointee
+        let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numFrames > 0 else { return }
+
+        var blockBuf: CMBlockBuffer?
+        var neededBytes = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededBytes,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard neededBytes > 0 else { return }
+        let rawAbl = UnsafeMutableRawPointer.allocate(byteCount: neededBytes, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawAbl.deallocate() }
+        let ablPtr = rawAbl.assumingMemoryBound(to: AudioBufferList.self)
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededBytes,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuf
+        )
+        guard status == noErr else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !abl.isEmpty else { return }
+
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        var stereoPcm = [Int16](repeating: 0, count: numFrames * 2)
+
+        if isFloat && isNonInterleaved {
+            guard let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+            let rPtr = (abl.count >= 2 ? abl[1].mData?.assumingMemoryBound(to: Float.self) : nil) ?? lPtr
+            for i in 0..<numFrames {
+                let lf = max(-1.0, min(1.0, lPtr[i]))
+                let rf = max(-1.0, min(1.0, rPtr[i]))
+                stereoPcm[i * 2] = Int16(max(-32768.0, min(32767.0, (lf * 32767.0).rounded()))).littleEndian
+                stereoPcm[i * 2 + 1] = Int16(max(-32768.0, min(32767.0, (rf * 32767.0).rounded()))).littleEndian
+            }
+        } else if isFloat {
+            let ch = max(1, Int(asbd.mChannelsPerFrame))
+            guard let ptr = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+            for i in 0..<numFrames {
+                let lf = max(-1.0, min(1.0, ptr[i * ch]))
+                let rf = max(-1.0, min(1.0, ptr[i * ch + (ch >= 2 ? 1 : 0)]))
+                stereoPcm[i * 2] = Int16(max(-32768.0, min(32767.0, (lf * 32767.0).rounded()))).littleEndian
+                stereoPcm[i * 2 + 1] = Int16(max(-32768.0, min(32767.0, (rf * 32767.0).rounded()))).littleEndian
+            }
+        } else if asbd.mBitsPerChannel == 16 && !isNonInterleaved {
+            let ch = max(1, Int(asbd.mChannelsPerFrame))
+            guard let ptr = abl[0].mData?.assumingMemoryBound(to: Int16.self) else { return }
+            for i in 0..<numFrames {
+                stereoPcm[i * 2] = ptr[i * ch].littleEndian
+                stereoPcm[i * 2 + 1] = ptr[i * ch + (ch >= 2 ? 1 : 0)].littleEndian
+            }
+        } else {
+            return
+        }
+
+        stereoPcm.withUnsafeBytes { raw in
+            audioAccum.append(contentsOf: raw)
+        }
+        let frameBytes = 480 * 2 * 2 // 10ms @ 48kHz stereo PCM16 = 1920 bytes
+        while audioAccum.count >= frameBytes {
+            let chunk = audioAccum.prefix(frameBytes)
+            audioAccum.removeFirst(frameBytes)
+            var peak: Int = 0
+            chunk.withUnsafeBytes { raw in
+                let s = raw.bindMemory(to: Int16.self)
+                for i in 0..<s.count {
+                    let v = abs(Int(Int16(littleEndian: s[i])))
+                    if v > peak { peak = v }
+                }
+            }
+            if peak < 16 {
+                audioSilentStreak += 1
+            } else {
+                audioSilentStreak = 0
+            }
+            if audioSilentStreak <= 30 {
+                audioOutSeq &+= 1
+                var seqLe = audioOutSeq.littleEndian
+                var pkt = Data(capacity: 8 + frameBytes)
+                pkt.append(contentsOf: [0x01, 2, 48, 0])
+                withUnsafeBytes(of: &seqLe) { pkt.append(contentsOf: $0) }
+                pkt.append(chunk)
+                enqueueAudioFrame(pkt)
+            }
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if #available(macOS 13.0, *), type == .audio {
+            handleCapturedAudioSampleBuffer(sampleBuffer)
+            return
+        }
         guard type == .screen, !isSessionClosed(),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
@@ -1394,6 +1825,24 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func enqueueAudioFrame(_ payload: Data) {
+        if isSessionClosed() { return }
+        txQueueLock.lock()
+        if pendingAudioFrames.count >= 6 {
+            pendingAudioFrames.removeFirst()
+        }
+        pendingAudioFrames.append(payload)
+        let shouldSchedule = !netSendScheduled
+        if shouldSchedule { netSendScheduled = true }
+        txQueueLock.unlock()
+
+        if shouldSchedule {
+            netSendQueue.async { [weak self] in
+                self?.drainNetSendQueue()
+            }
+        }
+    }
+
     private func enqueueControlFrame(frameType: UInt8, payload: Data) {
         if isSessionClosed() { return }
         txQueueLock.lock()
@@ -1412,7 +1861,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private func drainNetSendQueue() {
         while true {
             txQueueLock.lock()
-            if isSessionClosed() || (pendingControlFrames.isEmpty && pendingFrames.isEmpty) {
+            if isSessionClosed() || (pendingAudioFrames.isEmpty && pendingControlFrames.isEmpty && pendingFrames.isEmpty) {
+                pendingAudioFrames.removeAll(keepingCapacity: false)
                 pendingControlFrames.removeAll(keepingCapacity: false)
                 pendingFrames.removeAll(keepingCapacity: false)
                 netSendScheduled = false
@@ -1420,7 +1870,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             let item: (frameType: UInt8, payload: Data)
-            if !pendingControlFrames.isEmpty {
+            if !pendingAudioFrames.isEmpty {
+                item = (0x07, pendingAudioFrames.removeFirst())
+            } else if !pendingControlFrames.isEmpty {
                 item = pendingControlFrames.removeFirst()
             } else {
                 let vf = pendingFrames.removeFirst()
@@ -3041,7 +3493,15 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         stopClipboardMonitor()
         releaseHeldInputs()
         cleanupActiveFileTransfer()
+        audioLock.lock()
+        remoteAudioEnabled = false
+        micEnabled = false
+        let oldMicPlayer = micPlayer
+        micPlayer = nil
+        audioLock.unlock()
+        oldMicPlayer?.stop()
         txQueueLock.lock()
+        pendingAudioFrames.removeAll(keepingCapacity: false)
         pendingControlFrames.removeAll(keepingCapacity: false)
         pendingFrames.removeAll(keepingCapacity: false)
         txQueueLock.unlock()

@@ -224,11 +224,13 @@ class SessionController extends ChangeNotifier {
     _autoStart = prefs.autoStart;
     _preventSleep = prefs.preventSleep;
     _closeToTray = prefs.closeToTray;
+    _remoteAudioEnabled = prefs.remoteAudioEnabled;
     _streamConfig = _streamConfig.copyWith(
       width: prefs.width,
       height: prefs.height,
       fps: prefs.fps,
       useVirtualMonitor: prefs.superScreenEnabled,
+      audioEnabled: prefs.remoteAudioEnabled,
     );
   }
 
@@ -246,6 +248,7 @@ class SessionController extends ChangeNotifier {
       autoStart: _autoStart,
       preventSleep: _preventSleep,
       closeToTray: _closeToTray,
+      remoteAudioEnabled: _remoteAudioEnabled,
     ).saveSync();
   }
 
@@ -295,6 +298,11 @@ class SessionController extends ChangeNotifier {
   bool _preventSleep = true;
   bool _closeToTray = true;
   bool _viewOnlyMode = false;
+  bool _remoteAudioEnabled = true;
+  bool _micEnabled = false;
+  String _micRouteKind = '';
+  String _micDeviceName = '';
+  void Function(String)? _onAudioNotice;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
   WinNativeViewer? _winNativeViewer;
@@ -325,6 +333,11 @@ class SessionController extends ChangeNotifier {
   int _rxBytesInWindow = 0;
   int _rxWindowStartMs = 0;
   int _lastMouseMoveSentMs = 0;
+  Timer? _trailingMouseTimer;
+  int? _pendingMouseX;
+  int? _pendingMouseY;
+  int _lastSentU16X = -1;
+  int _lastSentU16Y = -1;
   double _liveRttMs = 1.0;
   int _jpegQuality = 85;
   bool _fillViewport = false;
@@ -374,11 +387,16 @@ class SessionController extends ChangeNotifier {
   bool get preventSleep => _preventSleep;
   bool get closeToTray => _closeToTray;
   bool get viewOnlyMode => _viewOnlyMode;
+  bool get remoteAudioEnabled => _remoteAudioEnabled;
+  bool get micEnabled => _micEnabled;
+  String get micRouteKind => _micRouteKind;
+  String get micDeviceName => _micDeviceName;
   bool get fileDropHovering => _fileDropHovering;
   ActiveDragTransferStatus? get activeDragTransfer => _activeDragTransfer;
   set onNativeVideoClicked(VoidCallback? cb) => _onNativeVideoClicked = cb;
   set onWinTopEdgeHover(VoidCallback? cb) => _onWinTopEdgeHover = cb;
   set onWinCornerMenuRequested(VoidCallback? cb) => _onWinCornerMenuRequested = cb;
+  set onAudioNotice(void Function(String)? cb) => _onAudioNotice = cb;
 
   void setWinPopoverHole({required bool open, int widthDip = 0, int heightDip = 0}) {
     _winNativeViewer?.setPopoverHole(open: open, widthDip: widthDip, heightDip: heightDip);
@@ -528,9 +546,103 @@ class SessionController extends ChangeNotifier {
     _viewOnlyMode = enabled;
     if (enabled) {
       releaseAllKeys();
+      if (_micEnabled) {
+        _micEnabled = false;
+      }
     }
     _winNativeViewer?.setViewOnly(enabled);
     unawaited(_syncMacViewOnly(enabled));
+    if (enabled) {
+      _applyNativeAudioConfig();
+    }
+    notifyListeners();
+  }
+
+  void setRemoteAudioEnabled(bool enabled) {
+    if (_remoteAudioEnabled == enabled) return;
+    _remoteAudioEnabled = enabled;
+    _streamConfig = _streamConfig.copyWith(audioEnabled: enabled);
+    _persistViewerPrefs();
+    _applyNativeAudioConfig();
+    notifyListeners();
+  }
+
+  void setMicEnabled(bool enabled) {
+    if (enabled && _viewOnlyMode) {
+      _onAudioNotice?.call('纯观看模式下已禁止麦克风传音，请先关闭纯观看模式');
+      return;
+    }
+    final eff = enabled && !_viewOnlyMode;
+    if (_micEnabled == eff) return;
+    _micEnabled = eff;
+    _applyNativeAudioConfig();
+    if (!eff) {
+      _onAudioNotice?.call('本机麦克风已关闭');
+    } else if (_micRouteKind == 'virtual' && _micDeviceName.isNotEmpty) {
+      _onAudioNotice?.call('麦克风已开启 · 通过远端虚拟声卡 ($_micDeviceName) 传音');
+    } else if (_micRouteKind == 'speaker') {
+      _onAudioNotice?.call(
+        '麦克风已开启（直出远端扬声器；如需被远端微信/游戏识别为麦克风，可在远端安装免费 VB-Cable / BlackHole 虚拟声卡）',
+      );
+    }
+    notifyListeners();
+  }
+
+  void _applyNativeAudioConfig() {
+    if (!isStreaming) return;
+    final effMic = _micEnabled && !_viewOnlyMode;
+    final winV = _winNativeViewer;
+    if (winV != null) {
+      winV.setAudioConfig(remoteAudio: _remoteAudioEnabled, mic: effMic);
+      return;
+    }
+    if (_nativeMacVideoActive) {
+      unawaited(
+        _macVideoChannel.invokeMethod<void>(
+          'setAudioConfig',
+          <String, Object>{
+            'remoteAudioEnabled': _remoteAudioEnabled,
+            'micEnabled': effMic,
+          },
+        ),
+      );
+      return;
+    }
+    if (_liveSocket != null) {
+      _sendLiveInput(9, _remoteAudioEnabled ? 1 : 0, effMic ? 1 : 0);
+    }
+  }
+
+  void _handleAudioStatusEvent(Map<Object?, Object?> map) {
+    if (_disposed) return;
+    final denied = (map['micPermissionDenied'] as bool?) ?? false;
+    if (denied) {
+      _micEnabled = false;
+      _applyNativeAudioConfig();
+      final err = (map['error'] as String?) ?? '无法打开本机麦克风，请检查音频输入设备与权限';
+      _onAudioNotice?.call(err);
+      notifyListeners();
+      return;
+    }
+    final audioSupported = map['audioSupported'];
+    final route = (map['micRoute'] as String?) ?? '';
+    final device = (map['micDevice'] as String?) ?? '';
+    final prevRoute = _micRouteKind;
+    final prevDev = _micDeviceName;
+    if (route.isNotEmpty) _micRouteKind = route;
+    if (device.isNotEmpty) _micDeviceName = device;
+
+    if (audioSupported == false && _remoteAudioEnabled) {
+      _onAudioNotice?.call('被控端当前系统版本不支持系统音频采集（macOS 需 13.0+）');
+    } else if (_micEnabled && (prevRoute != _micRouteKind || prevDev != _micDeviceName)) {
+      if (_micRouteKind == 'virtual' && _micDeviceName.isNotEmpty) {
+        _onAudioNotice?.call('麦克风已开启 · 通过远端虚拟声卡 ($_micDeviceName) 传音');
+      } else if (_micRouteKind == 'speaker') {
+        _onAudioNotice?.call(
+          '麦克风已开启（直出远端扬声器；如需被远端微信/游戏识别为麦克风，可在远端安装免费 VB-Cable / BlackHole 虚拟声卡）',
+        );
+      }
+    }
     notifyListeners();
   }
 
@@ -1652,6 +1764,9 @@ class SessionController extends ChangeNotifier {
     if (_lifecycle == SessionLifecycleState.connecting || isStreaming) {
       return false;
     }
+    _micEnabled = false;
+    _micRouteKind = '';
+    _micDeviceName = '';
     if (pinCode != null && pinCode.isNotEmpty && !isValidPin6(pinCode)) {
       _lastError = '动态配对 PIN 必须为 6 位数字';
       notifyListeners();
@@ -1711,6 +1826,8 @@ class SessionController extends ChangeNotifier {
             }
           } else if (call.method == 'onFileTransferProgress' && call.arguments is Map) {
             _applyDragTransferEvent(call.arguments as Map<Object?, Object?>);
+          } else if (call.method == 'onAudioStatus' && call.arguments is Map) {
+            _handleAudioStatusEvent(call.arguments as Map<Object?, Object?>);
           } else if (call.method == 'onWindowBlur') {
             releaseAllKeys();
           } else if (call.method == 'onDisconnected') {
@@ -1734,6 +1851,7 @@ class SessionController extends ChangeNotifier {
             'quality': _jpegQuality,
             'fill': _fillViewport,
             'topInset': _autoHideTopBar ? 0.0 : 34.0,
+            'remoteAudioEnabled': _remoteAudioEnabled,
           },
         );
         if (res != null && res['ok'] == true) {
@@ -1831,6 +1949,7 @@ class SessionController extends ChangeNotifier {
             _externalLinkBadgeOverride != null ? _liveRttMs : 0.0,
           );
           nativeViewer.setViewOnly(_viewOnlyMode);
+          nativeViewer.setAudioConfig(remoteAudio: _remoteAudioEnabled, mic: false);
           nativeViewer.setStatsHudVisible(_showStatsHud);
           nativeViewer.show();
           if (_superScreenEnabled) {
@@ -2025,7 +2144,7 @@ class SessionController extends ChangeNotifier {
 
     while (len - offset >= 13) {
       final ftype = _rxPending[offset];
-      if (ftype != 0x01 && ftype != 0x02 && ftype != 0x04 && ftype != 0x06) {
+      if (ftype != 0x01 && ftype != 0x02 && ftype != 0x04 && ftype != 0x06 && ftype != 0x07) {
         _rxPending = Uint8List(0);
         return;
       }
@@ -2167,6 +2286,10 @@ class SessionController extends ChangeNotifier {
       } else if (_activeDragTransfer != null && _activeDragTransfer!.completed) {
         _activeDragTransfer = null;
         notifyListeners();
+      }
+      final audSt = v.pollAudioStatus();
+      if (audSt != null) {
+        _handleAudioStatusEvent(audSt);
       }
       final nextBadge = snap.decodeBadge;
       final changed = snap.remoteWidth != _remoteScreenWidth ||
@@ -2313,6 +2436,15 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<void> _closeLiveSocket() async {
+    _trailingMouseTimer?.cancel();
+    _trailingMouseTimer = null;
+    _pendingMouseX = null;
+    _pendingMouseY = null;
+    _lastSentU16X = -1;
+    _lastSentU16Y = -1;
+    _micEnabled = false;
+    _micRouteKind = '';
+    _micDeviceName = '';
     _dragTransferHideTimer?.cancel();
     _dragTransferHideTimer = null;
     _fileDropHovering = false;
@@ -2422,12 +2554,49 @@ class SessionController extends ChangeNotifier {
       _ffi.pushMouseAbs(_activeSessionId, normX, normY);
       return;
     }
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (!immediate && nowMs - _lastMouseMoveSentMs < 8) return;
-    _lastMouseMoveSentMs = nowMs;
     final u16X = ((normX.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
     final u16Y = ((normY.clamp(0, 1000000) * 65535) ~/ 1000000).clamp(0, 65535);
+    if (!immediate && u16X == _lastSentU16X && u16Y == _lastSentU16Y) {
+      _trailingMouseTimer?.cancel();
+      _trailingMouseTimer = null;
+      _pendingMouseX = null;
+      _pendingMouseY = null;
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!immediate && nowMs - _lastMouseMoveSentMs < 6) {
+      _pendingMouseX = u16X;
+      _pendingMouseY = u16Y;
+      _trailingMouseTimer ??= Timer(const Duration(milliseconds: 6), _flushPendingMouseMove);
+      return;
+    }
+    _trailingMouseTimer?.cancel();
+    _trailingMouseTimer = null;
+    _pendingMouseX = null;
+    _pendingMouseY = null;
+    _lastMouseMoveSentMs = nowMs;
+    _lastSentU16X = u16X;
+    _lastSentU16Y = u16Y;
     _sendLiveInput(1, u16X, u16Y);
+  }
+
+  void _flushPendingMouseMove() {
+    _trailingMouseTimer = null;
+    if (_disposed || !isStreaming || _viewOnlyMode) {
+      _pendingMouseX = null;
+      _pendingMouseY = null;
+      return;
+    }
+    final x = _pendingMouseX;
+    final y = _pendingMouseY;
+    _pendingMouseX = null;
+    _pendingMouseY = null;
+    if (x == null || y == null) return;
+    if (x == _lastSentU16X && y == _lastSentU16Y) return;
+    _lastMouseMoveSentMs = DateTime.now().millisecondsSinceEpoch;
+    _lastSentU16X = x;
+    _lastSentU16Y = y;
+    _sendLiveInput(1, x, y);
   }
 
   void sendMouseRel(int dx, int dy) {
@@ -2439,6 +2608,10 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseButton(int button, bool pressed) {
     if (!isStreaming || _viewOnlyMode) return;
+    if (_pendingMouseX != null && _pendingMouseY != null) {
+      _trailingMouseTimer?.cancel();
+      _flushPendingMouseMove();
+    }
     if (pressed) {
       _pressedMouseButtons.add(button);
     } else {
@@ -2671,6 +2844,8 @@ class SessionController extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _trailingMouseTimer?.cancel();
+    _trailingMouseTimer = null;
     _dragTransferHideTimer?.cancel();
     _metricsTimer?.cancel();
     _lanScanTimer?.cancel();

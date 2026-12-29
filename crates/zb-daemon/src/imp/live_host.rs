@@ -22,6 +22,12 @@ const FRAME_TYPE_INPUT: u8 = 0x03;
 const FRAME_TYPE_FILE: u8 = 0x04;
 const FRAME_TYPE_PING: u8 = 0x05;
 const FRAME_TYPE_CLIPBOARD: u8 = 0x06;
+const FRAME_TYPE_AUDIO_DOWN: u8 = 0x07;
+const FRAME_TYPE_AUDIO_UP: u8 = 0x08;
+
+const AUDIO_CODEC_PCM16: u8 = 1;
+const AUDIO_FLAG_STATUS_JSON: u8 = 0x80;
+const MAX_AUDIO_UP_BYTES: usize = 16_384;
 
 const CLIP_KIND_TEXT: u8 = 1;
 const CLIP_KIND_PNG: u8 = 2;
@@ -248,10 +254,47 @@ const INPUT_MOUSE_BTN: u8 = 2;
 const INPUT_MOUSE_WHEEL: u8 = 3;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_KEY: u8 = 4;
+/// Maps normalized `(0..=65535)` cursor coords on the captured monitor `(origin_x, origin_y,
+/// cap_w, cap_h)` into exact Windows `SendInput` `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+/// `(0..=65535)` coordinates across virtual desktop `(vx, vy, vw, vh)`.
+///
+/// Uses pixel-center rounding `((rel * 65536 + 32767) / vlen)` so both `floor(dx * vw / 65536)`
+/// and `MulDiv(dx, vw, 65536)` land on the exact target physical pixel `k` with zero off-by-one.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_win_abs_to_virtual_desk_pure(
+    ax: i32,
+    ay: i32,
+    origin_x: i32,
+    origin_y: i32,
+    cap_w: u32,
+    cap_h: u32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32, i32, i32) {
+    let cw = cap_w.max(1) as i64;
+    let ch = cap_h.max(1) as i64;
+    let clamped_x = ax.clamp(0, 65535) as i64;
+    let clamped_y = ay.clamp(0, 65535) as i64;
+    let px = origin_x + ((clamped_x * (cw - 1) + 32767) / 65535) as i32;
+    let py = origin_y + ((clamped_y * (ch - 1) + 32767) / 65535) as i32;
+
+    let vwidth = vw.max(1) as i64;
+    let vheight = vh.max(1) as i64;
+    let rel_x = (px as i64 - vx as i64).clamp(0, vwidth - 1);
+    let rel_y = (py as i64 - vy as i64).clamp(0, vheight - 1);
+    let abs_dx = ((rel_x * 65536 + 32767) / vwidth).clamp(0, 65535) as i32;
+    let abs_dy = ((rel_y * 65536 + 32767) / vheight).clamp(0, 65535) as i32;
+    (px, py, abs_dx, abs_dy)
+}
+
 const INPUT_SET_CONFIG: u8 = 5;
 const INPUT_SET_QUALITY: u8 = 6;
 const INPUT_REQUEST_IDR: u8 = 7;
 const INPUT_SET_SUPER_SCREEN: u8 = 8;
+const INPUT_SET_AUDIO_CONFIG: u8 = 9;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -336,18 +379,25 @@ async fn handle_live_client(
     let target_quality = Arc::new(std::sync::atomic::AtomicU32::new(85));
     let super_screen_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let force_idr = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let remote_audio_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mic_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cfg_w = Arc::clone(&target_max_width);
     let cfg_h = Arc::clone(&target_max_height);
     let cfg_fps = Arc::clone(&target_fps);
     let cfg_q = Arc::clone(&target_quality);
     let cfg_super = Arc::clone(&super_screen_enabled);
     let cfg_idr = Arc::clone(&force_idr);
+    let cfg_audio = Arc::clone(&remote_audio_enabled);
+    let cfg_mic = Arc::clone(&mic_enabled);
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pull_stop = Arc::clone(&stop_flag);
     let pull_in_progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let next_host_tid = Arc::new(std::sync::atomic::AtomicU32::new(1));
     let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (clip_tx, mut clip_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let (audio_down_tx, mut audio_down_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let audio_status_tx = audio_down_tx.clone();
+    let (mic_up_tx, mic_up_rx) = std::sync::mpsc::sync_channel::<(u8, Vec<u8>)>(16);
     let clip_loop = Arc::new(ClipboardAntiLoop {
         last_synced_hash: std::sync::atomic::AtomicU64::new(0),
         last_remote_seq: std::sync::atomic::AtomicU32::new(0),
@@ -409,6 +459,31 @@ async fn handle_live_client(
                             cfg_super.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if kind == INPUT_SET_AUDIO_CONFIG {
+                        let want_audio = a != 0;
+                        let want_mic = b != 0;
+                        cfg_audio.store(want_audio, std::sync::atomic::Ordering::Release);
+                        cfg_mic.store(want_mic, std::sync::atomic::Ordering::Release);
+                        let route = platform::mic_route_info();
+                        let status_json = format!(
+                            "{{\"audioSupported\":{},\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                            platform::audio_supported(),
+                            route.0,
+                            route.1.replace('\\', "\\\\").replace('"', "\\\"")
+                        );
+                        let mut status_pkt = Vec::with_capacity(8 + status_json.len());
+                        status_pkt.extend_from_slice(&[
+                            AUDIO_FLAG_STATUS_JSON,
+                            0,
+                            48,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ]);
+                        status_pkt.extend_from_slice(status_json.as_bytes());
+                        let _ = audio_status_tx.try_send(status_pkt);
                     } else {
                         let (cur_w, cur_h) = platform::screen_dimensions();
                         platform::inject_input(kind, a, b, cur_w, cur_h);
@@ -520,12 +595,31 @@ async fn handle_live_client(
                         }
                     }
                 }
+                FRAME_TYPE_AUDIO_UP => {
+                    let codec_ch = hdr[1];
+                    let _seq = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+                    let payload_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+                    if payload_len == 0 || payload_len > MAX_AUDIO_UP_BYTES {
+                        break;
+                    }
+                    let mut pcm_buf = vec![0u8; payload_len];
+                    if reader.read_exact(&mut pcm_buf).await.is_err() {
+                        break;
+                    }
+                    if cfg_mic.load(std::sync::atomic::Ordering::Acquire)
+                        && (codec_ch & 0x0F) == AUDIO_CODEC_PCM16
+                    {
+                        let channels = ((codec_ch >> 4) & 0x0F).clamp(1, 2);
+                        let _ = mic_up_tx.try_send((channels, pcm_buf));
+                    }
+                }
                 FRAME_TYPE_PING => {
                     // Keepalive ping from client
                 }
                 _ => break,
             }
         }
+        drop(mic_up_tx);
         drop(active_file);
     });
 
@@ -677,17 +771,36 @@ async fn handle_live_client(
         drop(clip_tx);
     }
 
+    if let Some(audio_h) = platform::try_spawn_audio_capture(
+        Arc::clone(&stop_flag),
+        Arc::clone(&remote_audio_enabled),
+        audio_down_tx.clone(),
+    ) {
+        capture_handles.push(audio_h);
+    }
+    if let Some(mic_h) = platform::try_spawn_mic_playback(
+        Arc::clone(&stop_flag),
+        Arc::clone(&mic_enabled),
+        mic_up_rx,
+        audio_down_tx.clone(),
+    ) {
+        capture_handles.push(mic_h);
+    }
+    drop(audio_down_tx);
+
     loop {
         if input_task.is_finished() {
             break;
         }
         enum OutPacket {
+            AudioDown(Vec<u8>),
             ControlAck(Vec<u8>),
             Clipboard(Vec<u8>),
             VideoFrame(u64, u8, Vec<u8>),
         }
         let next_out = tokio::select! {
             biased;
+            Some(audio_bytes) = audio_down_rx.recv() => Some(OutPacket::AudioDown(audio_bytes)),
             Some(ack_bytes) = ack_rx.recv() => Some(OutPacket::ControlAck(ack_bytes)),
             Some(clip_bytes) = clip_rx.recv() => Some(OutPacket::Clipboard(clip_bytes)),
             f = frame_rx.recv() => f.map(|(seq, ftype, bytes)| OutPacket::VideoFrame(seq, ftype, bytes)),
@@ -697,6 +810,7 @@ async fn handle_live_client(
             break;
         };
         let (ftype, bytes) = match out_pkt {
+            OutPacket::AudioDown(audio_bytes) => (FRAME_TYPE_AUDIO_DOWN, audio_bytes),
             OutPacket::ControlAck(ack_bytes) => (FRAME_TYPE_FILE, ack_bytes),
             OutPacket::Clipboard(clip_bytes) => (FRAME_TYPE_CLIPBOARD, clip_bytes),
             OutPacket::VideoFrame(seq, ftype, bytes) => {
@@ -721,7 +835,7 @@ async fn handle_live_client(
         }
     }
 
-    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop_flag.store(true, std::sync::atomic::Ordering::Release);
     drop(frame_rx);
     for handle in capture_handles {
         let _ = handle.join();
@@ -1914,6 +2028,31 @@ mod platform {
     pub fn clipboard_write(_kind: u8, _data: &[u8]) -> bool {
         false
     }
+
+    pub fn audio_supported() -> bool {
+        false
+    }
+
+    pub fn mic_route_info() -> (String, String) {
+        ("none".to_owned(), String::new())
+    }
+
+    pub fn try_spawn_audio_capture(
+        _stop: Arc<std::sync::atomic::AtomicBool>,
+        _enabled: Arc<std::sync::atomic::AtomicBool>,
+        _tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
+
+    pub fn try_spawn_mic_playback(
+        _stop: Arc<std::sync::atomic::AtomicBool>,
+        _enabled: Arc<std::sync::atomic::AtomicBool>,
+        _rx: std::sync::mpsc::Receiver<(u8, Vec<u8>)>,
+        _status_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1956,7 +2095,6 @@ mod platform {
     unsafe extern "system" {
         fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
-        fn SetCursorPos(x: i32, y: i32) -> i32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
@@ -2247,8 +2385,8 @@ mod platform {
 
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
         use std::sync::atomic::{AtomicI32, Ordering};
-        static LAST_ABS_X: AtomicI32 = AtomicI32::new(32768);
-        static LAST_ABS_Y: AtomicI32 = AtomicI32::new(32768);
+        static LAST_PX: AtomicI32 = AtomicI32::new(i32::MIN);
+        static LAST_PY: AtomicI32 = AtomicI32::new(i32::MIN);
 
         let origin_x = CAP_ORIGIN_X.load(Ordering::Relaxed);
         let origin_y = CAP_ORIGIN_Y.load(Ordering::Relaxed);
@@ -2263,6 +2401,7 @@ mod platform {
 
         const INPUT_MOUSE: u32 = 0;
         const INPUT_KEYBOARD: u32 = 1;
+        const MOUSEEVENTF_MOVE: u32 = 0x0001;
         const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
         const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
         const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
@@ -2270,33 +2409,56 @@ mod platform {
         const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
         const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
         const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+        const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+        const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+        const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
         const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
         const KEYEVENTF_KEYUP: u32 = 0x0002;
+        const SM_XVIRTUALSCREEN: i32 = 76;
+        const SM_YVIRTUALSCREEN: i32 = 77;
+        const SM_CXVIRTUALSCREEN: i32 = 78;
+        const SM_CYVIRTUALSCREEN: i32 = 79;
 
         let inp = match kind {
             INPUT_MOUSE_ABS => {
-                let ax = a.clamp(0, 65535);
-                let ay = b.clamp(0, 65535);
-                LAST_ABS_X.store(ax, Ordering::Relaxed);
-                LAST_ABS_Y.store(ay, Ordering::Relaxed);
-                let px = origin_x + ((ax as i64 * eff_w as i64) / 65535) as i32;
-                let py = origin_y + ((ay as i64 * eff_h as i64) / 65535) as i32;
-                // SAFETY: `SetCursorPos` positions the cursor directly on the active monitor
-                // (primary OR virtual Super Screen) without monitor-0 clamping.
-                unsafe {
-                    let _ = SetCursorPos(px, py);
+                // SAFETY: Pure read-only Win32 virtual desktop bounds queries.
+                let (vx, vy, vw, vh) = unsafe {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN).max(eff_w as i32),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN).max(eff_h as i32),
+                    )
+                };
+                let (px, py, abs_dx, abs_dy) = map_win_abs_to_virtual_desk_pure(
+                    a, b, origin_x, origin_y, eff_w, eff_h, vx, vy, vw, vh,
+                );
+                let prev_x = LAST_PX.swap(px, Ordering::Relaxed);
+                let prev_y = LAST_PY.swap(py, Ordering::Relaxed);
+                if prev_x == px && prev_y == py {
+                    return;
                 }
-                return;
+                // Deliver genuine kernel RIT hardware mouse movement via `SendInput` across the
+                // full virtual desktop (`MOUSEEVENTF_VIRTUALDESK`) so Windows cascading submenus,
+                // hover flyouts (`TrackMouseEvent`), WinUI 3 menus, and multi-monitor/Super Screen
+                // targets work identically to a physical USB mouse (never teleport with SetCursorPos!).
+                WinInput {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: std::mem::ManuallyDrop::new(MouseInput {
+                            dx: abs_dx,
+                            dy: abs_dy,
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_MOVE
+                                | MOUSEEVENTF_ABSOLUTE
+                                | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dw_extra_info: 0,
+                        }),
+                    },
+                }
             }
             INPUT_MOUSE_BTN => {
-                let ax = LAST_ABS_X.load(Ordering::Relaxed);
-                let ay = LAST_ABS_Y.load(Ordering::Relaxed);
-                let px = origin_x + ((ax as i64 * eff_w as i64) / 65535) as i32;
-                let py = origin_y + ((ay as i64 * eff_h as i64) / 65535) as i32;
-                // SAFETY: Position cursor cleanly at exact target pixel before pure button event.
-                unsafe {
-                    let _ = SetCursorPos(px, py);
-                }
                 let pressed = b != 0;
                 // HudMouseButton: 0 = left, 1 = right, 2 = middle
                 let btn_flag = match a {
@@ -2304,8 +2466,9 @@ mod platform {
                     1 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
                     _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
                 };
-                // Send pure button down/up without MOVE|ABSOLUTE so Windows never misroutes clicks
-                // on DPI-scaled or multi-monitor desktops.
+                // Emit a pure button event without re-warping the cursor (client already sends the
+                // exact target coordinate immediately before button down/up), preventing spurious
+                // WM_MOUSEMOVE events that dismiss fragile cascading submenus on click!
                 WinInput {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
@@ -2320,19 +2483,47 @@ mod platform {
                     },
                 }
             }
-            INPUT_MOUSE_WHEEL => WinInput {
-                r#type: INPUT_MOUSE,
-                u: InputUnion {
-                    mi: std::mem::ManuallyDrop::new(MouseInput {
-                        dx: 0,
-                        dy: 0,
-                        mouse_data: (b * 120) as u32,
-                        dw_flags: MOUSEEVENTF_WHEEL,
-                        time: 0,
-                        dw_extra_info: 0,
-                    }),
-                },
-            },
+            INPUT_MOUSE_WHEEL => {
+                if b != 0 {
+                    let v_inp = WinInput {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: std::mem::ManuallyDrop::new(MouseInput {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: (b.saturating_mul(120)) as u32,
+                                dw_flags: MOUSEEVENTF_WHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            }),
+                        },
+                    };
+                    // SAFETY: `v_inp` is a properly initialized Win32 `INPUT` struct.
+                    unsafe {
+                        let _ = SendInput(1, &v_inp, std::mem::size_of::<WinInput>() as i32);
+                    }
+                }
+                if a != 0 {
+                    let h_inp = WinInput {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: std::mem::ManuallyDrop::new(MouseInput {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: (a.saturating_mul(120)) as u32,
+                                dw_flags: MOUSEEVENTF_HWHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            }),
+                        },
+                    };
+                    // SAFETY: `h_inp` is a properly initialized Win32 `INPUT` struct.
+                    unsafe {
+                        let _ = SendInput(1, &h_inp, std::mem::size_of::<WinInput>() as i32);
+                    }
+                }
+                return;
+            }
             INPUT_KEY => {
                 let (vk, is_extended) = hid_to_win_vk_pure((a & 0xFF) as u16);
                 if vk == 0 {
@@ -2511,6 +2702,220 @@ mod platform {
                     .unwrap_or(false)
             })
             .collect()
+    }
+
+    type AudioCapCreateFn = unsafe extern "C" fn() -> *mut c_void;
+    type AudioCapReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, u32, u32) -> i32;
+    type AudioCapDestroyFn = unsafe extern "C" fn(*mut c_void);
+    type MicSinkCreateFn = unsafe extern "C" fn(*mut u8, u32) -> *mut c_void;
+    type MicSinkWriteFn = unsafe extern "C" fn(*mut c_void, u8, *const u8, u32) -> i32;
+    type MicSinkDestroyFn = unsafe extern "C" fn(*mut c_void);
+    type MicProbeFn = unsafe extern "C" fn(*mut u8, u32) -> i32;
+
+    fn parse_route_tag(raw: &str) -> (String, String) {
+        if let Some((kind, name)) = raw.split_once(':') {
+            (kind.trim().to_owned(), name.trim().to_owned())
+        } else {
+            ("speaker".to_owned(), raw.trim().to_owned())
+        }
+    }
+
+    pub fn audio_supported() -> bool {
+        let Some(hmod) = load_live_h264_module() else {
+            return false;
+        };
+        // SAFETY: Read-only symbol existence checks on loaded zb_live_h264.dll.
+        unsafe {
+            !GetProcAddress(hmod, c"zb_win_audio_cap_create".as_ptr().cast::<u8>()).is_null()
+                && !GetProcAddress(hmod, c"zb_win_audio_cap_read".as_ptr().cast::<u8>()).is_null()
+                && !GetProcAddress(hmod, c"zb_win_audio_cap_destroy".as_ptr().cast::<u8>())
+                    .is_null()
+        }
+    }
+
+    pub fn mic_route_info() -> (String, String) {
+        let Some(hmod) = load_live_h264_module() else {
+            return ("none".to_owned(), String::new());
+        };
+        // SAFETY: Valid symbol lookup & bounded buffer call into zb_live_h264.dll.
+        let p_fn = unsafe { GetProcAddress(hmod, c"zb_win_mic_probe_route".as_ptr().cast::<u8>()) };
+        if p_fn.is_null() {
+            return ("speaker".to_owned(), String::new());
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: `p_fn` matches `MicProbeFn` ABI exported by zb_live_h264.dll.
+        let n = unsafe {
+            let f = std::mem::transmute::<*const c_void, MicProbeFn>(p_fn);
+            f(buf.as_mut_ptr(), buf.len() as u32)
+        };
+        if n <= 0 {
+            return ("speaker".to_owned(), String::new());
+        }
+        let s = std::str::from_utf8(&buf[..(n as usize).min(buf.len())]).unwrap_or("");
+        parse_route_tag(s)
+    }
+
+    pub fn try_spawn_audio_capture(
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let hmod = load_live_h264_module()?;
+        // SAFETY: Dynamically look up WASAPI loopback capture exports from zb_live_h264.dll.
+        let (create_fn, read_fn, destroy_fn) = unsafe {
+            let p_c = GetProcAddress(hmod, c"zb_win_audio_cap_create".as_ptr().cast::<u8>());
+            let p_r = GetProcAddress(hmod, c"zb_win_audio_cap_read".as_ptr().cast::<u8>());
+            let p_d = GetProcAddress(hmod, c"zb_win_audio_cap_destroy".as_ptr().cast::<u8>());
+            if p_c.is_null() || p_r.is_null() || p_d.is_null() {
+                return None;
+            }
+            (
+                std::mem::transmute::<*const c_void, AudioCapCreateFn>(p_c),
+                std::mem::transmute::<*const c_void, AudioCapReadFn>(p_r),
+                std::mem::transmute::<*const c_void, AudioCapDestroyFn>(p_d),
+            )
+        };
+        std::thread::Builder::new()
+            .name("zb-win-audio-cap".to_string())
+            .spawn(move || {
+                let mut cap: *mut c_void = std::ptr::null_mut();
+                let mut pcm_buf = vec![0u8; 7680]; // up to 40ms @ 48kHz stereo PCM16
+                let mut seq: u32 = 0;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    if !enabled.load(std::sync::atomic::Ordering::Acquire) {
+                        if !cap.is_null() {
+                            // SAFETY: Destroy active WASAPI loopback handle immediately when muted.
+                            unsafe { destroy_fn(cap) };
+                            cap = std::ptr::null_mut();
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    if cap.is_null() {
+                        // SAFETY: Create WASAPI loopback capture on demand when client requests audio.
+                        cap = unsafe { create_fn() };
+                        if cap.is_null() {
+                            std::thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
+                    }
+                    // SAFETY: `cap` is valid and `pcm_buf` has `pcm_buf.len()` writable bytes.
+                    let n = unsafe { read_fn(cap, pcm_buf.as_mut_ptr(), pcm_buf.len() as u32, 20) };
+                    if n > 0 {
+                        let len = (n as usize).min(pcm_buf.len());
+                        seq = seq.wrapping_add(1);
+                        let mut pkt = Vec::with_capacity(8 + len);
+                        pkt.push(AUDIO_CODEC_PCM16);
+                        pkt.push(2);  // stereo
+                        pkt.push(48); // 48 kHz
+                        pkt.push(0);
+                        pkt.extend_from_slice(&seq.to_le_bytes());
+                        pkt.extend_from_slice(&pcm_buf[..len]);
+                        match tx.try_send(pkt) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    } else if n < 0 {
+                        // SAFETY: Recreate capture handle after transient audio error.
+                        unsafe { destroy_fn(cap) };
+                        cap = std::ptr::null_mut();
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if !cap.is_null() {
+                    // SAFETY: Release WASAPI loopback handle before thread exit.
+                    unsafe { destroy_fn(cap) };
+                }
+            })
+            .ok()
+    }
+
+    pub fn try_spawn_mic_playback(
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        rx: std::sync::mpsc::Receiver<(u8, Vec<u8>)>,
+        status_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let hmod = load_live_h264_module()?;
+        // SAFETY: Dynamically look up WASAPI mic sink exports from zb_live_h264.dll.
+        let (create_fn, write_fn, destroy_fn) = unsafe {
+            let p_c = GetProcAddress(hmod, c"zb_win_mic_sink_create".as_ptr().cast::<u8>());
+            let p_w = GetProcAddress(hmod, c"zb_win_mic_sink_write".as_ptr().cast::<u8>());
+            let p_d = GetProcAddress(hmod, c"zb_win_mic_sink_destroy".as_ptr().cast::<u8>());
+            if p_c.is_null() || p_w.is_null() || p_d.is_null() {
+                return None;
+            }
+            (
+                std::mem::transmute::<*const c_void, MicSinkCreateFn>(p_c),
+                std::mem::transmute::<*const c_void, MicSinkWriteFn>(p_w),
+                std::mem::transmute::<*const c_void, MicSinkDestroyFn>(p_d),
+            )
+        };
+        std::thread::Builder::new()
+            .name("zb-win-mic-sink".to_string())
+            .spawn(move || {
+                let mut sink: *mut c_void = std::ptr::null_mut();
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    if !enabled.load(std::sync::atomic::Ordering::Acquire) {
+                        if !sink.is_null() {
+                            // SAFETY: Release WASAPI mic sink immediately when mic is muted.
+                            unsafe { destroy_fn(sink) };
+                            sink = std::ptr::null_mut();
+                        }
+                        match rx.recv_timeout(Duration::from_millis(30)) {
+                            Ok(_) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                        continue;
+                    }
+                    if sink.is_null() {
+                        let mut route_buf = [0u8; 256];
+                        // SAFETY: Valid buffer passed to `zb_win_mic_sink_create`.
+                        sink = unsafe { create_fn(route_buf.as_mut_ptr(), route_buf.len() as u32) };
+                        if sink.is_null() {
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                        let raw_len = route_buf.iter().position(|&b| b == 0).unwrap_or(route_buf.len());
+                        let (rkind, rdev) =
+                            parse_route_tag(std::str::from_utf8(&route_buf[..raw_len]).unwrap_or(""));
+                        let status_json = format!(
+                            "{{\"audioSupported\":true,\"micActive\":true,\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                            rkind,
+                            rdev.replace('\\', "\\\\").replace('"', "\\\"")
+                        );
+                        let mut pkt = Vec::with_capacity(8 + status_json.len());
+                        pkt.extend_from_slice(&[AUDIO_FLAG_STATUS_JSON, 0, 48, 0, 0, 0, 0, 0]);
+                        pkt.extend_from_slice(status_json.as_bytes());
+                        let _ = status_tx.try_send(pkt);
+                    }
+                    match rx.recv_timeout(Duration::from_millis(30)) {
+                        Ok((channels, pcm)) => {
+                            if !pcm.is_empty() && !sink.is_null() {
+                                // SAFETY: `sink` is valid and `pcm` is a valid byte slice.
+                                let rc = unsafe {
+                                    write_fn(sink, channels, pcm.as_ptr(), pcm.len() as u32)
+                                };
+                                if rc < 0 {
+                                    // SAFETY: `sink` was returned by `create_fn` above and is non-null;
+                                    // destroy it once and clear the pointer to avoid double-free.
+                                    unsafe { destroy_fn(sink) };
+                                    sink = std::ptr::null_mut();
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if !sink.is_null() {
+                    // SAFETY: Destroy WASAPI mic sink before thread exit.
+                    unsafe { destroy_fn(sink) };
+                }
+            })
+            .ok()
     }
 
     type EncCreateExFn = unsafe extern "C" fn(u32, u32, u32, u32, i32) -> *mut c_void;
@@ -2779,6 +3184,31 @@ mod platform {
     pub fn clipboard_write(_kind: u8, _data: &[u8]) -> bool {
         false
     }
+
+    pub fn audio_supported() -> bool {
+        false
+    }
+
+    pub fn mic_route_info() -> (String, String) {
+        ("none".to_owned(), String::new())
+    }
+
+    pub fn try_spawn_audio_capture(
+        _stop: Arc<std::sync::atomic::AtomicBool>,
+        _enabled: Arc<std::sync::atomic::AtomicBool>,
+        _tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
+
+    pub fn try_spawn_mic_playback(
+        _stop: Arc<std::sync::atomic::AtomicBool>,
+        _enabled: Arc<std::sync::atomic::AtomicBool>,
+        _rx: std::sync::mpsc::Receiver<(u8, Vec<u8>)>,
+        _status_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2875,5 +3305,31 @@ mod file_transfer_tests {
         // Clipboard anti-loop FNV-1a distinguishes text vs PNG payloads
         assert_ne!(fnv1a_64_clip(CLIP_KIND_TEXT, b"hello"), fnv1a_64_clip(CLIP_KIND_PNG, b"hello"));
         assert_eq!(fnv1a_64_clip(CLIP_KIND_TEXT, b"abc"), fnv1a_64_clip(CLIP_KIND_TEXT, b"abc"));
+    }
+
+    #[test]
+    fn win_virtual_desk_abs_mapping_hits_exact_pixel_on_all_monitors_and_resolutions() {
+        // Primary single monitor (1920x1080, 2560x1440, 3840x2160)
+        for &(w, h) in &[(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            for px_expected in [0i32, 1, 2, 17, 500, (w as i32) / 2, w as i32 - 2, w as i32 - 1] {
+                let ax = ((px_expected as i64 * 65535 + (w as i64 - 1) / 2) / (w as i64 - 1)) as i32;
+                let (px, _py, abs_dx, _abs_dy) =
+                    map_win_abs_to_virtual_desk_pure(ax, 32768, 0, 0, w, h, 0, 0, w as i32, h as i32);
+                assert_eq!(px, px_expected);
+                // Verify BOTH Win32 floor(dx * vw / 65536) AND MulDiv(dx, vw, 65536) land on exact px!
+                let floor_landed = (abs_dx as i64 * w as i64) / 65536;
+                let round_landed = (abs_dx as i64 * w as i64 + 32768) / 65536;
+                assert_eq!(floor_landed, px as i64, "floor mismatch w={w} px={px} dx={abs_dx}");
+                assert_eq!(round_landed, px as i64, "round mismatch w={w} px={px} dx={abs_dx}");
+            }
+        }
+        // Multi-monitor & Super Screen with negative left monitor (-1920..4480 => vw=6400)
+        let (px, py, abs_dx, abs_dy) = map_win_abs_to_virtual_desk_pure(
+            65535, 65535, 1920, 0, 2560, 1440, -1920, 0, 6400, 1440,
+        );
+        assert_eq!((px, py), (1920 + 2559, 1439));
+        let landed_x = -1920 + (abs_dx as i64 * 6400) / 65536;
+        let landed_y = (abs_dy as i64 * 1440) / 65536;
+        assert_eq!((landed_x, landed_y), (1920 + 2559, 1439));
     }
 }

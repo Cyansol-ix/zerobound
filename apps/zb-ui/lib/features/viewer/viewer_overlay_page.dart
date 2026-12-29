@@ -138,7 +138,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   bool _toolbarExpanded = false;
   bool _displayMenuExpanded = false;
-  String? _activeControlSubmenu; // 'super' | 'display' | 'quality' | 'scale' | 'safety'
+  String? _activeControlSubmenu; // 'super' | 'display' | 'quality' | 'scale' | 'audio' | 'safety'
   int _selectedDisplayIndex = 0;
   String? _uacStatusNotice;
   Timer? _noticeTimer;
@@ -197,6 +197,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         _openWindowsNativeControlMenu();
       }
     };
+    widget.controller.onAudioNotice = (String msg) {
+      if (mounted) {
+        _showTransientNotice(msg);
+      }
+    };
 
     _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
@@ -220,6 +225,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       oldWidget.controller.onNativeVideoClicked = null;
       oldWidget.controller.onWinTopEdgeHover = null;
       oldWidget.controller.onWinCornerMenuRequested = null;
+      oldWidget.controller.onAudioNotice = null;
 
       _lastIsFullscreen = widget.controller.isFullscreen;
       _lastAutoHide = widget.controller.autoHideTopBar;
@@ -237,6 +243,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       widget.controller.onWinCornerMenuRequested = () {
         if (mounted && widget.controller.isWinNativeViewerActive) {
           _openWindowsNativeControlMenu();
+        }
+      };
+      widget.controller.onAudioNotice = (String msg) {
+        if (mounted) {
+          _showTransientNotice(msg);
         }
       };
       _syncNativeTopInset(force: true);
@@ -380,6 +391,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ctrl.pullRemoteSelectedFiles();
       case 404:
         ctrl.setViewOnlyMode(!ctrl.viewOnlyMode);
+      case 701:
+        ctrl.setRemoteAudioEnabled(!ctrl.remoteAudioEnabled);
+      case 702:
+        ctrl.setMicEnabled(!ctrl.micEnabled);
       case 600:
         unawaited(ctrl.disconnect().then((_) => widget.onDisconnected()));
       default:
@@ -393,6 +408,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     widget.controller.onNativeVideoClicked = null;
     widget.controller.onWinTopEdgeHover = null;
     widget.controller.onWinCornerMenuRequested = null;
+    widget.controller.onAudioNotice = null;
     widget.controller.setWinPopoverHole(open: false);
     _autoHideTimer?.cancel();
     _elapsedTimer?.cancel();
@@ -577,6 +593,9 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         // Cancel remote Explorer/Finder drag BEFORE releasing LMB so remote files are never moved.
         widget.controller.sendKey(0x29, true);
         widget.controller.sendKey(0x29, false);
+      } else {
+        final (nx, ny) = _toNormCoords(pos, viewport);
+        widget.controller.sendMouseAbs(nx, ny, immediate: true);
       }
       widget.controller.sendMouseButton(btn, false);
     }
@@ -1112,6 +1131,48 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             ),
           ),
           Tooltip(
+            message: ctrl.remoteAudioEnabled ? '关闭被控端声音' : '开启被控端声音',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => ctrl.setRemoteAudioEnabled(!ctrl.remoteAudioEnabled),
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(
+                  ctrl.remoteAudioEnabled
+                      ? Icons.volume_up_rounded
+                      : Icons.volume_off_rounded,
+                  size: 14,
+                  color: ctrl.remoteAudioEnabled
+                      ? const Color(0xFF1677FF)
+                      : const Color(0xFF94A3B8),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
+          Tooltip(
+            message: ctrl.viewOnlyMode
+                ? '纯观看模式下已禁用麦克风传音'
+                : (ctrl.micEnabled ? '关闭本机麦克风传音' : '开启本机麦克风传音'),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => ctrl.setMicEnabled(!ctrl.micEnabled),
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(
+                  ctrl.micEnabled ? Icons.mic_rounded : Icons.mic_off_rounded,
+                  size: 14,
+                  color: ctrl.viewOnlyMode
+                      ? const Color(0xFFCBD5E1)
+                      : (ctrl.micEnabled
+                          ? const Color(0xFFEF4444)
+                          : const Color(0xFF64748B)),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
+          Tooltip(
             message: ctrl.viewOnlyMode ? '退出纯观看模式（恢复操控）' : '开启纯观看模式（禁止误触）',
             child: InkWell(
               borderRadius: BorderRadius.circular(6),
@@ -1303,6 +1364,15 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 onTap: () => _setControlCenterState(expanded: true, submenu: 'scale'),
               ),
               _buildUuMenuRow(
+                icon: ctrl.remoteAudioEnabled
+                    ? Icons.volume_up_outlined
+                    : Icons.volume_off_outlined,
+                label: ctrl.micEnabled ? '声音与麦克风 (麦开)' : '声音与麦克风',
+                hasArrow: true,
+                active: _activeControlSubmenu == 'audio',
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'audio'),
+              ),
+              _buildUuMenuRow(
                 icon: Icons.keyboard_command_key_rounded,
                 label: '快捷操作',
                 hasArrow: true,
@@ -1470,6 +1540,33 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               label: '显示右下角性能浮窗',
               checked: ctrl.showStatsHud,
               onTap: () => ctrl.setShowStatsHud(!ctrl.showStatsHud),
+            ),
+          ] else if (submenu == 'audio') ...<Widget>[
+            _buildUuCheckRow(
+              label: '接收被控端声音',
+              checked: ctrl.remoteAudioEnabled,
+              onTap: () => ctrl.setRemoteAudioEnabled(!ctrl.remoteAudioEnabled),
+            ),
+            _buildUuCheckRow(
+              label: ctrl.viewOnlyMode
+                  ? '开启本机麦克风（纯观看已禁用）'
+                  : '开启本机麦克风传音',
+              checked: ctrl.micEnabled,
+              onTap: () => ctrl.setMicEnabled(!ctrl.micEnabled),
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: Text(
+                ctrl.micRouteKind == 'virtual' && ctrl.micDeviceName.isNotEmpty
+                    ? '远端麦克风通道：虚拟声卡 (${ctrl.micDeviceName})'
+                    : '远端直出扬声器传音；如需供远端微信/游戏识别为麦克风，可在远端安装免费 VB-Cable / BlackHole 虚拟声卡',
+                style: const TextStyle(
+                  fontSize: 11,
+                  height: 1.35,
+                  color: Color(0xFF475569),
+                ),
+              ),
             ),
           ] else if (submenu == 'safety') ...<Widget>[
             _buildUuMenuRow(

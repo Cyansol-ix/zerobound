@@ -135,6 +135,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     private var permChannel: FlutterMethodChannel?
     private var systemChannel: FlutterMethodChannel?
     private var viewOnlyMode: Bool = false
+    private var remoteAudioEnabled: Bool = true
+    private var micEnabled: Bool = false
     private var lastLeftMouseDownEvent: NSEvent?
 
     // Independent per-role window geometry persistence
@@ -468,6 +470,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         case "setViewOnly":
             let enabled = (args["enabled"] as? Bool) ?? false
             self.viewOnlyMode = enabled
+            if enabled && self.micEnabled {
+                self.micEnabled = false
+            }
             liveClient?.setViewOnly(enabled)
             result(nil)
 
@@ -488,6 +493,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let quality = Int32((args["quality"] as? Int) ?? 78)
             let fill = (args["fill"] as? Bool) ?? false
             let topInset = CGFloat((args["topInset"] as? Double) ?? 34.0)
+            let wantAudio = (args["remoteAudioEnabled"] as? Bool) ?? true
+            self.remoteAudioEnabled = wantAudio
+            self.micEnabled = false
 
             videoHostView.setTopInset(topInset)
             videoHostView.setFillViewport(fill)
@@ -511,6 +519,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                         self?.videoChannel?.invokeMethod("onFileTransferProgress", arguments: info)
                     }
                 },
+                onAudioStatus: { [weak self] info in
+                    DispatchQueue.main.async {
+                        if let denied = info["micPermissionDenied"] as? Bool, denied {
+                            self?.micEnabled = false
+                        }
+                        self?.videoChannel?.invokeMethod("onAudioStatus", arguments: info)
+                    }
+                },
                 onClosed: { [weak self] reason in
                     DispatchQueue.main.async {
                         self?.videoChannel?.invokeMethod("onDisconnected", arguments: ["reason": reason ?? ""])
@@ -519,6 +535,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             )
             self.liveClient = client
             client.setViewOnly(self.viewOnlyMode)
+            client.setInitialAudioConfig(remoteAudio: wantAudio)
             client.start(host: host, port: port, pin: pin, width: width, fps: fps, quality: quality) { ok, w, h, rttMs, errMsg in
                 DispatchQueue.main.async {
                     if ok {
@@ -531,6 +548,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                     }
                 }
             }
+
+        case "setAudioConfig":
+            let wantAudio = (args["remoteAudioEnabled"] as? Bool) ?? self.remoteAudioEnabled
+            let wantMic = ((args["micEnabled"] as? Bool) ?? self.micEnabled) && !self.viewOnlyMode
+            self.remoteAudioEnabled = wantAudio
+            self.micEnabled = wantMic
+            liveClient?.setAudioConfig(remoteAudio: wantAudio, mic: wantMic)
+            result(nil)
 
         case "sendInput":
             let kind = UInt8((args["kind"] as? Int) ?? 0)
@@ -781,12 +806,327 @@ private final class ZBVideoHostView: NSView {
     }
 }
 
+/// Low-latency 48kHz stereo CoreAudio playback engine for incoming Host System Audio (`0x07`).
+/// Uses `AVAudioSourceNode` + lock-protected ring buffer with <= 65ms catch-up and auto-recovers
+/// across headphone / Bluetooth / AirPods output changes.
+private final class ZBMacClientAudioPlayer {
+    private let ringLock = NSLock()
+    private var ring = [Int16](repeating: 0, count: 16384)
+    private var rPos = 0
+    private var wPos = 0
+    private var count = 0
+    private var muted = false
+    private let maxLatencySamples = 6240
+    private let trimTargetSamples = 1920
+
+    private let engineLock = NSLock()
+    private var engineStopped = false
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var configObserver: NSObjectProtocol?
+
+    init() {
+        startEngine()
+    }
+
+    private func startEngine() {
+        let eng = AVAudioEngine()
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return }
+        let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard let self = self, abl.count >= 2,
+                  let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                for buf in abl {
+                    if let d = buf.mData { memset(d, 0, Int(buf.mDataByteSize)) }
+                }
+                return noErr
+            }
+            let nFrames = Int(frameCount)
+            self.ringLock.lock()
+            let isMuted = self.muted
+            let availFrames = isMuted ? 0 : min(nFrames, self.count / 2)
+            let cap = self.ring.count
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<availFrames {
+                let sL = self.ring[self.rPos]
+                self.rPos = (self.rPos + 1) % cap
+                let sR = self.ring[self.rPos]
+                self.rPos = (self.rPos + 1) % cap
+                lPtr[i] = Float(sL) * scale
+                rPtr[i] = Float(sR) * scale
+            }
+            self.count -= availFrames * 2
+            self.ringLock.unlock()
+            if availFrames < nFrames {
+                for i in availFrames..<nFrames {
+                    lPtr[i] = 0
+                    rPtr[i] = 0
+                }
+            }
+            return noErr
+        }
+        eng.attach(node)
+        eng.connect(node, to: eng.mainMixerNode, format: fmt)
+        engineLock.lock()
+        guard !engineStopped else {
+            engineLock.unlock()
+            eng.stop()
+            return
+        }
+        do {
+            try eng.start()
+            self.engine = eng
+            self.sourceNode = node
+            self.configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: eng,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                self.engineLock.lock()
+                let e = self.engineStopped ? nil : self.engine
+                self.engineLock.unlock()
+                if let e = e, !e.isRunning {
+                    try? e.start()
+                }
+            }
+            engineLock.unlock()
+        } catch {
+            engineLock.unlock()
+            eng.stop()
+        }
+    }
+
+    func setMuted(_ m: Bool) {
+        ringLock.lock()
+        muted = m
+        if m {
+            rPos = 0
+            wPos = 0
+            count = 0
+        }
+        ringLock.unlock()
+    }
+
+    func pushPcm16(channels: Int, data: Data) {
+        let sampleCount = data.count / 2
+        guard sampleCount > 0 else { return }
+        ringLock.lock()
+        if muted {
+            ringLock.unlock()
+            return
+        }
+        let cap = ring.count
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            if channels == 1 {
+                for i in 0..<sampleCount {
+                    let s = Int16(littleEndian: ptr[i])
+                    if count + 2 > cap {
+                        rPos = (rPos + 2) % cap
+                        count -= 2
+                    }
+                    ring[wPos] = s
+                    wPos = (wPos + 1) % cap
+                    ring[wPos] = s
+                    wPos = (wPos + 1) % cap
+                    count += 2
+                }
+            } else {
+                let aligned = sampleCount & ~1
+                for i in 0..<aligned {
+                    if count >= cap {
+                        rPos = (rPos + 2) % cap
+                        count -= 2
+                    }
+                    ring[wPos] = Int16(littleEndian: ptr[i])
+                    wPos = (wPos + 1) % cap
+                    count += 1
+                }
+            }
+        }
+        if count > maxLatencySamples {
+            let drop = (count - trimTargetSamples) & ~1
+            rPos = (rPos + drop) % cap
+            count -= drop
+        }
+        ringLock.unlock()
+    }
+
+    func stop() {
+        engineLock.lock()
+        engineStopped = true
+        let obs = configObserver
+        configObserver = nil
+        let eng = engine
+        engine = nil
+        let node = sourceNode
+        sourceNode = nil
+        engineLock.unlock()
+        if let obs = obs {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        eng?.stop()
+        if let n = node {
+            eng?.detach(n)
+        }
+        ringLock.lock()
+        rPos = 0
+        wPos = 0
+        count = 0
+        ringLock.unlock()
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+/// On-demand macOS microphone capturer (`48kHz mono PCM16`, 10ms chunks with DTX silence gate).
+/// Strictly created ONLY when user explicitly enables the Mic button and immediately released
+/// when muted or disconnected (zero background mic indicator).
+private final class ZBMacClientMicCapturer {
+    private var engine: AVAudioEngine?
+    private var converter: AVAudioConverter?
+    private var targetFormat: AVAudioFormat?
+    private var accum = Data()
+    private var silentStreak = 31
+    private let onChunk: (Data) -> Void
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(onChunk: @escaping (Data) -> Void) {
+        self.onChunk = onChunk
+    }
+
+    func start() -> Bool {
+        lock.lock()
+        if stopped || engine != nil {
+            lock.unlock()
+            return engine != nil
+        }
+        let eng = AVAudioEngine()
+        let input = eng.inputNode
+        let hwFormat = input.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
+              let dstFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true),
+              let conv = AVAudioConverter(from: hwFormat, to: dstFmt) else {
+            lock.unlock()
+            return false
+        }
+        self.targetFormat = dstFmt
+        self.converter = conv
+        let tapFrames = AVAudioFrameCount(max(256, Int((hwFormat.sampleRate * 0.01).rounded())))
+        input.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buf, _ in
+            self?.processInputBuffer(buf)
+        }
+        do {
+            try eng.start()
+            self.engine = eng
+            lock.unlock()
+            return true
+        } catch {
+            input.removeTap(onBus: 0)
+            self.converter = nil
+            self.targetFormat = nil
+            lock.unlock()
+            return false
+        }
+    }
+
+    private func processInputBuffer(_ inBuf: AVAudioPCMBuffer) {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        guard let conv = converter, let dstFmt = targetFormat else {
+            lock.unlock()
+            return
+        }
+        let ratio = dstFmt.sampleRate / max(1.0, inBuf.format.sampleRate)
+        let outCap = AVAudioFrameCount(max(64, Int(ceil(Double(inBuf.frameLength) * ratio)) + 16))
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFmt, frameCapacity: outCap) else {
+            lock.unlock()
+            return
+        }
+        var consumed = false
+        var err: NSError?
+        let st = conv.convert(to: outBuf, error: &err) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return inBuf
+        }
+        guard (st == .haveData || st == .inputRanDry), err == nil,
+              outBuf.frameLength > 0,
+              let samples = outBuf.int16ChannelData?[0] else {
+            lock.unlock()
+            return
+        }
+        let byteLen = Int(outBuf.frameLength) * 2
+        accum.append(UnsafeBufferPointer(start: samples, count: Int(outBuf.frameLength)))
+        let frameBytes = 480 * 2 // 10ms @ 48kHz mono PCM16 = 960 bytes
+        var readyChunks: [Data] = []
+        while accum.count >= frameBytes {
+            let chunk = Data(accum.prefix(frameBytes))
+            accum.removeFirst(frameBytes)
+            var peak = 0
+            chunk.withUnsafeBytes { raw in
+                let s = raw.bindMemory(to: Int16.self)
+                for i in 0..<s.count {
+                    let v = abs(Int(Int16(littleEndian: s[i])))
+                    if v > peak { peak = v }
+                }
+            }
+            if peak < 24 {
+                silentStreak += 1
+            } else {
+                silentStreak = 0
+            }
+            if silentStreak <= 30 {
+                readyChunks.append(chunk)
+            }
+        }
+        _ = byteLen
+        lock.unlock()
+
+        for c in readyChunks {
+            onChunk(c)
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let eng = engine
+        engine = nil
+        converter = nil
+        targetFormat = nil
+        accum.removeAll(keepingCapacity: false)
+        lock.unlock()
+        if let e = eng {
+            e.inputNode.removeTap(onBus: 0)
+            e.stop()
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 /// Native TCP `ZBH2` H.264 + `ZBHI` JPEG client feeding `AVSampleBufferDisplayLayer` directly.
 private final class ZBMacLiveClient {
     private let displayLayer: AVSampleBufferDisplayLayer
     private let fallbackLayer: CALayer
     private let onMetrics: ([String: Any]) -> Void
     private let onFileTransfer: ([String: Any]) -> Void
+    private let onAudioStatus: ([String: Any]) -> Void
     private let onClosed: (String?) -> Void
 
     private let ioQueue = DispatchQueue(label: "com.zerobound.liveclient.io", qos: .userInteractive)
@@ -797,6 +1137,13 @@ private final class ZBMacLiveClient {
     private var fd: Int32 = -1
     private var stopped = false
     private var viewOnlyMode = false
+    private var remoteAudioEnabled = true
+    private var micEnabled = false
+    private var hostAudioCapable = false
+    private var connectedAt: CFAbsoluteTime = 0
+    private var micOutSeq: UInt32 = 0
+    private var audioPlayer: ZBMacClientAudioPlayer? = nil
+    private var micCapturer: ZBMacClientMicCapturer? = nil
     private var clipTimer: DispatchSourceTimer?
     private var clipLastChangeCount: Int = -1
     private var clipLastSyncedHash: UInt64 = 0
@@ -834,13 +1181,22 @@ private final class ZBMacLiveClient {
         fallbackLayer: CALayer,
         onMetrics: @escaping ([String: Any]) -> Void,
         onFileTransfer: @escaping ([String: Any]) -> Void,
+        onAudioStatus: @escaping ([String: Any]) -> Void,
         onClosed: @escaping (String?) -> Void
     ) {
         self.displayLayer = displayLayer
         self.fallbackLayer = fallbackLayer
         self.onMetrics = onMetrics
         self.onFileTransfer = onFileTransfer
+        self.onAudioStatus = onAudioStatus
         self.onClosed = onClosed
+    }
+
+    func setInitialAudioConfig(remoteAudio: Bool) {
+        stateLock.lock()
+        remoteAudioEnabled = remoteAudio
+        micEnabled = false
+        stateLock.unlock()
     }
 
     func start(
@@ -902,6 +1258,11 @@ private final class ZBMacLiveClient {
             self.sendInput(kind: 5, a: effectiveW, b: fps)
             self.sendInput(kind: 6, a: quality, b: 0)
             self.sendInput(kind: 7, a: 0, b: 0) // Request immediate IDR keyframe
+            self.stateLock.lock()
+            let wantAudio = self.remoteAudioEnabled
+            self.connectedAt = CFAbsoluteTimeGetCurrent()
+            self.stateLock.unlock()
+            self.sendInput(kind: 9, a: wantAudio ? 1 : 0, b: 0)
 
             completion(true, self.remoteW, self.remoteH, self.rttMs, nil)
             self.startClipboardMonitor()
@@ -912,7 +1273,173 @@ private final class ZBMacLiveClient {
     func setViewOnly(_ enabled: Bool) {
         stateLock.lock()
         viewOnlyMode = enabled
+        let hadMic = micEnabled
+        if enabled && hadMic {
+            micEnabled = false
+        }
+        let wantAudio = remoteAudioEnabled
+        let oldMic = (enabled && hadMic) ? micCapturer : nil
+        if enabled && hadMic {
+            micCapturer = nil
+        }
         stateLock.unlock()
+        oldMic?.stop()
+        if enabled && hadMic {
+            sendInput(kind: 9, a: wantAudio ? 1 : 0, b: 0)
+        }
+    }
+
+    func setAudioConfig(remoteAudio: Bool, mic: Bool) {
+        stateLock.lock()
+        var effMic = mic && !viewOnlyMode && !stopped
+        let legacyHostRejected = effMic && !hostAudioCapable && connectedAt > 0 &&
+            (CFAbsoluteTimeGetCurrent() - connectedAt) > 1.5
+        if legacyHostRejected {
+            effMic = false
+        }
+        remoteAudioEnabled = remoteAudio
+        let playerToStop: ZBMacClientAudioPlayer? = remoteAudio ? nil : audioPlayer
+        if !remoteAudio {
+            audioPlayer = nil
+        }
+        let playerToUnmute: ZBMacClientAudioPlayer? = remoteAudio ? audioPlayer : nil
+        if !effMic {
+            micEnabled = false
+            let oldMic = micCapturer
+            micCapturer = nil
+            stateLock.unlock()
+            playerToStop?.stop()
+            playerToUnmute?.setMuted(false)
+            oldMic?.stop()
+            sendInput(kind: 9, a: remoteAudio ? 1 : 0, b: 0)
+            if legacyHostRejected {
+                onAudioStatus(["micPermissionDenied": true, "error": "被控端版本较旧，不支持麦克风传音，请先更新远端 ZeroBound"])
+            }
+            return
+        }
+        let alreadyCapturing = (micCapturer != nil)
+        micEnabled = true
+        stateLock.unlock()
+        playerToStop?.stop()
+        playerToUnmute?.setMuted(false)
+
+        if alreadyCapturing {
+            sendInput(kind: 9, a: remoteAudio ? 1 : 0, b: 1)
+            return
+        }
+
+        let startMicNow = { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            guard !self.stopped && self.micEnabled && !self.viewOnlyMode && self.micCapturer == nil else {
+                self.stateLock.unlock()
+                return
+            }
+            let capturer = ZBMacClientMicCapturer { [weak self] chunk in
+                self?.sendMicChunk(chunk)
+            }
+            self.micCapturer = capturer
+            let wantAudioNow = self.remoteAudioEnabled
+            self.stateLock.unlock()
+            if capturer.start() {
+                self.sendInput(kind: 9, a: wantAudioNow ? 1 : 0, b: 1)
+            } else {
+                capturer.stop()
+                self.stateLock.lock()
+                let wasActive = (self.micCapturer === capturer)
+                if wasActive {
+                    self.micCapturer = nil
+                    self.micEnabled = false
+                }
+                self.stateLock.unlock()
+                if wasActive {
+                    self.onAudioStatus(["micPermissionDenied": true, "error": "无法打开本机麦克风，请检查音频输入设备与权限"])
+                }
+            }
+        }
+
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startMicNow()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                guard let self = self else { return }
+                if granted {
+                    startMicNow()
+                } else {
+                    self.stateLock.lock()
+                    self.micEnabled = false
+                    let wantAudioNow = self.remoteAudioEnabled
+                    self.stateLock.unlock()
+                    self.sendInput(kind: 9, a: wantAudioNow ? 1 : 0, b: 0)
+                    self.onAudioStatus(["micPermissionDenied": true, "error": "未授予麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 ZeroBound"])
+                }
+            }
+        default:
+            stateLock.lock()
+            micEnabled = false
+            stateLock.unlock()
+            sendInput(kind: 9, a: remoteAudio ? 1 : 0, b: 0)
+            onAudioStatus(["micPermissionDenied": true, "error": "未授予麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 ZeroBound"])
+        }
+    }
+
+    private func sendMicChunk(_ pcm: Data) {
+        guard !pcm.isEmpty && pcm.count <= 16_384 else { return }
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let s = self.fd
+            let active = !self.stopped && self.micEnabled && !self.viewOnlyMode && self.hostAudioCapable
+            self.micOutSeq &+= 1
+            let seq = self.micOutSeq
+            self.stateLock.unlock()
+            guard s >= 0 && active else { return }
+
+            var seqLe = seq.littleEndian
+            var lenLe = UInt32(pcm.count).littleEndian
+            var hdr = [UInt8](repeating: 0, count: 10)
+            hdr[0] = 0x08
+            hdr[1] = 0x11 // mono (1 << 4) | PCM16 (1)
+            withUnsafeBytes(of: &seqLe) { hdr.replaceSubrange(2..<6, with: $0) }
+            withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(6..<10, with: $0) }
+            guard self.writeAllDirect(sock: s, ptr: &hdr, count: 10) else { return }
+            _ = pcm.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return self.writeAllDirect(sock: s, ptr: base, count: pcm.count)
+            }
+        }
+    }
+
+    private func handleIncomingAudioDownFrame(_ data: Data) {
+        guard data.count >= 8 else { return }
+        let flagsCodec = data[0]
+        if flagsCodec == 0x80 {
+            stateLock.lock()
+            hostAudioCapable = true
+            stateLock.unlock()
+            let jsonData = data.subdata(in: 8..<data.count)
+            if let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                onAudioStatus(obj)
+            }
+            return
+        }
+        guard flagsCodec == 0x01 else { return }
+        let ch = max(1, min(2, Int(data[1])))
+        let pcm = data.subdata(in: 8..<data.count)
+        guard pcm.count >= 2 else { return }
+        stateLock.lock()
+        hostAudioCapable = true
+        let enabled = remoteAudioEnabled && !stopped
+        var player = audioPlayer
+        if enabled && player == nil {
+            player = ZBMacClientAudioPlayer()
+            audioPlayer = player
+        }
+        stateLock.unlock()
+        if enabled {
+            player?.pushPcm16(channels: ch, data: pcm)
+        }
     }
 
     private static func clipHash(kind: UInt8, data: Data) -> UInt64 {
@@ -1838,6 +2365,11 @@ private final class ZBMacLiveClient {
             }
             guard readExact(sock: sock, &payloadBuf, count: frameLen) else { break }
 
+            if ftype == 0x07 {
+                handleIncomingAudioDownFrame(Data(bytes: payloadBuf, count: frameLen))
+                continue
+            }
+
             if ftype == 0x04 {
                 let rawPayload = Data(bytes: payloadBuf, count: frameLen)
                 if frameLen > 0 && payloadBuf[0] == 0x7B {
@@ -2150,8 +2682,15 @@ private final class ZBMacLiveClient {
         clipTimer = nil
         let dlToClean = activeDownload
         activeDownload = nil
+        let oldMic = micCapturer
+        micCapturer = nil
+        let oldPlayer = audioPlayer
+        audioPlayer = nil
+        micEnabled = false
         stateLock.unlock()
         timerToStop?.cancel()
+        oldMic?.stop()
+        oldPlayer?.stop()
         if let cur = dlToClean {
             try? cur.handle?.close()
             try? FileManager.default.removeItem(at: cur.tmpURL)

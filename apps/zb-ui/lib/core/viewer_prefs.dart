@@ -20,6 +20,7 @@ class ViewerPrefs {
     this.autoStart = false,
     this.preventSleep = true,
     this.closeToTray = true,
+    this.remoteAudioEnabled = true,
   });
 
   final bool followHostResolution;
@@ -34,6 +35,7 @@ class ViewerPrefs {
   final bool autoStart;
   final bool preventSleep;
   final bool closeToTray;
+  final bool remoteAudioEnabled;
 
   ViewerPrefs copyWith({
     bool? followHostResolution,
@@ -48,6 +50,7 @@ class ViewerPrefs {
     bool? autoStart,
     bool? preventSleep,
     bool? closeToTray,
+    bool? remoteAudioEnabled,
   }) {
     return ViewerPrefs(
       followHostResolution: followHostResolution ?? this.followHostResolution,
@@ -62,6 +65,7 @@ class ViewerPrefs {
       autoStart: autoStart ?? this.autoStart,
       preventSleep: preventSleep ?? this.preventSleep,
       closeToTray: closeToTray ?? this.closeToTray,
+      remoteAudioEnabled: remoteAudioEnabled ?? this.remoteAudioEnabled,
     );
   }
 
@@ -78,6 +82,7 @@ class ViewerPrefs {
         'autoStart': autoStart,
         'preventSleep': preventSleep,
         'closeToTray': closeToTray,
+        'remoteAudioEnabled': remoteAudioEnabled,
       };
 
   static ViewerPrefs fromJson(Map<String, Object?> json) {
@@ -98,6 +103,7 @@ class ViewerPrefs {
       autoStart: (json['autoStart'] as bool?) ?? false,
       preventSleep: (json['preventSleep'] as bool?) ?? true,
       closeToTray: (json['closeToTray'] as bool?) ?? true,
+      remoteAudioEnabled: (json['remoteAudioEnabled'] as bool?) ?? true,
     );
   }
 

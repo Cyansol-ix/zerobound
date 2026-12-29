@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>ZeroBound reads the open Finder folder path and selected items to support bidirectional cross-device file and folder drag-and-drop.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ZeroBound captures your microphone only when you enable microphone transmission during an active remote desktop session.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ZeroBound discovers remote desktop hosts on your local network via mDNS and UDP 47988.</string>
 	<key>NSBonjourServices</key>
