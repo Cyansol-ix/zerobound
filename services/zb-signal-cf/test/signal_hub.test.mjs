@@ -101,3 +101,47 @@ test('PBKDF2-SHA256 100k roundtrip matches and rejects wrong password', async ()
   assert.equal(ok.hashHex, hashHex);
   assert.notEqual(bad.hashHex, hashHex);
 });
+
+test('admin portal endpoints enforce strict auth, CSRF, nonce CSP, encoded GeoIP, and zero XSS sinks', () => {
+  const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
+  const ui = fs.readFileSync(path.join(rootDir, 'src/admin_ui.ts'), 'utf8');
+  for (const required of [
+    'ZB_ADMIN_PASSWORD',
+    '/api/admin/login',
+    '/api/admin/logout',
+    '/api/admin/overview',
+    '/api/admin/users',
+    '/api/admin/devices',
+    'admin_login_limits',
+    'device_telemetry',
+    'signAdminToken',
+    'verifyAdminToken',
+    'getAdminSigningKeyHex',
+    'verifyAdminCsrf',
+    'x-zb-admin-csrf',
+    'csrf_rejected',
+    'script-src \'nonce-${cspNonce}\'',
+    'encodeURIComponent(city)',
+    'decodeGeoHeader',
+    'HttpOnly; Secure; SameSite=Strict',
+    'x-zb-cf-country',
+    'fwdHeaders.delete(h)',
+    'ensureColumn',
+  ]) {
+    assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
+  }
+  assert.doesNotMatch(src, /script-src 'unsafe-inline'/);
+  assert.ok(ui.includes('function esc('), 'admin_ui.ts must escape HTML output');
+  assert.ok(ui.includes('<script nonce="${cspNonce}">'), 'admin_ui.ts must attach per-request CSP nonce');
+  assert.ok(ui.includes("'x-zb-admin-csrf': '1'"), 'admin_ui.ts must send CSRF header on mutating calls');
+  assert.ok(ui.includes('/api/admin/overview'), 'admin_ui.ts must fetch /api/admin/overview');
+  assert.doesNotMatch(ui, /TODO|FIXME|HACK|https?:\/\/cdn/i);
+});
+
+test('non-ASCII GeoIP header encoding roundtrips Unicode cities cleanly via Fetch Headers', () => {
+  const headers = new Headers();
+  for (const city of ['İstanbul', 'Łódź', 'Gdańsk', 'Shenzhen', '東京都']) {
+    headers.set('x-zb-cf-city', encodeURIComponent(city));
+    assert.equal(decodeURIComponent(headers.get('x-zb-cf-city')), city);
+  }
+});

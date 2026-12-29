@@ -11,12 +11,23 @@
  *   strictly handles lightweight signaling, real-time presence, and P2P punch coordination.
  */
 
+import { renderAdminHtml } from './admin_ui';
+
 export interface Env {
   SIGNAL_HUB: DurableObjectNamespace;
   ZB_AUTH_SECRET?: string;
   STUN_SERVERS?: string;
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
+  ZB_ADMIN_PASSWORD?: string;
+}
+
+export interface GeoInfo {
+  country: string;
+  region: string;
+  city: string;
+  isp: string;
+  colo: string;
 }
 
 export interface NetCandidateWire {
@@ -40,6 +51,8 @@ export interface DeviceSessionMeta {
   candidates: NetCandidateWire[];
   allowUnattended: boolean;
   lastHeartbeatMs: number;
+  geo?: GeoInfo;
+  lastTelemetrySyncMs?: number;
 }
 
 interface PendingPunch {
@@ -74,6 +87,11 @@ const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 const OTP_MAX_WRONG_ATTEMPTS = 5;
 const OTP_IP_RATE_LIMIT_MAX = 10; // per hour per IP
 const DEFAULT_EMAIL_FROM = 'ZeroBound <noreply@168211.xyz>';
+const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const ADMIN_LOGIN_MAX_FAILS = 8;
+const ADMIN_COOKIE_NAME = 'zb_admin_session';
+const TELEMETRY_HEARTBEAT_SYNC_MS = 5 * 60 * 1000; // throttle SQLite writes to <=1 per 5m per device
 
 const RESERVED_ACCOUNT_NAMES = new Set([
   'admin',
@@ -439,6 +457,109 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function adminJsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      ...(extraHeaders ?? {}),
+    },
+  });
+}
+
+function sanitizeGeoText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\0\t]/g, ' ').trim().slice(0, 64);
+}
+
+function decodeGeoHeader(raw: string | null): string {
+  if (!raw) return '';
+  try {
+    return sanitizeGeoText(decodeURIComponent(raw));
+  } catch {
+    return sanitizeGeoText(raw);
+  }
+}
+
+function extractGeoFromRequestHeaders(request: Request): GeoInfo {
+  return {
+    country: decodeGeoHeader(request.headers.get('x-zb-cf-country')),
+    region: decodeGeoHeader(request.headers.get('x-zb-cf-region')),
+    city: decodeGeoHeader(request.headers.get('x-zb-cf-city')),
+    isp: decodeGeoHeader(request.headers.get('x-zb-cf-isp')),
+    colo: decodeGeoHeader(request.headers.get('x-zb-cf-colo')),
+  };
+}
+
+function verifyAdminCsrf(request: Request): boolean {
+  if (request.headers.get('x-zb-admin-csrf') !== '1') return false;
+  const reqOrigin = new URL(request.url).origin;
+  const origin = request.headers.get('origin');
+  if (origin && origin !== reqOrigin) return false;
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+  return true;
+}
+
+function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) return part.slice(idx + 1).trim();
+  }
+  return null;
+}
+
+export async function signAdminToken(expMs: number, secretHex: string): Promise<string> {
+  const payloadB64 = base64UrlEncode(new TextEncoder().encode(JSON.stringify({ role: 'admin', exp: expMs })));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    hexToBytes(secretHex),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`admin:${payloadB64}`));
+  return `${payloadB64}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+export async function verifyAdminToken(
+  token: string,
+  secretHex: string,
+  nowMs: number = Date.now(),
+): Promise<boolean> {
+  const dot = token.indexOf('.');
+  if (dot <= 0 || dot >= token.length - 1) return false;
+  const payloadB64 = token.slice(0, dot);
+  const sigB64 = token.slice(dot + 1);
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      hexToBytes(secretHex),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const expectedSig = new Uint8Array(
+      await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`admin:${payloadB64}`)),
+    );
+    const actualSig = base64UrlDecode(sigB64);
+    if (!constantTimeEqual(expectedSig, actualSig)) return false;
+    const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64))) as {
+      role?: string;
+      exp?: number;
+    };
+    return claims.role === 'admin' && typeof claims.exp === 'number' && claims.exp > nowMs;
+  } catch {
+    return false;
+  }
+}
+
 function randomHex(byteLen: number): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(byteLen)));
 }
@@ -470,10 +591,28 @@ export function isValidSixDigitOtp(raw: unknown): raw is string {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
     if (request.method === 'OPTIONS') {
+      if (url.pathname.startsWith('/api/admin/')) {
+        return new Response(null, { status: 403 });
+      }
       return jsonResponse({ ok: true }, 204);
     }
-    const url = new URL(request.url);
+    if ((url.pathname === '/admin' || url.pathname === '/admin/') && request.method === 'GET') {
+      const cspNonce = randomHex(16);
+      return new Response(renderAdminHtml(cspNonce), {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-frame-options': 'DENY',
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
+          'content-security-policy':
+            `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${cspNonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+        },
+      });
+    }
     if (url.pathname === '/api/health' || url.pathname === '/') {
       const stuns = (
         env.STUN_SERVERS ??
@@ -489,15 +628,43 @@ export default {
         r2: false,
         relayEnabled: false,
         emailVerificationEnabled: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim().length > 0),
+        adminEnabled: Boolean(env.ZB_ADMIN_PASSWORD && env.ZB_ADMIN_PASSWORD.trim().length > 0),
         stunServers: stuns,
         serverUnixMs: Date.now(),
       });
     }
+    // Forward trusted Cloudflare edge GeoIP metadata via stripped internal headers so DO
+    // receives accurate, unspoofable country/region/city/ISP even across WebSocket upgrades.
+    const cf = (request as Request & { cf?: Record<string, unknown> }).cf;
+    const fwdHeaders = new Headers(request.headers);
+    for (const h of [
+      'x-zb-cf-country',
+      'x-zb-cf-region',
+      'x-zb-cf-city',
+      'x-zb-cf-isp',
+      'x-zb-cf-colo',
+    ]) {
+      fwdHeaders.delete(h);
+    }
+    if (cf) {
+      const country = sanitizeGeoText(cf.country);
+      const region = sanitizeGeoText(cf.region);
+      const city = sanitizeGeoText(cf.city);
+      const isp = sanitizeGeoText(cf.asOrganization);
+      const colo = sanitizeGeoText(cf.colo);
+      if (country) fwdHeaders.set('x-zb-cf-country', encodeURIComponent(country));
+      if (region) fwdHeaders.set('x-zb-cf-region', encodeURIComponent(region));
+      if (city) fwdHeaders.set('x-zb-cf-city', encodeURIComponent(city));
+      if (isp) fwdHeaders.set('x-zb-cf-isp', encodeURIComponent(isp));
+      if (colo) fwdHeaders.set('x-zb-cf-colo', encodeURIComponent(colo));
+    }
+    const forwardedReq = new Request(request, { headers: fwdHeaders });
+
     // Single global Durable Object hub keeps same-account device presence & cross-account
     // 9-digit device code routing atomic without KV/R2/D1.
     const hubId = env.SIGNAL_HUB.idFromName('global-hub-v1');
     const stub = env.SIGNAL_HUB.get(hubId);
-    return stub.fetch(request);
+    return stub.fetch(forwardedReq);
   },
 };
 
@@ -571,7 +738,49 @@ export class SignalHub implements DurableObject {
         window_start_ms INTEGER NOT NULL,
         send_count INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS device_telemetry (
+        device_id TEXT PRIMARY KEY,
+        device_code_9 INTEGER NOT NULL,
+        hostname TEXT NOT NULL,
+        os_tag TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT '',
+        account_username TEXT NOT NULL DEFAULT '',
+        nat_type TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        region TEXT NOT NULL DEFAULT '',
+        city TEXT NOT NULL DEFAULT '',
+        isp TEXT NOT NULL DEFAULT '',
+        first_seen_ms INTEGER NOT NULL,
+        last_seen_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS admin_login_limits (
+        ip_hash TEXT PRIMARY KEY,
+        window_start_ms INTEGER NOT NULL,
+        fail_count INTEGER NOT NULL
+      );
     `);
+
+    // Non-destructive backward-compatible column upgrades on existing live DO tables
+    this.ensureColumn('accounts', 'last_login_ms', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('accounts', 'country', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('accounts', 'region', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('accounts', 'city', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('accounts', 'isp', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('account_devices', 'nat_type', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('account_devices', 'country', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('account_devices', 'region', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('account_devices', 'city', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('account_devices', 'isp', "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private ensureColumn(table: string, colName: string, colDef: string): void {
+    const cols = this.sql
+      .exec<{ name: string }>(`PRAGMA table_info(${table})`)
+      .toArray()
+      .map((r) => r.name);
+    if (!cols.includes(colName)) {
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${colName} ${colDef}`);
+    }
   }
 
   private getAuthSecretHex(): string {
@@ -632,6 +841,21 @@ export class SignalHub implements DurableObject {
     }
     if (url.pathname === '/api/account/devices' && request.method === 'DELETE') {
       return this.handleUnbindDevice(request);
+    }
+    if (url.pathname === '/api/admin/login' && request.method === 'POST') {
+      return this.handleAdminLogin(request);
+    }
+    if (url.pathname === '/api/admin/logout' && request.method === 'POST') {
+      return this.handleAdminLogout(request);
+    }
+    if (url.pathname === '/api/admin/overview' && request.method === 'GET') {
+      return this.handleAdminOverview(request);
+    }
+    if (url.pathname === '/api/admin/users' && request.method === 'DELETE') {
+      return this.handleAdminDeleteUser(request);
+    }
+    if (url.pathname === '/api/admin/devices' && request.method === 'DELETE') {
+      return this.handleAdminDeleteDevice(request);
     }
     if (url.pathname === '/ws') {
       return this.handleSignalWebSocket(request);
@@ -952,14 +1176,21 @@ export class SignalHub implements DurableObject {
     const accountId = `acc_${randomHex(12)}`;
     const { saltHex, hashHex } = await hashPasswordPbkdf2(password);
     const createdAtMs = Date.now();
+    const geo = extractGeoFromRequestHeaders(request);
     try {
       this.sql.exec(
-        `INSERT INTO accounts (account_id, username, password_salt, password_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO accounts (account_id, username, password_salt, password_hash, created_at_ms, last_login_ms, country, region, city, isp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         accountId,
         username,
         saltHex,
         hashHex,
         createdAtMs,
+        createdAtMs,
+        geo.country,
+        geo.region,
+        geo.city,
+        geo.isp,
       );
     } catch {
       return jsonResponse({ ok: false, error: 'account_exists', message: '该邮箱已注册，请直接登录' }, 409);
@@ -1022,6 +1253,26 @@ export class SignalHub implements DurableObject {
       return jsonResponse({ ok: false, error: 'invalid_credentials', message: '账号不存在或密码错误' }, 401);
     }
     const nowMs = Date.now();
+    const geo = extractGeoFromRequestHeaders(request);
+    this.sql.exec(
+      `UPDATE accounts SET
+         last_login_ms = ?,
+         country = CASE WHEN ? != '' THEN ? ELSE country END,
+         region = CASE WHEN ? != '' THEN ? ELSE region END,
+         city = CASE WHEN ? != '' THEN ? ELSE city END,
+         isp = CASE WHEN ? != '' THEN ? ELSE isp END
+       WHERE account_id = ?`,
+      nowMs,
+      geo.country,
+      geo.country,
+      geo.region,
+      geo.region,
+      geo.city,
+      geo.city,
+      geo.isp,
+      geo.isp,
+      row.account_id,
+    );
     const token = await signAuthToken(
       { sub: row.account_id, usr: username, exp: nowMs + TOKEN_TTL_MS },
       this.getAuthSecretHex(),
@@ -1066,15 +1317,463 @@ export class SignalHub implements DurableObject {
     return jsonResponse({ ok: true });
   }
 
+  // ---- Admin Management Portal APIs (Constant-Time Auth + HttpOnly Cookie + CSRF) ----
+
+  private async getAdminSigningKeyHex(adminPass: string): Promise<string> {
+    // Bind admin session signatures to current ZB_ADMIN_PASSWORD so rotating the password
+    // immediately invalidates all previously issued admin cookies.
+    return hmacHex(this.getAuthSecretHex(), `admin-key:${adminPass}`);
+  }
+
+  private async isAdminAuthenticated(request: Request): Promise<boolean> {
+    const adminPass = this.env.ZB_ADMIN_PASSWORD?.trim() ?? '';
+    if (!adminPass) return false;
+    const cookieToken = parseCookieValue(request.headers.get('cookie'), ADMIN_COOKIE_NAME);
+    // Strictly read Authorization header only (NEVER accept admin tokens in URL query strings).
+    const authHeader = request.headers.get('authorization');
+    const bearerToken =
+      authHeader && authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : null;
+    const candidate = cookieToken || bearerToken;
+    if (!candidate) return false;
+    const adminKeyHex = await this.getAdminSigningKeyHex(adminPass);
+    return verifyAdminToken(candidate, adminKeyHex);
+  }
+
+  private async handleAdminLogin(request: Request): Promise<Response> {
+    const adminPass = this.env.ZB_ADMIN_PASSWORD?.trim() ?? '';
+    if (!adminPass) {
+      return adminJsonResponse(
+        {
+          ok: false,
+          error: 'admin_unconfigured',
+          message: '后台管理员密码尚未配置，请先在 Cloudflare Worker 设置 ZB_ADMIN_PASSWORD 密钥',
+        },
+        503,
+      );
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return adminJsonResponse({ ok: false, error: 'invalid_json' }, 400);
+    }
+    const submitted = typeof body.password === 'string' ? body.password : '';
+    if (submitted.length === 0 || submitted.length > 256) {
+      return adminJsonResponse({ ok: false, error: 'invalid_admin_password', message: '请输入管理员密码' }, 400);
+    }
+
+    const clientIp =
+      request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'unknown';
+    const secret = this.getAuthSecretHex();
+    const ipHash = await hmacHex(secret, `admin-ip:${clientIp}`);
+    const expectedHash = await hmacHex(secret, `admin-pw:${adminPass}`);
+    const actualHash = await hmacHex(secret, `admin-pw:${submitted}`);
+
+    // Synchronous critical section (zero awaits): verify rate limit + constant-time password match
+    const nowMs = Date.now();
+    const rl = this.sql
+      .exec<{ window_start_ms: number; fail_count: number }>(
+        `SELECT window_start_ms, fail_count FROM admin_login_limits WHERE ip_hash = ? LIMIT 1`,
+        ipHash,
+      )
+      .toArray()[0];
+    if (rl && nowMs - rl.window_start_ms < ADMIN_LOGIN_WINDOW_MS && rl.fail_count >= ADMIN_LOGIN_MAX_FAILS) {
+      return adminJsonResponse(
+        { ok: false, error: 'rate_limited', message: '密码错误次数过多，请 15 分钟后再试' },
+        429,
+      );
+    }
+
+    if (!constantTimeEqual(hexToBytes(expectedHash), hexToBytes(actualHash))) {
+      this.sql.exec(
+        `INSERT INTO admin_login_limits (ip_hash, window_start_ms, fail_count) VALUES (?, ?, 1)
+         ON CONFLICT(ip_hash) DO UPDATE SET
+           fail_count = CASE WHEN ? - window_start_ms < ? THEN fail_count + 1 ELSE 1 END,
+           window_start_ms = CASE WHEN ? - window_start_ms < ? THEN window_start_ms ELSE ? END`,
+        ipHash,
+        nowMs,
+        nowMs,
+        ADMIN_LOGIN_WINDOW_MS,
+        nowMs,
+        ADMIN_LOGIN_WINDOW_MS,
+        nowMs,
+      );
+      return adminJsonResponse({ ok: false, error: 'invalid_admin_password', message: '管理员密码错误' }, 401);
+    }
+
+    this.sql.exec(`DELETE FROM admin_login_limits WHERE ip_hash = ?`, ipHash);
+    this.sql.exec(`DELETE FROM admin_login_limits WHERE window_start_ms < ?`, nowMs - ADMIN_LOGIN_WINDOW_MS * 2);
+
+    const expMs = nowMs + ADMIN_TOKEN_TTL_MS;
+    const adminKeyHex = await this.getAdminSigningKeyHex(adminPass);
+    const token = await signAdminToken(expMs, adminKeyHex);
+    const cookie = `${ADMIN_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${Math.trunc(ADMIN_TOKEN_TTL_MS / 1000)}`;
+    return adminJsonResponse({ ok: true, expiresAtMs: expMs }, 200, { 'set-cookie': cookie });
+  }
+
+  private handleAdminLogout(request: Request): Response {
+    if (!verifyAdminCsrf(request)) {
+      return adminJsonResponse({ ok: false, error: 'csrf_rejected', message: '非法跨站请求' }, 403);
+    }
+    return adminJsonResponse({ ok: true }, 200, {
+      'set-cookie': `${ADMIN_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`,
+    });
+  }
+
+  private async handleAdminOverview(request: Request): Promise<Response> {
+    const adminPass = this.env.ZB_ADMIN_PASSWORD?.trim() ?? '';
+    if (!adminPass) {
+      return adminJsonResponse(
+        { ok: false, error: 'admin_unconfigured', message: '后台管理员密码尚未配置' },
+        503,
+      );
+    }
+    if (!(await this.isAdminAuthenticated(request))) {
+      return adminJsonResponse({ ok: false, error: 'unauthorized', message: '未登录或会话已过期' }, 401);
+    }
+
+    const nowMs = Date.now();
+    const onlineSockets = this.getOnlineDeviceSockets();
+    const liveByDeviceId = new Map<string, DeviceSessionMeta>();
+    for (const { meta } of onlineSockets) {
+      liveByDeviceId.set(meta.deviceId, meta);
+    }
+
+    const accountRows = this.sql
+      .exec<{
+        account_id: string;
+        username: string;
+        created_at_ms: number;
+        last_login_ms: number;
+        country: string;
+        region: string;
+        city: string;
+        isp: string;
+      }>(
+        `SELECT account_id, username, created_at_ms, last_login_ms, country, region, city, isp
+         FROM accounts ORDER BY created_at_ms DESC LIMIT 500`,
+      )
+      .toArray();
+
+    const totalUsersRow = this.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM accounts`)
+      .toArray()[0];
+    const new24hRow = this.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM accounts WHERE created_at_ms >= ?`, nowMs - 24 * 3600 * 1000)
+      .toArray()[0];
+    const new7dRow = this.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM accounts WHERE created_at_ms >= ?`, nowMs - 7 * 24 * 3600 * 1000)
+      .toArray()[0];
+
+    const acctDevRows = this.sql
+      .exec<{
+        account_id: string;
+        device_id: string;
+        device_code_9: number;
+        hostname: string;
+        os_tag: string;
+        lan_ips_json: string;
+        last_seen_ms: number;
+        nat_type: string;
+        country: string;
+        region: string;
+        city: string;
+        isp: string;
+      }>(
+        `SELECT account_id, device_id, device_code_9, hostname, os_tag, lan_ips_json, last_seen_ms,
+                nat_type, country, region, city, isp
+         FROM account_devices ORDER BY last_seen_ms DESC LIMIT 1000`,
+      )
+      .toArray();
+
+    const telemetryRows = this.sql
+      .exec<{
+        device_id: string;
+        device_code_9: number;
+        hostname: string;
+        os_tag: string;
+        account_id: string;
+        account_username: string;
+        nat_type: string;
+        country: string;
+        region: string;
+        city: string;
+        isp: string;
+        first_seen_ms: number;
+        last_seen_ms: number;
+      }>(
+        `SELECT device_id, device_code_9, hostname, os_tag, account_id, account_username,
+                nat_type, country, region, city, isp, first_seen_ms, last_seen_ms
+         FROM device_telemetry ORDER BY last_seen_ms DESC LIMIT 1000`,
+      )
+      .toArray();
+
+    interface AdminDeviceView {
+      deviceId: string;
+      deviceCode9: number;
+      hostname: string;
+      osTag: string;
+      accountId: string;
+      accountUsername: string;
+      natType: string;
+      country: string;
+      region: string;
+      city: string;
+      isp: string;
+      online: boolean;
+      lastSeenMs: number;
+    }
+
+    const usernameByAccountId = new Map<string, string>();
+    for (const a of accountRows) usernameByAccountId.set(a.account_id, a.username);
+
+    const allDevicesMap = new Map<string, AdminDeviceView>();
+    for (const t of telemetryRows) {
+      allDevicesMap.set(t.device_id, {
+        deviceId: t.device_id,
+        deviceCode9: t.device_code_9,
+        hostname: t.hostname,
+        osTag: t.os_tag,
+        accountId: t.account_id,
+        accountUsername: t.account_username || usernameByAccountId.get(t.account_id) || '',
+        natType: t.nat_type || 'unknown',
+        country: t.country,
+        region: t.region,
+        city: t.city,
+        isp: t.isp,
+        online: false,
+        lastSeenMs: t.last_seen_ms,
+      });
+    }
+
+    const devicesByAccount = new Map<string, AdminDeviceView[]>();
+    for (const d of acctDevRows) {
+      const live = liveByDeviceId.get(d.device_id);
+      const existing = allDevicesMap.get(d.device_id);
+      const view: AdminDeviceView = {
+        deviceId: d.device_id,
+        deviceCode9: live?.deviceCode9 ?? d.device_code_9,
+        hostname: live?.hostname ?? d.hostname,
+        osTag: live?.osTag ?? d.os_tag,
+        accountId: d.account_id,
+        accountUsername: live?.accountUsername ?? usernameByAccountId.get(d.account_id) ?? existing?.accountUsername ?? '',
+        natType: live?.natType || d.nat_type || existing?.natType || 'unknown',
+        country: live?.geo?.country || d.country || existing?.country || '',
+        region: live?.geo?.region || d.region || existing?.region || '',
+        city: live?.geo?.city || d.city || existing?.city || '',
+        isp: live?.geo?.isp || d.isp || existing?.isp || '',
+        online: Boolean(live),
+        lastSeenMs: Math.max(live?.lastHeartbeatMs ?? 0, d.last_seen_ms, existing?.lastSeenMs ?? 0),
+      };
+      allDevicesMap.set(d.device_id, view);
+      const list = devicesByAccount.get(d.account_id) ?? [];
+      list.push(view);
+      devicesByAccount.set(d.account_id, list);
+    }
+
+    // Merge live online sockets (captures guest devices & live updates even before DB flush)
+    for (const [deviceId, live] of liveByDeviceId.entries()) {
+      const existing = allDevicesMap.get(deviceId);
+      const merged: AdminDeviceView = {
+        deviceId,
+        deviceCode9: live.deviceCode9,
+        hostname: live.hostname,
+        osTag: live.osTag,
+        accountId: live.accountId ?? existing?.accountId ?? '',
+        accountUsername:
+          live.accountUsername ??
+          (live.accountId ? usernameByAccountId.get(live.accountId) : undefined) ??
+          existing?.accountUsername ??
+          '',
+        natType: live.natType || existing?.natType || 'unknown',
+        country: live.geo?.country || existing?.country || '',
+        region: live.geo?.region || existing?.region || '',
+        city: live.geo?.city || existing?.city || '',
+        isp: live.geo?.isp || existing?.isp || '',
+        online: true,
+        lastSeenMs: live.lastHeartbeatMs,
+      };
+      allDevicesMap.set(deviceId, merged);
+    }
+
+    const users = accountRows.map((a) => {
+      const devs = (devicesByAccount.get(a.account_id) ?? []).sort((x, y) =>
+        x.online !== y.online ? (x.online ? -1 : 1) : y.lastSeenMs - x.lastSeenMs,
+      );
+      const onlineDeviceCount = devs.filter((d) => d.online).length;
+      const latestDev = devs[0];
+      const lastActiveMs = Math.max(a.last_login_ms, a.created_at_ms, latestDev?.lastSeenMs ?? 0);
+      return {
+        accountId: a.account_id,
+        username: a.username,
+        createdAtMs: a.created_at_ms,
+        lastLoginMs: a.last_login_ms,
+        lastActiveMs,
+        online: onlineDeviceCount > 0,
+        country: latestDev?.country || a.country,
+        region: latestDev?.region || a.region,
+        city: latestDev?.city || a.city,
+        isp: latestDev?.isp || a.isp,
+        deviceCount: devs.length,
+        onlineDeviceCount,
+        devices: devs,
+      };
+    });
+    users.sort((a, b) => (a.online !== b.online ? (a.online ? -1 : 1) : b.lastActiveMs - a.lastActiveMs));
+
+    const allDevices = Array.from(allDevicesMap.values())
+      .sort((a, b) => (a.online !== b.online ? (a.online ? -1 : 1) : b.lastSeenMs - a.lastSeenMs))
+      .slice(0, 500);
+
+    // Aggregate Geo, OS, and NAT distributions
+    const geoMap = new Map<
+      string,
+      { country: string; region: string; city: string; users: Set<string>; deviceCount: number; onlineDeviceCount: number }
+    >();
+    const osStats: Record<string, number> = {};
+    const natStats: Record<string, number> = {};
+
+    for (const d of allDevices) {
+      const osNorm = /mac/i.test(d.osTag)
+        ? 'macOS'
+        : /win/i.test(d.osTag)
+          ? 'Windows'
+          : /android/i.test(d.osTag)
+            ? 'Android'
+            : d.osTag || 'Other';
+      osStats[osNorm] = (osStats[osNorm] ?? 0) + 1;
+      const natKey = d.natType || 'unknown';
+      natStats[natKey] = (natStats[natKey] ?? 0) + 1;
+
+      if (d.country || d.region || d.city) {
+        const key = `${d.country}|${d.region}|${d.city}`;
+        let g = geoMap.get(key);
+        if (!g) {
+          g = { country: d.country, region: d.region, city: d.city, users: new Set(), deviceCount: 0, onlineDeviceCount: 0 };
+          geoMap.set(key, g);
+        }
+        g.deviceCount += 1;
+        if (d.online) g.onlineDeviceCount += 1;
+        if (d.accountId) g.users.add(d.accountId);
+      }
+    }
+    for (const u of users) {
+      if (u.country || u.region || u.city) {
+        const key = `${u.country}|${u.region}|${u.city}`;
+        let g = geoMap.get(key);
+        if (!g) {
+          g = { country: u.country, region: u.region, city: u.city, users: new Set(), deviceCount: 0, onlineDeviceCount: 0 };
+          geoMap.set(key, g);
+        }
+        g.users.add(u.accountId);
+      }
+    }
+
+    const geoStats = Array.from(geoMap.values())
+      .map((g) => ({
+        country: g.country,
+        region: g.region,
+        city: g.city,
+        userCount: g.users.size,
+        deviceCount: g.deviceCount,
+        onlineDeviceCount: g.onlineDeviceCount,
+      }))
+      .sort((a, b) => b.deviceCount - a.deviceCount || b.userCount - a.userCount);
+
+    const onlineUsers = users.filter((u) => u.online).length;
+    const onlineDevices = allDevices.filter((d) => d.online).length;
+    const guestOnlineDevices = allDevices.filter((d) => d.online && !d.accountId).length;
+
+    return adminJsonResponse({
+      ok: true,
+      serverUnixMs: nowMs,
+      summary: {
+        totalUsers: totalUsersRow?.cnt ?? users.length,
+        newUsers24h: new24hRow?.cnt ?? 0,
+        newUsers7d: new7dRow?.cnt ?? 0,
+        onlineUsers,
+        totalDevices: allDevicesMap.size,
+        onlineDevices,
+        guestOnlineDevices,
+      },
+      users,
+      devices: allDevices,
+      geoStats,
+      osStats,
+      natStats,
+    });
+  }
+
+  private async handleAdminDeleteUser(request: Request): Promise<Response> {
+    if (!(this.env.ZB_ADMIN_PASSWORD?.trim())) {
+      return adminJsonResponse({ ok: false, error: 'admin_unconfigured', message: '后台管理员密码尚未配置' }, 503);
+    }
+    if (!verifyAdminCsrf(request)) {
+      return adminJsonResponse({ ok: false, error: 'csrf_rejected', message: '非法跨站请求' }, 403);
+    }
+    if (!(await this.isAdminAuthenticated(request))) {
+      return adminJsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    }
+    const url = new URL(request.url);
+    const accountId = url.searchParams.get('accountId')?.trim() ?? '';
+    if (!accountId) return adminJsonResponse({ ok: false, error: 'missing_account_id' }, 400);
+    this.sql.exec(`DELETE FROM account_devices WHERE account_id = ?`, accountId);
+    this.sql.exec(`DELETE FROM accounts WHERE account_id = ?`, accountId);
+    this.sql.exec(
+      `UPDATE device_telemetry SET account_id = '', account_username = '' WHERE account_id = ?`,
+      accountId,
+    );
+    for (const { ws, meta } of this.getOnlineDeviceSockets()) {
+      if (meta.accountId === accountId) {
+        try {
+          ws.close(1000, 'account_removed');
+        } catch {
+          // Ignore closed socket
+        }
+      }
+    }
+    return adminJsonResponse({ ok: true });
+  }
+
+  private async handleAdminDeleteDevice(request: Request): Promise<Response> {
+    if (!(this.env.ZB_ADMIN_PASSWORD?.trim())) {
+      return adminJsonResponse({ ok: false, error: 'admin_unconfigured', message: '后台管理员密码尚未配置' }, 503);
+    }
+    if (!verifyAdminCsrf(request)) {
+      return adminJsonResponse({ ok: false, error: 'csrf_rejected', message: '非法跨站请求' }, 403);
+    }
+    if (!(await this.isAdminAuthenticated(request))) {
+      return adminJsonResponse({ ok: false, error: 'unauthorized' }, 401);
+    }
+    const url = new URL(request.url);
+    const deviceId = url.searchParams.get('deviceId')?.trim() ?? '';
+    if (!deviceId) return adminJsonResponse({ ok: false, error: 'missing_device_id' }, 400);
+    const owners = this.sql
+      .exec<{ account_id: string }>(`SELECT account_id FROM account_devices WHERE device_id = ?`, deviceId)
+      .toArray();
+    this.sql.exec(`DELETE FROM account_devices WHERE device_id = ?`, deviceId);
+    this.sql.exec(`DELETE FROM device_telemetry WHERE device_id = ?`, deviceId);
+    for (const o of owners) {
+      this.broadcastAccountDevices(o.account_id);
+    }
+    return adminJsonResponse({ ok: true });
+  }
+
   // ---- Signaling WebSocket (Hibernation API for low-cost 45s standby) ----
 
   private async handleSignalWebSocket(request: Request): Promise<Response> {
     if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
       return jsonResponse({ ok: false, error: 'expected_websocket' }, 426);
     }
+    const geo = extractGeoFromRequestHeaders(request);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.state.acceptWebSocket(server, ['signal']);
+    server.serializeAttachment({ geo });
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -1248,8 +1947,25 @@ export class SignalHub implements DurableObject {
     switch (kind) {
       case 'ping': {
         const meta = ws.deserializeAttachment() as DeviceSessionMeta | null;
-        if (meta) {
-          meta.lastHeartbeatMs = Date.now();
+        if (meta && meta.deviceId) {
+          const nowMs = Date.now();
+          meta.lastHeartbeatMs = nowMs;
+          if (!meta.lastTelemetrySyncMs || nowMs - meta.lastTelemetrySyncMs >= TELEMETRY_HEARTBEAT_SYNC_MS) {
+            meta.lastTelemetrySyncMs = nowMs;
+            this.sql.exec(
+              `UPDATE device_telemetry SET last_seen_ms = ? WHERE device_id = ?`,
+              nowMs,
+              meta.deviceId,
+            );
+            if (meta.accountId) {
+              this.sql.exec(
+                `UPDATE account_devices SET last_seen_ms = ? WHERE account_id = ? AND device_id = ?`,
+                nowMs,
+                meta.accountId,
+                meta.deviceId,
+              );
+            }
+          }
           ws.serializeAttachment(meta);
         }
         ws.send(JSON.stringify({ type: 'pong', seq: msg.seq ?? 0, serverUnixMs: Date.now() }));
@@ -1353,6 +2069,9 @@ export class SignalHub implements DurableObject {
       }
     }
 
+    const prevAtt = ws.deserializeAttachment() as { geo?: GeoInfo } | null;
+    const geo: GeoInfo = prevAtt?.geo ?? { country: '', region: '', city: '', isp: '', colo: '' };
+
     const meta: DeviceSessionMeta = {
       deviceId,
       deviceCode9,
@@ -1368,8 +2087,44 @@ export class SignalHub implements DurableObject {
       candidates,
       allowUnattended,
       lastHeartbeatMs: nowMs,
+      geo,
+      lastTelemetrySyncMs: nowMs,
     };
     ws.serializeAttachment(meta);
+
+    if (!isViewer) {
+      this.sql.exec(
+        `INSERT INTO device_telemetry
+          (device_id, device_code_9, hostname, os_tag, account_id, account_username, nat_type,
+           country, region, city, isp, first_seen_ms, last_seen_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET
+           device_code_9 = excluded.device_code_9,
+           hostname = excluded.hostname,
+           os_tag = excluded.os_tag,
+           account_id = CASE WHEN excluded.account_id != '' THEN excluded.account_id ELSE device_telemetry.account_id END,
+           account_username = CASE WHEN excluded.account_username != '' THEN excluded.account_username ELSE device_telemetry.account_username END,
+           nat_type = CASE WHEN excluded.nat_type != '' AND excluded.nat_type != 'unknown' THEN excluded.nat_type ELSE device_telemetry.nat_type END,
+           country = CASE WHEN excluded.country != '' THEN excluded.country ELSE device_telemetry.country END,
+           region = CASE WHEN excluded.region != '' THEN excluded.region ELSE device_telemetry.region END,
+           city = CASE WHEN excluded.city != '' THEN excluded.city ELSE device_telemetry.city END,
+           isp = CASE WHEN excluded.isp != '' THEN excluded.isp ELSE device_telemetry.isp END,
+           last_seen_ms = excluded.last_seen_ms`,
+        deviceId,
+        deviceCode9,
+        hostname,
+        osTag,
+        accountId ?? '',
+        accountUsername ?? '',
+        natType,
+        geo.country,
+        geo.region,
+        geo.city,
+        geo.isp,
+        nowMs,
+        nowMs,
+      );
+    }
 
     if (accountId && !isViewer) {
       // Remove stale offline ghost rows for the same machine (hostname + os_tag) from earlier
@@ -1401,8 +2156,9 @@ export class SignalHub implements DurableObject {
 
       this.sql.exec(
         `INSERT OR REPLACE INTO account_devices
-          (account_id, device_id, device_code_9, hostname, os_tag, ed25519_pub_hex, lan_ips_json, last_seen_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          (account_id, device_id, device_code_9, hostname, os_tag, ed25519_pub_hex, lan_ips_json, last_seen_ms,
+           nat_type, country, region, city, isp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         accountId,
         deviceId,
         deviceCode9,
@@ -1411,7 +2167,31 @@ export class SignalHub implements DurableObject {
         ed25519PubHex,
         JSON.stringify(lanIps),
         nowMs,
+        natType,
+        geo.country,
+        geo.region,
+        geo.city,
+        geo.isp,
       );
+      if (geo.country || geo.region || geo.city || geo.isp) {
+        this.sql.exec(
+          `UPDATE accounts SET
+             country = CASE WHEN ? != '' THEN ? ELSE country END,
+             region = CASE WHEN ? != '' THEN ? ELSE region END,
+             city = CASE WHEN ? != '' THEN ? ELSE city END,
+             isp = CASE WHEN ? != '' THEN ? ELSE isp END
+           WHERE account_id = ?`,
+          geo.country,
+          geo.country,
+          geo.region,
+          geo.region,
+          geo.city,
+          geo.city,
+          geo.isp,
+          geo.isp,
+          accountId,
+        );
+      }
     }
 
     ws.send(
@@ -1442,6 +2222,23 @@ export class SignalHub implements DurableObject {
     }
     meta.lastHeartbeatMs = Date.now();
     ws.serializeAttachment(meta);
+    if (meta.deviceId && meta.natType && meta.natType !== 'unknown') {
+      this.sql.exec(
+        `UPDATE device_telemetry SET nat_type = ?, last_seen_ms = ? WHERE device_id = ?`,
+        meta.natType,
+        meta.lastHeartbeatMs,
+        meta.deviceId,
+      );
+      if (meta.accountId) {
+        this.sql.exec(
+          `UPDATE account_devices SET nat_type = ?, last_seen_ms = ? WHERE account_id = ? AND device_id = ?`,
+          meta.natType,
+          meta.lastHeartbeatMs,
+          meta.accountId,
+          meta.deviceId,
+        );
+      }
+    }
   }
 
   private onWsPunchRequest(ws: WebSocket, msg: Record<string, unknown>): void {
