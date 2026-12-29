@@ -433,7 +433,7 @@ struct ZbWindowStateManager {
         HICON hicon = static_cast<HICON>(LoadImageW(
             hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, sm_cx, sm_cy, LR_DEFAULTCOLOR | LR_SHARED));
         if (!hicon) {
-            hicon = LoadIconW(nullptr, IDI_APPLICATION);
+            hicon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
         }
         nid.hIcon = hicon;
         wcsncpy_s(nid.szTip, L"ZeroBound（零界远程）", _TRUNCATE);
