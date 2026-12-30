@@ -8,4 +8,5 @@
 -keep class io.flutter.app.** { *; }
 -keep class io.flutter.plugin.** { *; }
 -keep class io.flutter.embedding.** { *; }
+-dontwarn com.google.android.play.core.**
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
