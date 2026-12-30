@@ -122,7 +122,7 @@ Future<void> showAppUpdateDialog(
   required AppUpdater updater,
   Future<void> Function()? onBeforeExit,
 }) {
-  if (!updater.busy) {
+  if (!updater.busy && !updater.hasUpdate) {
     unawaited(updater.checkForUpdates(forceRefresh: true));
   }
   return showDialog<void>(

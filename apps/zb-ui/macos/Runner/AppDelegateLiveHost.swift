@@ -445,8 +445,9 @@ private enum MacInputBridge {
     }
 
     struct AxWindowDragSession {
-        let axWindow: AXUIElement
+        let axWindow: AXUIElement?
         let windowId: CGWindowID
+        let isOwnProcess: Bool
         let mode: AxDragMode
         let initialOrigin: CGPoint
         let initialSize: CGSize
@@ -524,6 +525,31 @@ private enum MacInputBridge {
             let inOuterStrip = pt.y >= h.bounds.minY && pt.y <= (h.bounds.minY + 52.0)
             let onTrafficLights = pt.x < (h.bounds.minX + 76.0) && pt.y < (h.bounds.minY + 34.0)
             guard inOuterStrip && !onTrafficLights else { return nil }
+        }
+
+        // CRITICAL: Never invoke `AXUIElement*` on `ownPid` from a background queue!
+        // HIServices bypasses Mach IPC for same-PID targets and calls AppKit synchronously on
+        // the caller thread, triggering `Must only be used from the main thread` (`SIGTRAP`).
+        // Move/resize our own NSWindow directly via `DispatchQueue.main.async` instead.
+        if h.pid == ownPid {
+            guard h.windowId != 0 else { return nil }
+            if !isResize && pt.y > (h.bounds.minY + 44.0) {
+                return nil
+            }
+            let mode: AxDragMode = isResize
+                ? .resize(left: nearLeft, right: nearRight, top: nearTop, bottom: nearBottom)
+                : .move
+            return AxWindowDragSession(
+                axWindow: nil,
+                windowId: h.windowId,
+                isOwnProcess: true,
+                mode: mode,
+                initialOrigin: h.bounds.origin,
+                initialSize: h.bounds.size,
+                downPt: pt,
+                requireStuckCheck: requireStuckCheck,
+                activated: false
+            )
         }
 
         let appAx = AXUIElementCreateApplication(h.pid)
@@ -613,6 +639,7 @@ private enum MacInputBridge {
         return AxWindowDragSession(
             axWindow: targetWin,
             windowId: h.windowId,
+            isOwnProcess: false,
             mode: mode,
             initialOrigin: curOrigin,
             initialSize: curSize,
@@ -626,6 +653,23 @@ private enum MacInputBridge {
         case waiting
         case applied(CGRect)
         case cancelledByNative
+    }
+
+    private static func applyOwnWindowFrameOnMain(windowId: CGWindowID, cgRect: CGRect) {
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+        let appKitRect = NSRect(
+            x: cgRect.origin.x,
+            y: primaryH - (cgRect.origin.y + cgRect.size.height),
+            width: cgRect.size.width,
+            height: cgRect.size.height
+        )
+        DispatchQueue.main.async {
+            guard let win = NSApp.window(withWindowNumber: Int(windowId)),
+                  !win.styleMask.contains(.fullScreen) else {
+                return
+            }
+            win.setFrame(appKitRect, display: true)
+        }
     }
 
     static func updateAxWindowDrag(
@@ -655,10 +699,13 @@ private enum MacInputBridge {
                 x: (drag.initialOrigin.x + dx).rounded(),
                 y: max(minY, (drag.initialOrigin.y + dy).rounded())
             )
-            if let posVal = AXValueCreate(.cgPoint, &newOrigin) {
-                AXUIElementSetAttributeValue(drag.axWindow, kAXPositionAttribute as CFString, posVal)
+            let nextRect = CGRect(origin: newOrigin, size: drag.initialSize)
+            if drag.isOwnProcess {
+                applyOwnWindowFrameOnMain(windowId: drag.windowId, cgRect: nextRect)
+            } else if let axWin = drag.axWindow, let posVal = AXValueCreate(.cgPoint, &newOrigin) {
+                AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
             }
-            return .applied(CGRect(origin: newOrigin, size: drag.initialSize))
+            return .applied(nextRect)
 
         case .resize(let left, let right, let top, let bottom):
             var newOrigin = drag.initialOrigin
@@ -681,13 +728,18 @@ private enum MacInputBridge {
                 newOrigin.y = max(displayBounds.origin.y + 24.0, drag.initialOrigin.y + shift)
                 newSize.height = max(minH, drag.initialSize.height - (newOrigin.y - drag.initialOrigin.y))
             }
-            if left || top, let posVal = AXValueCreate(.cgPoint, &newOrigin) {
-                AXUIElementSetAttributeValue(drag.axWindow, kAXPositionAttribute as CFString, posVal)
+            let nextRect = CGRect(origin: newOrigin, size: newSize)
+            if drag.isOwnProcess {
+                applyOwnWindowFrameOnMain(windowId: drag.windowId, cgRect: nextRect)
+            } else if let axWin = drag.axWindow {
+                if left || top, let posVal = AXValueCreate(.cgPoint, &newOrigin) {
+                    AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+                }
+                if let sizeVal = AXValueCreate(.cgSize, &newSize) {
+                    AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
+                }
             }
-            if let sizeVal = AXValueCreate(.cgSize, &newSize) {
-                AXUIElementSetAttributeValue(drag.axWindow, kAXSizeAttribute as CFString, sizeVal)
-            }
-            return .applied(CGRect(origin: newOrigin, size: newSize))
+            return .applied(nextRect)
         }
     }
 

@@ -3,6 +3,7 @@ import 'dart:io'
     show
         Directory,
         File,
+        FileMode,
         HttpClient,
         HttpClientRequest,
         HttpClientResponse,
@@ -11,6 +12,7 @@ import 'dart:io'
         ProcessStartMode,
         exit,
         pid;
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -345,7 +347,7 @@ class AppUpdater extends ChangeNotifier {
       var downloaded = false;
       for (final dlUrl in candidates) {
         try {
-          await _streamDownloadToFile(dlUrl, targetFile, expectedSize: asset.size);
+          await _downloadWithRangeResume(dlUrl, targetFile, expectedSize: asset.size);
           downloaded = true;
           break;
         } on Object catch (err) {
@@ -413,56 +415,252 @@ class AppUpdater extends ChangeNotifier {
     return Directory(p.join(Directory.systemTemp.path, 'zerobound_updates'));
   }
 
-  Future<void> _streamDownloadToFile(
+  static ({int start, int end, int? total})? _parseContentRange(String? header) {
+    if (header == null) return null;
+    final match = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$').firstMatch(header.trim());
+    if (match == null) return null;
+    final start = int.tryParse(match.group(1) ?? '');
+    final end = int.tryParse(match.group(2) ?? '');
+    final totalRaw = match.group(3);
+    final total = (totalRaw != null && totalRaw != '*') ? int.tryParse(totalRaw) : null;
+    if (start == null || end == null || end < start) return null;
+    return (start: start, end: end, total: total);
+  }
+
+  /// Downloads an update package in resilient 4 MiB HTTP `Range` chunks with up to 4 retries per
+  /// chunk so Cloudflare Worker proxy streams & mobile networks NEVER fail from long-stream resets.
+  Future<void> _downloadWithRangeResume(
     String url,
     File targetFile, {
     required int expectedSize,
   }) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-    try {
-      final HttpClientRequest req =
-          await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 15));
-      req.headers.set('User-Agent', 'ZeroBound-Updater/$kAppVersion');
-      final HttpClientResponse resp = await req.close().timeout(const Duration(seconds: 30));
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        throw StateError('HTTP ${resp.statusCode}');
-      }
-      final total = resp.contentLength > 0 ? resp.contentLength : expectedSize;
-      _totalBytes = total;
-      _downloadedBytes = 0;
-      _downloadProgress = 0.0;
-      _safeNotify();
+    const int chunkBytes = 4 * 1024 * 1024;
+    const int maxChunkRetries = 4;
+    const int maxPackageBytes = 256 * 1024 * 1024;
 
-      final sink = targetFile.openWrite();
-      var received = 0;
-      var lastNotifyMs = 0;
+    if (targetFile.existsSync()) {
       try {
-        await for (final chunk in resp) {
-          sink.add(chunk);
-          received += chunk.length;
-          final nowMs = DateTime.now().millisecondsSinceEpoch;
-          if (nowMs - lastNotifyMs >= 120) {
-            lastNotifyMs = nowMs;
-            _downloadedBytes = received;
-            if (total > 0) {
-              _downloadProgress = (received / total).clamp(0.0, 0.99);
-            }
-            _safeNotify();
-          }
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
+        targetFile.deleteSync();
+      } on Object {
+        // Recreate below.
       }
-      _downloadedBytes = received;
-      if (total > 0) {
-        _downloadProgress = (received / total).clamp(0.0, 1.0);
-      }
-      _safeNotify();
-    } finally {
-      client.close(force: true);
     }
+
+    var total = expectedSize;
+    var received = 0;
+    var lastNotifyMs = 0;
+    _totalBytes = total;
+    _downloadedBytes = 0;
+    _downloadProgress = 0.0;
+    _safeNotify();
+
+    // If total size is unknown, fall back to single-stream download with retries.
+    if (total <= 0) {
+      await _streamSinglePassWithRetry(url, targetFile, expectedSize: expectedSize);
+      return;
+    }
+
+    var chunkIterations = 0;
+    final int maxChunks = (total ~/ chunkBytes) + 32;
+
+    while (received < total) {
+      chunkIterations++;
+      if (chunkIterations > maxChunks) {
+        throw StateError('分片下载次数超出上限 ($chunkIterations)');
+      }
+      final int rangeEnd = math.min(received + chunkBytes - 1, total - 1);
+      var chunkDone = false;
+      Object? lastErr;
+
+      for (var attempt = 0; attempt < maxChunkRetries; attempt++) {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 20)
+          ..idleTimeout = const Duration(seconds: 20);
+        try {
+          final HttpClientRequest req =
+              await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 20));
+          req.headers.set('User-Agent', 'ZeroBound-Updater/$kAppVersion');
+          req.headers.set('Accept-Encoding', 'identity');
+          req.headers.set('Connection', 'close');
+          req.headers.set('Range', 'bytes=$received-$rangeEnd');
+          final HttpClientResponse resp = await req.close().timeout(const Duration(seconds: 30));
+
+          if (resp.statusCode == 206) {
+            final parsedCr = _parseContentRange(resp.headers.value('content-range'));
+            if (parsedCr == null || parsedCr.start != received) {
+              await resp.drain<void>();
+              throw StateError(
+                'Content-Range 偏移不匹配 (${resp.headers.value('content-range') ?? 'missing'}, expected $received)',
+              );
+            }
+            if (parsedCr.total != null) {
+              final crTotal = parsedCr.total!;
+              if (crTotal <= 0 || crTotal > maxPackageBytes || crTotal < received) {
+                await resp.drain<void>();
+                throw StateError('Content-Range 总长度异常 ($crTotal)');
+              }
+              total = crTotal;
+              _totalBytes = total;
+            }
+            final int expectedLen = parsedCr.end - parsedCr.start + 1;
+            if (expectedLen <= 0 || expectedLen > chunkBytes) {
+              await resp.drain<void>();
+              throw StateError('分片声明长度越界 ($expectedLen)');
+            }
+            final buffer = <int>[];
+            await for (final part in resp.timeout(const Duration(seconds: 25))) {
+              buffer.addAll(part);
+              if (buffer.length > expectedLen) {
+                throw StateError('分片超出声明长度 (${buffer.length}/$expectedLen)');
+              }
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              if (nowMs - lastNotifyMs >= 120) {
+                lastNotifyMs = nowMs;
+                final cur = received + buffer.length;
+                _downloadedBytes = cur;
+                _downloadProgress = (cur / total).clamp(0.0, 0.99);
+                _safeNotify();
+              }
+            }
+            if (buffer.length != expectedLen ||
+                (resp.contentLength > 0 && buffer.length != resp.contentLength)) {
+              throw StateError('分片长度不完整 (${buffer.length}/$expectedLen)');
+            }
+            final raf = targetFile.openSync(mode: FileMode.append);
+            try {
+              raf.writeFromSync(buffer);
+            } finally {
+              raf.closeSync();
+            }
+            received += buffer.length;
+            _downloadedBytes = received;
+            _downloadProgress = (received / total).clamp(0.0, 1.0);
+            _safeNotify();
+            chunkDone = true;
+            break;
+          } else if (resp.statusCode == 200) {
+            // Upstream ignored Range: write entire body cleanly from byte 0, verify exact length,
+            // and return immediately so mismatched/truncated bodies retry instead of looping.
+            final respTotal = resp.contentLength > 0 ? resp.contentLength : total;
+            if (respTotal > 0) {
+              _totalBytes = respTotal;
+            }
+            final sink = targetFile.openWrite(mode: FileMode.write);
+            var fullGot = 0;
+            try {
+              await for (final part in resp.timeout(const Duration(seconds: 30))) {
+                sink.add(part);
+                fullGot += part.length;
+                final nowMs = DateTime.now().millisecondsSinceEpoch;
+                if (nowMs - lastNotifyMs >= 120) {
+                  lastNotifyMs = nowMs;
+                  _downloadedBytes = fullGot;
+                  if (respTotal > 0) {
+                    _downloadProgress = (fullGot / respTotal).clamp(0.0, 0.99);
+                  }
+                  _safeNotify();
+                }
+              }
+              await sink.flush();
+            } finally {
+              await sink.close();
+            }
+            if (fullGot <= 0 ||
+                (resp.contentLength > 0 && fullGot != resp.contentLength) ||
+                (expectedSize > 0 && fullGot != expectedSize)) {
+              throw StateError('完整下载长度异常 ($fullGot/$respTotal)');
+            }
+            _downloadedBytes = fullGot;
+            _downloadProgress = 1.0;
+            _safeNotify();
+            return;
+          } else {
+            await resp.drain<void>();
+            throw StateError('HTTP ${resp.statusCode}');
+          }
+        } on Object catch (err) {
+          lastErr = err;
+          if (attempt + 1 < maxChunkRetries) {
+            await Future<void>.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+          }
+        } finally {
+          client.close(force: true);
+        }
+      }
+
+      if (!chunkDone) {
+        throw StateError('下载中断: ${lastErr ?? '网络超时'}');
+      }
+    }
+  }
+
+  Future<void> _streamSinglePassWithRetry(
+    String url,
+    File targetFile, {
+    required int expectedSize,
+  }) async {
+    Object? lastErr;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 20)
+        ..idleTimeout = const Duration(seconds: 20);
+      try {
+        final HttpClientRequest req =
+            await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 20));
+        req.headers.set('User-Agent', 'ZeroBound-Updater/$kAppVersion');
+        req.headers.set('Accept-Encoding', 'identity');
+        req.headers.set('Connection', 'close');
+        final HttpClientResponse resp = await req.close().timeout(const Duration(seconds: 30));
+        if (resp.statusCode != 200) {
+          await resp.drain<void>();
+          throw StateError('HTTP ${resp.statusCode}');
+        }
+        final total = resp.contentLength > 0 ? resp.contentLength : expectedSize;
+        _totalBytes = total;
+        _downloadedBytes = 0;
+        _downloadProgress = 0.0;
+        _safeNotify();
+
+        final sink = targetFile.openWrite(mode: FileMode.write);
+        var received = 0;
+        var lastNotifyMs = 0;
+        try {
+          await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
+            sink.add(chunk);
+            received += chunk.length;
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - lastNotifyMs >= 120) {
+              lastNotifyMs = nowMs;
+              _downloadedBytes = received;
+              if (total > 0) {
+                _downloadProgress = (received / total).clamp(0.0, 0.99);
+              }
+              _safeNotify();
+            }
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+        if (received <= 0 ||
+            (resp.contentLength > 0 && received != resp.contentLength) ||
+            (total > 0 && received != total)) {
+          throw StateError('下载长度不完整 ($received/$total)');
+        }
+        _downloadedBytes = received;
+        _downloadProgress = 1.0;
+        _safeNotify();
+        return;
+      } on Object catch (err) {
+        lastErr = err;
+        if (attempt + 1 < 3) {
+          await Future<void>.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+        }
+      } finally {
+        client.close(force: true);
+      }
+    }
+    throw StateError('下载失败: ${lastErr ?? '网络异常'}');
   }
 
   String _detectMacTargetAppPath() {
@@ -503,6 +701,8 @@ class AppUpdater extends ChangeNotifier {
     //      macOS Screen Recording & Accessibility permissions stay bound without re-granting.
     final script = '''#!/bin/sh
 set -eu
+LOG_FILE="/tmp/zb_macos_upgrade.log"
+exec >"\$LOG_FILE" 2>&1
 PARENT_PID=$pid
 DMG_PATH=${_shQuote(dmgFile.path)}
 TARGET_APP=${_shQuote(targetApp)}
@@ -519,6 +719,8 @@ while [ \$i -lt 30 ]; do
   i=\$((i + 1))
 done
 pkill -x zb-agent 2>/dev/null || true
+pkill -x zb_ui 2>/dev/null || true
+sleep 0.3
 
 # Record current app's non-adhoc Authority (if signed locally or with developer cert)
 OLD_AUTH=""
@@ -540,6 +742,7 @@ if [ ! -d "\$SRC_APP" ]; then
   SRC_APP=\$(find "\$MNT_DIR" -maxdepth 2 -name "*.app" -type d | head -n 1 || true)
 fi
 if [ -z "\$SRC_APP" ] || [ ! -d "\$SRC_APP" ]; then
+  echo "ZeroBound.app not found inside DMG"
   exit 1
 fi
 
@@ -573,17 +776,17 @@ if [ "\$NEW_IS_ADHOC" -eq 1 ]; then
   fi
   if [ -n "\$SIGN_ID" ]; then
     if [ -f "\$TARGET_APP/Contents/Frameworks/libzb_ffi.dylib" ]; then
-      codesign --force --sign "\$SIGN_ID" "\$TARGET_APP/Contents/Frameworks/libzb_ffi.dylib" >/dev/null 2>&1 || true
+      codesign --force --sign "\$SIGN_ID" --timestamp=none "\$TARGET_APP/Contents/Frameworks/libzb_ffi.dylib" || true
     fi
     if [ -f "\$TARGET_APP/Contents/MacOS/zb-agent" ]; then
-      codesign --force --sign "\$SIGN_ID" "\$TARGET_APP/Contents/MacOS/zb-agent" >/dev/null 2>&1 || true
+      codesign --force --sign "\$SIGN_ID" --timestamp=none "\$TARGET_APP/Contents/MacOS/zb-agent" || true
     fi
-    codesign --force --deep --sign "\$SIGN_ID" "\$TARGET_APP" >/dev/null 2>&1 || true
+    codesign --force --deep --sign "\$SIGN_ID" --timestamp=none "\$TARGET_APP" || true
   fi
 fi
 
 rm -rf "\$BACKUP_APP"
-open "\$TARGET_APP"
+open -n "\$TARGET_APP"
 ''';
 
     scriptFile.writeAsStringSync(script, flush: true);
@@ -610,44 +813,71 @@ open "\$TARGET_APP"
     final scriptFile = File(p.join(Directory.systemTemp.path, 'zb_win_upgrade_$pid.ps1'));
     final stageDir = p.join(Directory.systemTemp.path, 'zb_win_stage_$pid');
 
+    final logFile = p.join(Directory.systemTemp.path, 'zb_win_upgrade.log');
     final ps = '''
 \$ErrorActionPreference = "Stop"
 \$ParentPid = $pid
 \$ZipPath = ${_psQuote(zipFile.path)}
 \$InstallDir = ${_psQuote(installDir)}
 \$StageDir = ${_psQuote(stageDir)}
+\$LogPath = ${_psQuote(logFile)}
 
-for (\$i = 0; \$i -lt 30; \$i++) {
-  if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 500
+function Write-Log(\$msg) {
+  try { Add-Content -LiteralPath \$LogPath -Value ("[\$(Get-Date -Format 'HH:mm:ss')] " + \$msg) -Encoding UTF8 } catch {}
 }
-Get-Process -Name "zb-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 400
 
-if (Test-Path \$StageDir) { Remove-Item -Recurse -Force \$StageDir }
-Expand-Archive -LiteralPath \$ZipPath -DestinationPath \$StageDir -Force
-
-\$exeHit = Get-ChildItem -Path \$StageDir -Filter "ZeroBound.exe" -Recurse | Select-Object -First 1
-if (-not \$exeHit) { throw "ZeroBound.exe not found in update archive" }
-\$sourceRoot = \$exeHit.Directory.FullName
-
-for (\$attempt = 0; \$attempt -lt 5; \$attempt++) {
-  try {
-    Copy-Item -Path (Join-Path \$sourceRoot "*") -Destination \$InstallDir -Recurse -Force
-    break
-  } catch {
-    if (\$attempt -eq 4) { throw }
-    Start-Sleep -Milliseconds 600
+try {
+  Write-Log "Starting Windows upgrade to \$InstallDir"
+  for (\$i = 0; \$i -lt 30; \$i++) {
+    if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 300
   }
-}
+  # Stop all ZeroBound & zb-agent instances so DLLs (flutter_windows.dll / zb_live_h264.dll) unlock cleanly
+  Get-Process -Name "ZeroBound","zb-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 500
 
-Start-Process -FilePath (Join-Path \$InstallDir "ZeroBound.exe") -WorkingDirectory \$InstallDir
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \$StageDir
-Remove-Item -Force -ErrorAction SilentlyContinue \$ZipPath
-Remove-Item -Force -ErrorAction SilentlyContinue \$MyInvocation.MyCommand.Path
+  if (Test-Path -LiteralPath \$StageDir) { Remove-Item -LiteralPath \$StageDir -Recurse -Force }
+  Expand-Archive -LiteralPath \$ZipPath -DestinationPath \$StageDir -Force
+
+  \$exeHit = Get-ChildItem -LiteralPath \$StageDir -Filter "ZeroBound.exe" -Recurse | Select-Object -First 1
+  if (-not \$exeHit) { throw "ZeroBound.exe not found in update archive" }
+  \$sourceRoot = \$exeHit.Directory.FullName
+  Write-Log "Extracted source root: \$sourceRoot"
+
+  \$copied = \$false
+  if (Get-Command robocopy.exe -ErrorAction SilentlyContinue) {
+    & robocopy.exe \$sourceRoot \$InstallDir /E /IS /IT /R:6 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+    if (\$LASTEXITCODE -lt 8) { \$copied = \$true }
+    Write-Log "robocopy exit=\$LASTEXITCODE copied=\$copied"
+  }
+  if (-not \$copied) {
+    for (\$attempt = 0; \$attempt -lt 6; \$attempt++) {
+      try {
+        Copy-Item -Path (Join-Path \$sourceRoot "*") -Destination \$InstallDir -Recurse -Force
+        \$copied = \$true
+        break
+      } catch {
+        if (\$attempt -eq 5) { throw }
+        Start-Sleep -Milliseconds 600
+      }
+    }
+  }
+
+  Start-Process -FilePath (Join-Path \$InstallDir "ZeroBound.exe") -WorkingDirectory \$InstallDir
+  Write-Log "Relaunched ZeroBound.exe successfully"
+} catch {
+  Write-Log ("UPGRADE_ERROR: " + \$_.Exception.Message)
+} finally {
+  Remove-Item -LiteralPath \$StageDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath \$ZipPath -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+}
 ''';
 
-    scriptFile.writeAsStringSync(ps, flush: true);
+    // CRITICAL: Write UTF-8 WITH BOM (EF BB BF) so Windows PowerShell 5.1 reads non-ASCII /
+    // Chinese install & %TEMP% paths accurately instead of falling back to GBK/ANSI!
+    final bomBytes = <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(ps)];
+    scriptFile.writeAsBytesSync(bomBytes, flush: true);
     await Process.start(
       'powershell.exe',
       <String>[

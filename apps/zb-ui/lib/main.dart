@@ -371,6 +371,8 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
   late final SessionController _controller;
   late final AppUpdater _updater;
   Timer? _startupUpdateTimer;
+  Timer? _periodicUpdateTimer;
+  int _lastResumeUpdateCheckMs = 0;
 
   @override
   void initState() {
@@ -386,6 +388,11 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
         unawaited(_updater.checkForUpdates(silent: true));
       }
     });
+    _periodicUpdateTimer = Timer.periodic(const Duration(minutes: 10), (_) {
+      if (mounted && !_updater.busy) {
+        unawaited(_updater.checkForUpdates(silent: true));
+      }
+    });
   }
 
   @override
@@ -393,6 +400,11 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
     if (state == AppLifecycleState.resumed) {
       _controller.reloadPersistedPrefs();
       unawaited(_controller.refreshMacPermissions());
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (!_updater.busy && (nowMs - _lastResumeUpdateCheckMs) >= 60000) {
+        _lastResumeUpdateCheckMs = nowMs;
+        unawaited(_updater.checkForUpdates(silent: true));
+      }
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
@@ -406,6 +418,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
   @override
   void dispose() {
     _startupUpdateTimer?.cancel();
+    _periodicUpdateTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _updater.dispose();
     _controller.dispose();

@@ -74,13 +74,15 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
   double _scrollThumbOffsetY = 0.0;
   double _scrollAccumPx = 0.0;
 
-  // Multi-touch gesture tracking on the transparent video canvas
+  // Multi-touch gesture tracking & 120Hz visible virtual cursor state
   final Map<int, Offset> _activePointers = <int, Offset>{};
   final Map<int, Offset> _pointerDownPos = <int, Offset>{};
   final Map<int, int> _pointerDownMs = <int, int>{};
   int _maxPointersInGesture = 0;
-  double _relAccumX = 0.0;
-  double _relAccumY = 0.0;
+  double _cursorNormX = 0.5;
+  double _cursorNormY = 0.5;
+  bool _cursorPressPulse = false;
+  Timer? _cursorPulseTimer;
   double _twoFingerScrollAccum = 0.0;
   bool _directDragStarted = false;
   bool _directLongPressFired = false;
@@ -107,6 +109,13 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       final ss = (d.inSeconds % 60).toString().padLeft(2, '0');
       setState(() => _elapsedLabel = '$hh:$mm:$ss');
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (widget.controller.touchMode == TouchInteractionMode.trackpadPointer &&
+          !widget.controller.viewOnlyMode) {
+        _syncVirtualCursorToRemote(immediate: true);
+      }
+    });
   }
 
   @override
@@ -118,6 +127,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       _lmbDragLocked = false;
     }
     _directLongPressTimer?.cancel();
+    _cursorPulseTimer?.cancel();
     _elapsedTimer?.cancel();
     _noticeTimer?.cancel();
     _imeTextCtrl.dispose();
@@ -152,24 +162,49 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
     });
   }
 
-  (int, int) _toNormCoords(Offset pos, Size viewport) {
+  Rect _videoContentRect(Size viewport) {
     final vw = math.max(1.0, viewport.width);
     final vh = math.max(1.0, viewport.height);
     if (widget.controller.fillViewport) {
-      final nx = ((pos.dx / vw).clamp(0.0, 1.0) * 1000000.0).round();
-      final ny = ((pos.dy / vh).clamp(0.0, 1.0) * 1000000.0).round();
-      return (nx, ny);
+      return Rect.fromLTWH(0.0, 0.0, vw, vh);
     }
     final srcW = math.max(1.0, widget.controller.remoteScreenWidth.toDouble());
     final srcH = math.max(1.0, widget.controller.remoteScreenHeight.toDouble());
     final fitted = applyBoxFit(BoxFit.contain, Size(srcW, srcH), Size(vw, vh));
     final dstW = math.max(1.0, fitted.destination.width);
     final dstH = math.max(1.0, fitted.destination.height);
-    final offsetX = (vw - dstW) / 2.0;
-    final offsetY = (vh - dstH) / 2.0;
-    final nx = (((pos.dx - offsetX) / dstW).clamp(0.0, 1.0) * 1000000.0).round();
-    final ny = (((pos.dy - offsetY) / dstH).clamp(0.0, 1.0) * 1000000.0).round();
-    return (nx, ny);
+    return Rect.fromLTWH((vw - dstW) / 2.0, (vh - dstH) / 2.0, dstW, dstH);
+  }
+
+  (int, int) _toNormCoords(Offset pos, Size viewport) {
+    final rect = _videoContentRect(viewport);
+    final nxFrac = ((pos.dx - rect.left) / rect.width).clamp(0.0, 1.0);
+    final nyFrac = ((pos.dy - rect.top) / rect.height).clamp(0.0, 1.0);
+    return ((nxFrac * 1000000.0).round(), (nyFrac * 1000000.0).round());
+  }
+
+  Offset _normToScreenPos(double nx, double ny, Size viewport) {
+    final rect = _videoContentRect(viewport);
+    return Offset(
+      rect.left + nx.clamp(0.0, 1.0) * rect.width,
+      rect.top + ny.clamp(0.0, 1.0) * rect.height,
+    );
+  }
+
+  void _syncVirtualCursorToRemote({bool immediate = false}) {
+    final nx = (_cursorNormX.clamp(0.0, 1.0) * 1000000.0).round();
+    final ny = (_cursorNormY.clamp(0.0, 1.0) * 1000000.0).round();
+    widget.controller.sendMouseAbs(nx, ny, immediate: immediate);
+  }
+
+  void _pulseCursor() {
+    _cursorPulseTimer?.cancel();
+    if (!_cursorPressPulse) {
+      setState(() => _cursorPressPulse = true);
+    }
+    _cursorPulseTimer = Timer(const Duration(milliseconds: 160), () {
+      if (mounted) setState(() => _cursorPressPulse = false);
+    });
   }
 
   // --- Touch Canvas Gesture Engine (Trackpad Pointer + Direct Touch) ---
@@ -197,7 +232,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
         widget.controller.sendMouseButton(HudMouseButton.left, false);
       }
       if (_trackpadDoubleTapDragging) {
-        _trackpadDoubleTapDragging = false;
+        setState(() => _trackpadDoubleTapDragging = false);
         widget.controller.sendMouseButton(HudMouseButton.left, false);
       }
       return;
@@ -208,6 +243,8 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       _directDragStarted = false;
       _directLongPressFired = false;
       final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
+      _cursorNormX = (nx / 1000000.0).clamp(0.0, 1.0);
+      _cursorNormY = (ny / 1000000.0).clamp(0.0, 1.0);
       widget.controller.sendMouseAbs(nx, ny, immediate: true);
       _directLongPressTimer?.cancel();
       _directLongPressTimer = Timer(const Duration(milliseconds: 460), () {
@@ -224,12 +261,11 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       });
     } else {
       // Trackpad pointer mode: detect double-tap-and-hold drag gesture
-      _relAccumX = 0.0;
-      _relAccumY = 0.0;
       if (!_lmbDragLocked &&
           (nowMs - _lastTrackpadTapUpMs) <= 280 &&
           (ev.localPosition - _lastTrackpadTapUpPos).distance <= 36.0) {
-        _trackpadDoubleTapDragging = true;
+        setState(() => _trackpadDoubleTapDragging = true);
+        _syncVirtualCursorToRemote(immediate: true);
         widget.controller.sendMouseButton(HudMouseButton.left, true);
       }
     }
@@ -266,25 +302,30 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
         _directLongPressTimer = null;
         _directDragStarted = true;
         final (dnx, dny) = _toNormCoords(downPos, viewport);
+        _cursorNormX = (dnx / 1000000.0).clamp(0.0, 1.0);
+        _cursorNormY = (dny / 1000000.0).clamp(0.0, 1.0);
         widget.controller.sendMouseAbs(dnx, dny, immediate: true);
         widget.controller.sendMouseButton(HudMouseButton.left, true);
       }
       if (_directDragStarted) {
         final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
+        _cursorNormX = (nx / 1000000.0).clamp(0.0, 1.0);
+        _cursorNormY = (ny / 1000000.0).clamp(0.0, 1.0);
         widget.controller.sendMouseAbs(nx, ny);
       }
     } else {
-      // Smooth relative cursor movement with sub-pixel accumulator (zero micro-move stalls!)
+      // Smooth 120Hz virtual cursor tracking locked 1:1 to exact normalized remote coordinates!
+      final rect = _videoContentRect(viewport);
       final dx = (ev.localPosition.dx - prev.dx) * _trackpadSensitivity;
       final dy = (ev.localPosition.dy - prev.dy) * _trackpadSensitivity;
-      _relAccumX += dx;
-      _relAccumY += dy;
-      final int stepX = _relAccumX.truncate();
-      final int stepY = _relAccumY.truncate();
-      if (stepX != 0 || stepY != 0) {
-        _relAccumX -= stepX;
-        _relAccumY -= stepY;
-        widget.controller.sendMouseRel(stepX, stepY);
+      final nextX = (_cursorNormX + dx / rect.width).clamp(0.0, 1.0);
+      final nextY = (_cursorNormY + dy / rect.height).clamp(0.0, 1.0);
+      if ((nextX - _cursorNormX).abs() > 1e-6 || (nextY - _cursorNormY).abs() > 1e-6) {
+        setState(() {
+          _cursorNormX = nextX;
+          _cursorNormY = nextY;
+        });
+        _syncVirtualCursorToRemote();
       }
     }
   }
@@ -306,9 +347,13 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
     final travel = downPos != null ? (ev.localPosition - downPos).distance : 999.0;
 
     if (_maxPointersInGesture >= 2) {
-      // Two-finger quick tap -> Right click
+      // Two-finger quick tap -> Right click at exact visible cursor tip
       if (_activePointers.isEmpty && elapsed <= 260 && travel <= 18.0) {
         unawaited(HapticFeedback.lightImpact());
+        if (widget.controller.touchMode == TouchInteractionMode.trackpadPointer) {
+          _syncVirtualCursorToRemote(immediate: true);
+          _pulseCursor();
+        }
         widget.controller.sendMouseButton(HudMouseButton.right, true);
         widget.controller.sendMouseButton(HudMouseButton.right, false);
       }
@@ -322,11 +367,15 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
       if (_directDragStarted) {
         final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
+        _cursorNormX = (nx / 1000000.0).clamp(0.0, 1.0);
+        _cursorNormY = (ny / 1000000.0).clamp(0.0, 1.0);
         widget.controller.sendMouseAbs(nx, ny, immediate: true);
         widget.controller.sendMouseButton(HudMouseButton.left, false);
         _directDragStarted = false;
       } else if (!_directLongPressFired) {
         final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
+        _cursorNormX = (nx / 1000000.0).clamp(0.0, 1.0);
+        _cursorNormY = (ny / 1000000.0).clamp(0.0, 1.0);
         widget.controller.sendMouseAbs(nx, ny, immediate: true);
         widget.controller.sendMouseButton(HudMouseButton.left, true);
         widget.controller.sendMouseButton(HudMouseButton.left, false);
@@ -334,9 +383,12 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       _directLongPressFired = false;
     } else {
       if (_trackpadDoubleTapDragging) {
-        _trackpadDoubleTapDragging = false;
+        setState(() => _trackpadDoubleTapDragging = false);
+        _syncVirtualCursorToRemote(immediate: true);
         widget.controller.sendMouseButton(HudMouseButton.left, false);
       } else if (elapsed <= 240 && travel <= 12.0) {
+        _syncVirtualCursorToRemote(immediate: true);
+        _pulseCursor();
         if (_lmbDragLocked) {
           _setLmbDragLocked(false);
         } else {
@@ -364,7 +416,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       widget.controller.sendMouseButton(HudMouseButton.left, false);
     }
     if (_trackpadDoubleTapDragging) {
-      _trackpadDoubleTapDragging = false;
+      setState(() => _trackpadDoubleTapDragging = false);
       widget.controller.sendMouseButton(HudMouseButton.left, false);
     }
     if (_activePointers.isEmpty) {
@@ -375,6 +427,9 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
   void _setLmbDragLocked(bool locked) {
     if (_lmbDragLocked == locked) return;
     setState(() => _lmbDragLocked = locked);
+    if (widget.controller.touchMode == TouchInteractionMode.trackpadPointer) {
+      _syncVirtualCursorToRemote(immediate: true);
+    }
     widget.controller.sendMouseButton(HudMouseButton.left, locked);
     unawaited(HapticFeedback.mediumImpact());
   }
@@ -620,6 +675,11 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                       viewport,
                       const Size(60, 60),
                     );
+                    final cursorPos = _normToScreenPos(
+                      _cursorNormX,
+                      _cursorNormY,
+                      viewport,
+                    );
 
                     return Stack(
                       fit: StackFit.expand,
@@ -653,6 +713,25 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                             top: math.max(14.0, media.padding.top + 8.0),
                             child: IgnorePointer(
                               child: _buildLeftTelemetryHud(metrics),
+                            ),
+                          ),
+
+                        // 120Hz visible virtual mouse pointer arrow in 「鼠标指针」 mode
+                        if (ctrl.touchMode == TouchInteractionMode.trackpadPointer &&
+                            !ctrl.viewOnlyMode)
+                          Positioned(
+                            left: cursorPos.dx - 10.0,
+                            top: cursorPos.dy - 10.0,
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                size: const Size(38, 42),
+                                painter: _VirtualCursorArrowPainter(
+                                  activePulse: _cursorPressPulse ||
+                                      _lmbDragLocked ||
+                                      _trackpadDoubleTapDragging,
+                                  dragLocked: _lmbDragLocked || _trackpadDoubleTapDragging,
+                                ),
+                              ),
                             ),
                           ),
 
@@ -903,6 +982,10 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
+                      if (widget.controller.touchMode == TouchInteractionMode.trackpadPointer) {
+                        _syncVirtualCursorToRemote(immediate: true);
+                        _pulseCursor();
+                      }
                       if (_lmbDragLocked) {
                         _setLmbDragLocked(false);
                       } else {
@@ -919,6 +1002,10 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
+                      if (widget.controller.touchMode == TouchInteractionMode.trackpadPointer) {
+                        _syncVirtualCursorToRemote(immediate: true);
+                        _pulseCursor();
+                      }
                       unawaited(HapticFeedback.lightImpact());
                       widget.controller.sendMouseButton(HudMouseButton.right, true);
                       widget.controller.sendMouseButton(HudMouseButton.right, false);
@@ -1307,7 +1394,10 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                     child: _ModeSegmentButton(
                       label: '鼠标指针',
                       selected: ctrl.touchMode == TouchInteractionMode.trackpadPointer,
-                      onTap: () => ctrl.setTouchMode(TouchInteractionMode.trackpadPointer),
+                      onTap: () {
+                        ctrl.setTouchMode(TouchInteractionMode.trackpadPointer);
+                        _syncVirtualCursorToRemote(immediate: true);
+                      },
                     ),
                   ),
                 ],
@@ -2300,5 +2390,73 @@ class _VirtualMouseGlyphPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _VirtualMouseGlyphPainter oldDelegate) {
     return oldDelegate.leftLocked != leftLocked;
+  }
+}
+
+/// High-contrast 120Hz local virtual mouse pointer arrow rendered in Android 「鼠标指针」 mode
+/// with its exact click hotspot anchored at `(10, 10)` inside the `38x42` canvas.
+class _VirtualCursorArrowPainter extends CustomPainter {
+  const _VirtualCursorArrowPainter({
+    required this.activePulse,
+    required this.dragLocked,
+  });
+
+  final bool activePulse;
+  final bool dragLocked;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const Offset tip = Offset(10.0, 10.0);
+
+    if (activePulse) {
+      final ringPaint = Paint()
+        ..color = dragLocked ? const Color(0x662577FF) : const Color(0x553B82F6)
+        ..style = PaintingStyle.fill;
+      canvas.drawCircle(tip, dragLocked ? 9.5 : 8.0, ringPaint);
+      final ringStroke = Paint()
+        ..color = const Color(0xE62577FF)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4;
+      canvas.drawCircle(tip, dragLocked ? 9.5 : 8.0, ringStroke);
+    }
+
+    final Path arrow = Path()
+      ..moveTo(tip.dx, tip.dy)
+      ..lineTo(tip.dx, tip.dy + 21.0)
+      ..lineTo(tip.dx + 5.6, tip.dy + 16.0)
+      ..lineTo(tip.dx + 9.4, tip.dy + 24.0)
+      ..lineTo(tip.dx + 12.6, tip.dy + 22.5)
+      ..lineTo(tip.dx + 8.8, tip.dy + 14.7)
+      ..lineTo(tip.dx + 15.6, tip.dy + 14.7)
+      ..close();
+
+    // Soft drop shadow for high visibility on both bright white pages and dark games.
+    canvas.drawPath(
+      arrow.shift(const Offset(1.0, 1.5)),
+      Paint()
+        ..color = const Color(0x66000000)
+        ..style = PaintingStyle.fill,
+    );
+
+    canvas.drawPath(
+      arrow,
+      Paint()
+        ..color = dragLocked ? const Color(0xFFDBEAFE) : Colors.white
+        ..style = PaintingStyle.fill,
+    );
+
+    canvas.drawPath(
+      arrow,
+      Paint()
+        ..color = dragLocked ? const Color(0xFF1D4ED8) : const Color(0xFF0F172A)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.65
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _VirtualCursorArrowPainter oldDelegate) {
+    return oldDelegate.activePulse != activePulse || oldDelegate.dragLocked != dragLocked;
   }
 }
