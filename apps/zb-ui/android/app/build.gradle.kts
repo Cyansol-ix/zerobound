@@ -27,10 +27,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
-    }
-
     signingConfigs {
         val ksPath = System.getenv("ZB_ANDROID_KEYSTORE_PATH")
         val ksPass = System.getenv("ZB_ANDROID_KEYSTORE_PASS")

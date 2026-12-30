@@ -152,6 +152,7 @@ pub(crate) fn hid_to_win_vk_scan_pure(hid: u16) -> (u16, u16, bool) {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn hid_to_win_vk_pure(hid: u16) -> (u16, bool) {
     let (vk, _scan, ext) = hid_to_win_vk_scan_pure(hid);
     (vk, ext)

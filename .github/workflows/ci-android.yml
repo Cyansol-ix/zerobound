@@ -119,13 +119,75 @@ jobs:
                    "${WORK_DIR}/android/app/src/main/res/values" \
                    "${WORK_DIR}/android/app/src/main/res/xml" \
                    "${WORK_DIR}/android/app/src/main/jniLibs/arm64-v8a"
-          cp apps/zb-ui/android/app/build.gradle.kts "${WORK_DIR}/android/app/build.gradle.kts"
           cp apps/zb-ui/android/app/proguard-rules.pro "${WORK_DIR}/android/app/proguard-rules.pro"
           cp apps/zb-ui/android/app/src/main/AndroidManifest.xml "${WORK_DIR}/android/app/src/main/AndroidManifest.xml"
           cp apps/zb-ui/android/app/src/main/kotlin/com/zerobound/client/*.kt "${WORK_DIR}/android/app/src/main/kotlin/com/zerobound/client/"
           cp apps/zb-ui/android/app/src/main/res/values/styles.xml "${WORK_DIR}/android/app/src/main/res/values/styles.xml"
           cp apps/zb-ui/android/app/src/main/res/xml/*.xml "${WORK_DIR}/android/app/src/main/res/xml/"
           cp apps/zb-ui/android/app/src/main/jniLibs/arm64-v8a/libzb_ffi.so "${WORK_DIR}/android/app/src/main/jniLibs/arm64-v8a/libzb_ffi.so"
+
+          # Patch flutter-generated app/build.gradle.kts in-place so AGP 9 / Kotlin 2 plugins
+          # match the installed Flutter SDK while enforcing com.zerobound.client, minSdk=29,
+          # arm64-v8a, R8 ProGuard, 16 KB jniLibs alignment, androidx.core, and optional keystore.
+          python3 - "${WORK_DIR}/android/app/build.gradle.kts" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          txt = open(path, "r", encoding="utf-8").read()
+          if "import java.io.File" not in txt:
+              txt = "import java.io.File\n" + txt
+          txt = re.sub(r'namespace\s*=\s*"[^"]*"', 'namespace = "com.zerobound.client"', txt)
+          txt = re.sub(r'applicationId\s*=\s*"[^"]*"', 'applicationId = "com.zerobound.client"', txt)
+          txt = re.sub(r'minSdk\s*=\s*[^\n]+', 'minSdk = 29', txt)
+          txt = re.sub(r'compileSdk\s*=\s*[^\n]+', 'compileSdk = 35', txt)
+          txt = re.sub(r'targetSdk\s*=\s*[^\n]+', 'targetSdk = 35', txt)
+          if "abiFilters" not in txt:
+              txt = txt.replace(
+                  'versionName = flutter.versionName',
+                  'versionName = flutter.versionName\n        ndk {\n            abiFilters += "arm64-v8a"\n        }',
+                  1,
+              )
+          release_block = '''signingConfigs {
+                  val ksPath = System.getenv("ZB_ANDROID_KEYSTORE_PATH")
+                  val ksPass = System.getenv("ZB_ANDROID_KEYSTORE_PASS")
+                  val keyAliasEnv = System.getenv("ZB_ANDROID_KEY_ALIAS")
+                  val keyPassEnv = System.getenv("ZB_ANDROID_KEY_PASS")
+                  if (!ksPath.isNullOrBlank() && File(ksPath).exists() &&
+                      !ksPass.isNullOrBlank() && !keyAliasEnv.isNullOrBlank() && !keyPassEnv.isNullOrBlank()
+                  ) {
+                      create("zbRelease") {
+                          storeFile = File(ksPath)
+                          storePassword = ksPass
+                          keyAlias = keyAliasEnv
+                          keyPassword = keyPassEnv
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      signingConfig = signingConfigs.findByName("zbRelease")
+                          ?: signingConfigs.getByName("debug")
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
+                  }
+              }
+
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = false
+                  }
+              }'''
+          txt = re.sub(r'buildTypes\s*\{[\s\S]*?\n    \}', release_block, txt, count=1)
+          if 'androidx.core:core-ktx' not in txt:
+              txt += '\n\ndependencies {\n    implementation("androidx.core:core-ktx:1.13.1")\n}\n'
+          open(path, "w", encoding="utf-8").write(txt)
+          print("=== Patched Android app/build.gradle.kts ===")
+          print(txt)
+          PY
 
           # Generate crisp ZeroBound launcher icons across Android mipmap densities
           ICON_SRC="apps/zb-ui/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png"
