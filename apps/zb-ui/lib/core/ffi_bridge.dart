@@ -329,39 +329,52 @@ class ZbFfiBridge {
       );
     }
 
-    final createFn = lib.lookupFunction<_RuntimeCreateNative, _RuntimeCreateDart>(
-      'zb_ffi_runtime_create',
-    );
-    final destroyFn = lib.lookupFunction<_RuntimeDestroyNative, _RuntimeDestroyDart>(
-      'zb_ffi_runtime_destroy',
-    );
-    final attachFn = lib.lookupFunction<_AttachNativeWindowNative, _AttachNativeWindowDart>(
-      'zb_ffi_attach_native_window',
-    );
-    final detachFn = lib.lookupFunction<_DetachNativeWindowNative, _DetachNativeWindowDart>(
-      'zb_ffi_detach_native_window',
-    );
-    final pushInputFn = lib.lookupFunction<_PushInputPacketNative, _PushInputPacketDart>(
-      'zb_push_input_packet',
-    );
-    final getMetricsFn = lib.lookupFunction<_GetSessionMetricsNative, _GetSessionMetricsDart>(
-      'zb_ffi_get_session_metrics',
-    );
-    final disconnectFn = lib.lookupFunction<_DisconnectHostNative, _DisconnectHostDart>(
-      'zb_ffi_disconnect_host',
-    );
+    try {
+      final createFn = lib.lookupFunction<_RuntimeCreateNative, _RuntimeCreateDart>(
+        'zb_ffi_runtime_create',
+      );
+      final destroyFn = lib.lookupFunction<_RuntimeDestroyNative, _RuntimeDestroyDart>(
+        'zb_ffi_runtime_destroy',
+      );
+      final attachFn = lib.lookupFunction<_AttachNativeWindowNative, _AttachNativeWindowDart>(
+        'zb_ffi_attach_native_window',
+      );
+      final detachFn = lib.lookupFunction<_DetachNativeWindowNative, _DetachNativeWindowDart>(
+        'zb_ffi_detach_native_window',
+      );
+      final pushInputFn = lib.lookupFunction<_PushInputPacketNative, _PushInputPacketDart>(
+        'zb_push_input_packet',
+      );
+      final getMetricsFn = lib.lookupFunction<_GetSessionMetricsNative, _GetSessionMetricsDart>(
+        'zb_ffi_get_session_metrics',
+      );
+      final disconnectFn = lib.lookupFunction<_DisconnectHostNative, _DisconnectHostDart>(
+        'zb_ffi_disconnect_host',
+      );
 
-    final handle = createFn();
-    return ZbFfiBridge._(
-      lib: lib,
-      runtimeHandle: handle,
-      destroyFn: destroyFn,
-      attachFn: attachFn,
-      detachFn: detachFn,
-      pushInputFn: pushInputFn,
-      getMetricsFn: getMetricsFn,
-      disconnectFn: disconnectFn,
-    );
+      final handle = createFn();
+      return ZbFfiBridge._(
+        lib: lib,
+        runtimeHandle: handle,
+        destroyFn: destroyFn,
+        attachFn: attachFn,
+        detachFn: detachFn,
+        pushInputFn: pushInputFn,
+        getMetricsFn: getMetricsFn,
+        disconnectFn: disconnectFn,
+      );
+    } on Object {
+      return ZbFfiBridge._(
+        lib: null,
+        runtimeHandle: ffi.nullptr,
+        destroyFn: null,
+        attachFn: null,
+        detachFn: null,
+        pushInputFn: null,
+        getMetricsFn: null,
+        disconnectFn: null,
+      );
+    }
   }
 
   static ffi.DynamicLibrary? _tryOpenLibrary() {

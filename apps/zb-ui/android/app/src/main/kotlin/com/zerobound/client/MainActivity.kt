@@ -21,6 +21,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -69,7 +70,7 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         init {
             try {
                 System.loadLibrary("zb_ffi")
-            } catch (_: UnsatisfiedLinkError) {
+            } catch (_: Throwable) {
                 // Native library is loaded when packaged with arm64-v8a Rust artifacts.
             }
         }
@@ -150,14 +151,20 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
-            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        try {
+            sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+                ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        } catch (t: Throwable) {
+            Log.w("ZeroBound", "SensorManager init skipped", t)
+        }
 
-        installZeroCopyVideoSurfaceUnderlay()
-        acquireWifiLowLatencyLock()
+        try {
+            installZeroCopyVideoSurfaceUnderlay()
+        } catch (t: Throwable) {
+            Log.e("ZeroBound", "installZeroCopyVideoSurfaceUnderlay failed", t)
+        }
     }
 
     private fun installZeroCopyVideoSurfaceUnderlay() {
@@ -169,7 +176,7 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(android.graphics.Color.BLACK)
+            setBackgroundColor(0xFFF5F6FA.toInt())
         }
 
         videoSurfaceView = SurfaceView(this).apply {
@@ -203,6 +210,7 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
     private fun configureTransparentFlutterSurface(view: View) {
         if (view is FlutterSurfaceView) {
+            view.setZOrderOnTop(false)
             view.setZOrderMediaOverlay(true)
             view.holder.setFormat(PixelFormat.TRANSLUCENT)
             return
@@ -270,6 +278,10 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 videoFillViewport = fill
                 liveClient?.stop()
                 liveClient = null
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (::rootFrame.isInitialized) {
+                    rootFrame.setBackgroundColor(android.graphics.Color.BLACK)
+                }
                 acquireWifiLowLatencyLock()
                 if (landscape) {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -326,6 +338,10 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                         if (res.ok) {
                             videoRemoteW = res.width
                             videoRemoteH = res.height
+                            targetStreamFps = fps.toFloat().coerceIn(30.0f, 240.0f)
+                            currentSurface?.let { s ->
+                                if (s.isValid) applySurfaceFrameRateHint(s, targetStreamFps)
+                            }
                             updateVideoSurfaceBounds()
                             result.success(
                                 mapOf(
@@ -339,6 +355,11 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                             if (liveClient === client) {
                                 liveClient = null
                             }
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            if (::rootFrame.isInitialized) {
+                                rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
+                            }
+                            releaseWifiLowLatencyLock()
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             result.success(
                                 mapOf(
@@ -356,6 +377,10 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 liveClient = null
                 pendingMicEnableAfterGrant = false
                 ioExecutor.execute { c?.stop() }
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (::rootFrame.isInitialized) {
+                    rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
+                }
                 releaseWifiLowLatencyLock()
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 result.success(null)
@@ -638,7 +663,9 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         val surface = holder.surface
         currentSurface = surface
         if (surface.isValid) {
-            applySurfaceFrameRateHint(surface, targetStreamFps)
+            if (liveClient != null || boundSessionId != 0L) {
+                applySurfaceFrameRateHint(surface, targetStreamFps)
+            }
             if (boundRuntimePtr != 0L && boundSessionId != 0L) {
                 safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
             }
@@ -649,7 +676,7 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val surface = holder.surface
         currentSurface = surface
-        if (surface.isValid) {
+        if (surface.isValid && (liveClient != null || boundSessionId != 0L)) {
             applySurfaceFrameRateHint(surface, targetStreamFps)
         }
     }
@@ -661,17 +688,21 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     }
 
     private fun applySurfaceFrameRateHint(surface: Surface, fps: Float) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            surface.setFrameRate(
-                fps,
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            surface.setFrameRate(
-                fps,
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-            )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    fps,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surface.setFrameRate(
+                    fps,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w("ZeroBound", "applySurfaceFrameRateHint skipped", t)
         }
     }
 
@@ -714,32 +745,40 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
     @Suppress("DEPRECATION")
     private fun acquireWifiLowLatencyLock() {
-        val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-        if (wifiLowLatencyLock == null) {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        try {
+            val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            if (wifiLowLatencyLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLowLatencyLock = wifiMgr.createWifiLock(mode, "ZeroBound:LowLatencyStream").apply {
+                    setReferenceCounted(false)
+                }
             }
-            wifiLowLatencyLock = wifiMgr.createWifiLock(mode, "ZeroBound:LowLatencyStream").apply {
-                setReferenceCounted(false)
+            if (wifiLowLatencyLock?.isHeld == false) {
+                wifiLowLatencyLock?.acquire()
             }
-        }
-        if (wifiLowLatencyLock?.isHeld == false) {
-            wifiLowLatencyLock?.acquire()
+        } catch (t: Throwable) {
+            Log.w("ZeroBound", "acquireWifiLowLatencyLock ignored", t)
         }
     }
 
     private fun releaseWifiLowLatencyLock() {
-        if (wifiLowLatencyLock?.isHeld == true) {
-            wifiLowLatencyLock?.release()
+        try {
+            if (wifiLowLatencyLock?.isHeld == true) {
+                wifiLowLatencyLock?.release()
+            }
+        } catch (t: Throwable) {
+            Log.w("ZeroBound", "releaseWifiLowLatencyLock ignored", t)
         }
     }
 
     // --- External Pointer Capture (FPS Relative Mouse) ---
 
     private fun setPointerCaptureEnabled(enabled: Boolean) {
-        if (pointerCaptured == enabled) return
+        if (pointerCaptured == enabled || !::videoSurfaceView.isInitialized) return
         pointerCaptured = enabled
         if (enabled) {
             videoSurfaceView.isFocusable = true

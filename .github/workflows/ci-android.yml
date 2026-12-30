@@ -114,7 +114,8 @@ jobs:
 
           # Overlay ZeroBound Android package com.zerobound.client, zero-copy SurfaceView Activity,
           # MediaCodec H.264/Audio client, FileProvider, ProGuard rules, and 16 KB aligned libzb_ffi.so
-          rm -rf "${WORK_DIR}/android/app/src/main/kotlin"
+          rm -rf "${WORK_DIR}/android/app/src/main/kotlin" \
+                 "${WORK_DIR}/android/app/src/main/res/values-night"
           mkdir -p "${WORK_DIR}/android/app/src/main/kotlin/com/zerobound/client" \
                    "${WORK_DIR}/android/app/src/main/res/values" \
                    "${WORK_DIR}/android/app/src/main/res/xml" \
