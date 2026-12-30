@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v0.1.1)"
+        description: "Release tag to create or update (e.g. v0.1.2)"
         required: true
-        default: "v0.1.1"
+        default: "v0.1.2"
 
 permissions:
   contents: write
@@ -77,10 +77,10 @@ jobs:
           ## ZeroBound V__VERSION__
 
           ### 更新内容
-          - **修复电脑端无法进入桌面 / 观看模式**：修复首次连接时因历史记录默认空列表为不可变 `const` 列表导致点击「进入桌面」与「观看」抛出 `UnsupportedError` 的问题。
-          - **修复 Android 端启动闪退**：补齐 `WAKE_LOCK` 权限、将 Wi-Fi 锁与 `Surface.setFrameRate` 延后至拉流时按需申请并增加异常兜底、修复深色模式启动主题。
-          - **升级入口按需展示**：PC 端左下角与移动端升级按钮仅在检测到新版本时显示，无新版本时保持界面简洁。
-          - **全键盘 & 鼠标 5 键拖拽控制**：修复 Win 中文输入法吞键与 Mac 焦点拦截，支持长按拖拽与完整键鼠状态。
+          - **修复 Mac / 安卓控制 Windows 鼠标失效**：在 Windows 被控端实现 4 级异步自校验鼠标注入引擎（消除 `SendInput` 静默丢弃与同步 `GetCursorPos` 拖拽竞态，兼容单屏/虚拟屏/高权限窗口与长按拖拽）。
+          - **修复 Windows 控制 macOS 无法拖动窗口**：修复 Win 控制端输入工作线程点击与移动队列乱序问题，补齐 macOS `CGEvent` 拖拽压力/连击字段，并在 `directPidMode` 下新增基于 `AXUIElement` 的实时窗口拖拽与边缘缩放。
+          - **全新安卓横屏控制页**：专为移动端打造零拷贝悬浮远控界面（左侧半透明状态数据、右侧黑底竖排快捷栏、右侧半透明滑出「操作」面板、`屏幕触控 / 鼠标指针` 切换、悬浮虚拟鼠标键与滚轮条、移动端快捷键盘条）。
+          - **持续在线升级**：支持三端应用内一键检测并下载升级至最新版本。
 
           ### 安装包说明
           - **Windows x64**：下载 `ZeroBound-__VERSION__-Windows-x64.zip` 解压运行 `ZeroBound.exe`

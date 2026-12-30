@@ -14,6 +14,7 @@ import 'features/discovery/all_devices_page.dart';
 import 'features/discovery/discovery_page.dart';
 import 'features/mobile/mobile_shell_page.dart';
 import 'features/settings/settings_page.dart';
+import 'features/viewer/mobile_viewer_overlay.dart';
 import 'features/viewer/viewer_overlay_page.dart';
 
 class _ViewerLaunchArgs {
@@ -706,6 +707,13 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
       builder: (BuildContext context, _) {
         final ctrl = widget.controller;
         if (_inViewerOverlay && ctrl.isStreaming) {
+          if (Platform.isAndroid) {
+            return MobileViewerOverlay(
+              controller: ctrl,
+              remoteHostName: _activeRemoteName,
+              onDisconnected: _closeViewerOverlay,
+            );
+          }
           return ViewerOverlayPage(
             controller: ctrl,
             remoteHostName: _activeRemoteName,

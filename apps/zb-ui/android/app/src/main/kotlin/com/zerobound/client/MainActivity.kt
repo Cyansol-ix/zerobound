@@ -31,6 +31,8 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.core.app.ActivityCompat
@@ -119,6 +121,8 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     private var videoRemoteW: Int = 1920
     private var videoRemoteH: Int = 1080
     private var videoFillViewport: Boolean = false
+    private var videoRightInsetPx: Int = 0
+    private var videoBottomInsetPx: Int = 0
     private var pendingMicRemoteAudio: Boolean = true
     private var pendingMicEnableAfterGrant: Boolean = false
 
@@ -279,6 +283,7 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 liveClient?.stop()
                 liveClient = null
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setImmersiveSystemBars(true)
                 if (::rootFrame.isInitialized) {
                     rootFrame.setBackgroundColor(android.graphics.Color.BLACK)
                 }
@@ -356,6 +361,9 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                                 liveClient = null
                             }
                             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            setImmersiveSystemBars(false)
+                            videoRightInsetPx = 0
+                            videoBottomInsetPx = 0
                             if (::rootFrame.isInitialized) {
                                 rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
                             }
@@ -378,11 +386,15 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 pendingMicEnableAfterGrant = false
                 ioExecutor.execute { c?.stop() }
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setImmersiveSystemBars(false)
+                videoRightInsetPx = 0
+                videoBottomInsetPx = 0
                 if (::rootFrame.isInitialized) {
                     rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
                 }
                 releaseWifiLowLatencyLock()
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                updateVideoSurfaceBounds()
                 result.success(null)
             }
 
@@ -440,6 +452,16 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                     "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
+                result.success(null)
+            }
+
+            "setVideoInsets" -> {
+                val rightDp = (call.argument<Number>("rightDp"))?.toFloat() ?: 0f
+                val bottomDp = (call.argument<Number>("bottomDp"))?.toFloat() ?: 0f
+                val density = resources.displayMetrics.density
+                videoRightInsetPx = (rightDp.coerceAtLeast(0f) * density).roundToInt()
+                videoBottomInsetPx = (bottomDp.coerceAtLeast(0f) * density).roundToInt()
+                updateVideoSurfaceBounds()
                 result.success(null)
             }
 
@@ -514,11 +536,40 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         return model
     }
 
+    private fun setImmersiveSystemBars(immersive: Boolean) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val ctrl = window.insetsController ?: return
+                if (immersive) {
+                    ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    ctrl.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    ctrl.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (immersive) {
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                        View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                } else {
+                    View.SYSTEM_UI_FLAG_VISIBLE
+                }
+            }
+        } catch (_: Throwable) {
+            // Non-fatal on restricted system UIs.
+        }
+    }
+
     private fun updateVideoSurfaceBounds() {
         if (!::rootFrame.isInitialized || !::videoSurfaceView.isInitialized) return
-        val cw = rootFrame.width
-        val ch = rootFrame.height
-        if (cw <= 0 || ch <= 0) return
+        val cw = (rootFrame.width - videoRightInsetPx).coerceAtLeast(1)
+        val ch = (rootFrame.height - videoBottomInsetPx).coerceAtLeast(1)
+        if (rootFrame.width <= 0 || rootFrame.height <= 0) return
         val rw = videoRemoteW.coerceAtLeast(1)
         val rh = videoRemoteH.coerceAtLeast(1)
 
@@ -538,12 +589,21 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 targetH = (cw / videoRatio).roundToInt().coerceIn(1, ch)
             }
         }
+        val marginLeft = ((cw - targetW) / 2).coerceAtLeast(0)
+        val marginTop = ((ch - targetH) / 2).coerceAtLeast(0)
         val lp = (videoSurfaceView.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
-        if (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER) {
+            ?: FrameLayout.LayoutParams(targetW, targetH, Gravity.TOP or Gravity.LEFT)
+        if (lp.width != targetW ||
+            lp.height != targetH ||
+            lp.gravity != (Gravity.TOP or Gravity.LEFT) ||
+            lp.leftMargin != marginLeft ||
+            lp.topMargin != marginTop
+        ) {
             lp.width = targetW
             lp.height = targetH
-            lp.gravity = Gravity.CENTER
+            lp.gravity = Gravity.TOP or Gravity.LEFT
+            lp.leftMargin = marginLeft
+            lp.topMargin = marginTop
             videoSurfaceView.layoutParams = lp
         }
     }

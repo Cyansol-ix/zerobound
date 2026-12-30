@@ -1,7 +1,7 @@
 /// Canonical ZeroBound application version & release endpoints (starting at V0.1.0).
-const String kAppVersion = '0.1.1';
+const String kAppVersion = '0.1.2';
 const String kAppVersionLabel = 'V$kAppVersion';
-const int kAppBuildNumber = 2;
+const int kAppBuildNumber = 3;
 
 /// Primary update metadata endpoint hosted on ZeroBound Cloudflare Signal Worker.
 const String kUpdateManifestUrl = 'https://zb-signal.168211.xyz/api/v1/releases/latest';

@@ -357,8 +357,10 @@ class SessionController extends ChangeNotifier {
 
   bool _relativePointerLocked = false;
   bool _privacyScreenEnabled = false;
-  bool _hudVisible = Platform.isAndroid;
-  TouchInteractionMode _touchMode = TouchInteractionMode.directTouch;
+  bool _hudVisible = false;
+  TouchInteractionMode _touchMode = Platform.isAndroid
+      ? TouchInteractionMode.trackpadPointer
+      : TouchInteractionMode.directTouch;
   ZbModifierMappingProfile _modifierProfile = ZbModifierMappingProfile.productivitySwap;
   HudLayoutProfile _activeHudProfile = HudLayoutProfile.presetFpsShooter();
   GyroAimSettings _gyroSettings = const GyroAimSettings();
@@ -445,6 +447,21 @@ class SessionController extends ChangeNotifier {
       await _androidVideoChannel.invokeMethod<void>(
         'setOrientation',
         <String, Object>{'mode': mode},
+      );
+    } on Object {
+      // Ignore when channel unavailable in tests.
+    }
+  }
+
+  Future<void> setAndroidVideoInsets({double rightDp = 0.0, double bottomDp = 0.0}) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _androidVideoChannel.invokeMethod<void>(
+        'setVideoInsets',
+        <String, Object>{
+          'rightDp': rightDp,
+          'bottomDp': bottomDp,
+        },
       );
     } on Object {
       // Ignore when channel unavailable in tests.

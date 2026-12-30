@@ -340,6 +340,144 @@ pub(crate) fn map_win_abs_to_virtual_desk_pure(
     (px, py, abs_dx, abs_dy)
 }
 
+/// Adaptive Windows mouse injection tier escalated ONLY when a prior `SendInput` fails
+/// to move the OS cursor after an asynchronous >= 14 ms RIT settle window (eliminating
+/// both 1 us `GetCursorPos` drag-breaking races and silent `SendInput` cursor freezes).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WinMouseMoveTier {
+    /// Primary hardware RIT `SendInput` (`ABSOLUTE` on single primary monitor; `+VIRTUALDESK` on multi-monitor).
+    SendInputPrimary = 0,
+    /// Alternate `SendInput` flipping `VIRTUALDESK` + re-attaching active WinSta0 input desktop.
+    SendInputAltFlag = 1,
+    /// Closed-loop relative hardware RIT `SendInput(MOUSEEVENTF_MOVE)` (preserves native drag & submenus).
+    SendInputRelative = 2,
+    /// Guaranteed `SetCursorPos` fallback (survives UIPI & strict filter drivers) + `mouse_event` assist.
+    SetCursorPosFallback = 3,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl WinMouseMoveTier {
+    const fn next(self) -> Self {
+        match self {
+            Self::SendInputPrimary => Self::SendInputAltFlag,
+            Self::SendInputAltFlag => Self::SendInputRelative,
+            Self::SendInputRelative | Self::SetCursorPosFallback => Self::SetCursorPosFallback,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct PendingWinCursorProbe {
+    origin_x: i32,
+    origin_y: i32,
+    target_x: i32,
+    target_y: i32,
+    sent_us: u64,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct WinCursorHealthTracker {
+    tier: WinMouseMoveTier,
+    fail_streak: u8,
+    tier_entered_us: u64,
+    pending: Option<PendingWinCursorProbe>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl WinCursorHealthTracker {
+    const SETTLE_US: u64 = 14_000;
+    const RECOVERY_PROBE_US: u64 = 4_000_000;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            tier: WinMouseMoveTier::SendInputPrimary,
+            fail_streak: 0,
+            tier_entered_us: 0,
+            pending: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn tier(&self) -> WinMouseMoveTier {
+        self.tier
+    }
+
+    /// Evaluates whether the previous asynchronous `SendInput` move actually converged after
+    /// `SETTLE_US` (14 ms). Returns `(current_tier, should_reattach_input_desktop)`.
+    pub(crate) fn evaluate_before_input(
+        &mut self,
+        actual_pos: Option<(i32, i32)>,
+        now_us: u64,
+        any_button_down: bool,
+    ) -> (WinMouseMoveTier, bool) {
+        let mut reattach = false;
+        if let Some(p) = self.pending {
+            if now_us.saturating_sub(p.sent_us) >= Self::SETTLE_US {
+                self.pending = None;
+                if let Some((ax, ay)) = actual_pos {
+                    let moved = (ax - p.origin_x).abs().max((ay - p.origin_y).abs());
+                    let dist = (ax - p.target_x).abs().max((ay - p.target_y).abs());
+                    let requested = (p.target_x - p.origin_x)
+                        .abs()
+                        .max((p.target_y - p.origin_y).abs());
+                    if requested >= 10 && moved < 3 && dist > 8 {
+                        self.fail_streak = self.fail_streak.saturating_add(1);
+                        if self.fail_streak >= 2 {
+                            self.fail_streak = 0;
+                            self.tier = self.tier.next();
+                            self.tier_entered_us = now_us;
+                            reattach = true;
+                        }
+                    } else {
+                        self.fail_streak = 0;
+                    }
+                }
+            }
+        } else if self.tier != WinMouseMoveTier::SendInputPrimary
+            && !any_button_down
+            && now_us.saturating_sub(self.tier_entered_us) >= Self::RECOVERY_PROBE_US
+        {
+            // Periodically probe Tier 0 while idle so transient UIPI elevation self-heals.
+            self.tier = WinMouseMoveTier::SendInputPrimary;
+            self.fail_streak = 0;
+            self.tier_entered_us = now_us;
+        }
+        (self.tier, reattach)
+    }
+
+    pub(crate) fn record_send_result(
+        &mut self,
+        sent_ok: bool,
+        origin: Option<(i32, i32)>,
+        target: (i32, i32),
+        now_us: u64,
+    ) {
+        if !sent_ok {
+            self.fail_streak = 0;
+            self.tier = self.tier.next();
+            self.tier_entered_us = now_us;
+            self.pending = None;
+            return;
+        }
+        if self.tier != WinMouseMoveTier::SetCursorPosFallback && self.pending.is_none() {
+            if let Some((ox, oy)) = origin {
+                let req = (target.0 - ox).abs().max((target.1 - oy).abs());
+                if req >= 10 {
+                    self.pending = Some(PendingWinCursorProbe {
+                        origin_x: ox,
+                        origin_y: oy,
+                        target_x: target.0,
+                        target_y: target.1,
+                        sent_us: now_us,
+                    });
+                }
+            }
+        }
+    }
+}
+
 const INPUT_SET_CONFIG: u8 = 5;
 const INPUT_SET_QUALITY: u8 = 6;
 const INPUT_REQUEST_IDR: u8 = 7;
@@ -420,6 +558,14 @@ async fn handle_live_client(
     ok_resp[6..8].copy_from_slice(&(scr_h as u16).to_le_bytes());
     stream.write_all(&ok_resp).await?;
     stream.flush().await?;
+
+    struct HeldInputReleaseGuard;
+    impl Drop for HeldInputReleaseGuard {
+        fn drop(&mut self) {
+            platform::release_held_inputs();
+        }
+    }
+    let _release_guard = HeldInputReleaseGuard;
 
     let (mut reader, mut writer) = stream.into_split();
 
@@ -674,6 +820,7 @@ async fn handle_live_client(
                 _ => break,
             }
         }
+        platform::release_held_inputs();
         drop(mic_up_tx);
         drop(active_file);
     });
@@ -897,6 +1044,8 @@ async fn handle_live_client(
     }
 
     input_task.abort();
+    let _ = input_task.await;
+    platform::release_held_inputs();
     Ok(())
 }
 
@@ -1913,14 +2062,15 @@ mod platform {
         }
     }
 
+    static MAC_LAST_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static MAC_LAST_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static MAC_LEFT_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static MAC_RIGHT_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
-        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
         ensure_accessibility_prompted();
 
-        static LAST_X: AtomicI32 = AtomicI32::new(0);
-        static LAST_Y: AtomicI32 = AtomicI32::new(0);
-        static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
-        static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
         static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
         static CLICK_COUNT: AtomicI32 = AtomicI32::new(1);
 
@@ -1942,12 +2092,12 @@ mod platform {
                 INPUT_MOUSE_ABS => {
                     let x = ((a.clamp(0, 65535) as f64) / 65535.0) * (scr_w as f64);
                     let y = ((b.clamp(0, 65535) as f64) / 65535.0) * (scr_h as f64);
-                    LAST_X.store(x.round() as i32, Ordering::Relaxed);
-                    LAST_Y.store(y.round() as i32, Ordering::Relaxed);
+                    MAC_LAST_X.store(x.round() as i32, Ordering::Relaxed);
+                    MAC_LAST_Y.store(y.round() as i32, Ordering::Relaxed);
                     let pt = CGPoint { x, y };
-                    let (ev_type, btn) = if LEFT_DOWN.load(Ordering::Relaxed) {
+                    let (ev_type, btn) = if MAC_LEFT_DOWN.load(Ordering::Relaxed) {
                         (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
-                    } else if RIGHT_DOWN.load(Ordering::Relaxed) {
+                    } else if MAC_RIGHT_DOWN.load(Ordering::Relaxed) {
                         (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
                     } else {
                         let _ = CGWarpMouseCursorPosition(pt);
@@ -1962,8 +2112,8 @@ mod platform {
                 }
                 INPUT_MOUSE_BTN => {
                     let pt = CGPoint {
-                        x: LAST_X.load(Ordering::Relaxed) as f64,
-                        y: LAST_Y.load(Ordering::Relaxed) as f64,
+                        x: MAC_LAST_X.load(Ordering::Relaxed) as f64,
+                        y: MAC_LAST_Y.load(Ordering::Relaxed) as f64,
                     };
                     let pressed = b != 0;
                     // Track double-click state within 450ms for macOS Finder/apps.
@@ -1984,9 +2134,9 @@ mod platform {
                         CLICK_COUNT.load(Ordering::Relaxed).max(1)
                     };
                     if a == 0 {
-                        LEFT_DOWN.store(pressed, Ordering::Relaxed);
+                        MAC_LEFT_DOWN.store(pressed, Ordering::Relaxed);
                     } else if a == 1 {
-                        RIGHT_DOWN.store(pressed, Ordering::Relaxed);
+                        MAC_RIGHT_DOWN.store(pressed, Ordering::Relaxed);
                     }
                     // HudMouseButton: 0 = left, 1 = right, 2 = middle
                     let (ev_type, btn) = match a {
@@ -2041,6 +2191,40 @@ mod platform {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub fn release_held_inputs() {
+        use std::sync::atomic::Ordering;
+        const K_CG_SESSION_EVENT_TAP: u32 = 1;
+        const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+        const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+
+        let rel_left = MAC_LEFT_DOWN.swap(false, Ordering::AcqRel);
+        let rel_right = MAC_RIGHT_DOWN.swap(false, Ordering::AcqRel);
+        if !rel_left && !rel_right {
+            return;
+        }
+        let pt = CGPoint {
+            x: MAC_LAST_X.load(Ordering::Relaxed) as f64,
+            y: MAC_LAST_Y.load(Ordering::Relaxed) as f64,
+        };
+        // SAFETY: Posts synthetic mouse-up events for any held buttons on disconnect and releases them.
+        unsafe {
+            if rel_left {
+                let ev = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_LEFT_MOUSE_UP, pt, 0);
+                if !ev.is_null() {
+                    CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+                    CFRelease(ev);
+                }
+            }
+            if rel_right {
+                let ev = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_RIGHT_MOUSE_UP, pt, 1);
+                if !ev.is_null() {
+                    CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+                    CFRelease(ev);
+                }
             }
         }
     }
@@ -2160,6 +2344,18 @@ mod platform {
         fn SetCursorPos(x: i32, y: i32) -> i32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
+        fn mouse_event(dw_flags: u32, dx: i32, dy: i32, dw_data: u32, dw_extra_info: usize);
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
+        fn GetThreadDesktop(dw_thread_id: u32) -> *mut c_void;
+        fn GetUserObjectInformationW(
+            h_obj: *mut c_void,
+            n_index: i32,
+            pv_info: *mut c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
+        fn SetThreadDesktop(h_desktop: *mut c_void) -> i32;
+        fn CloseDesktop(h_desktop: *mut c_void) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     }
@@ -2206,6 +2402,7 @@ mod platform {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
         fn GlobalSize(hmem: *mut c_void) -> usize;
@@ -2445,6 +2642,181 @@ mod platform {
     static CAP_ORIGIN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     static CAP_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static CAP_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static HELD_MOUSE_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static HELD_KEY_HIDS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    static CURSOR_HEALTH: std::sync::Mutex<WinCursorHealthTracker> =
+        std::sync::Mutex::new(WinCursorHealthTracker::new());
+
+    fn mono_now_us() -> u64 {
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+
+    struct ThreadOwnedDesktop(std::cell::Cell<*mut c_void>);
+
+    impl ThreadOwnedDesktop {
+        const fn new() -> Self {
+            Self(std::cell::Cell::new(std::ptr::null_mut()))
+        }
+
+        fn replace(&self, new_hdesk: *mut c_void) {
+            let prev = self.0.replace(new_hdesk);
+            if !prev.is_null() {
+                // SAFETY: `prev` was previously opened by `OpenInputDesktop` and is no longer
+                // bound to this thread because `SetThreadDesktop(new_hdesk)` already succeeded.
+                unsafe {
+                    let _ = CloseDesktop(prev);
+                }
+            }
+        }
+    }
+
+    impl Drop for ThreadOwnedDesktop {
+        fn drop(&mut self) {
+            let h = self.0.replace(std::ptr::null_mut());
+            if !h.is_null() {
+                // SAFETY: Best-effort close on thread teardown for owned `OpenInputDesktop` handle.
+                unsafe {
+                    let _ = CloseDesktop(h);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static OWNED_INPUT_DESKTOP: ThreadOwnedDesktop = const { ThreadOwnedDesktop::new() };
+    }
+
+    fn read_desktop_name(hdesk: *mut c_void) -> Option<([u16; 128], usize)> {
+        if hdesk.is_null() {
+            return None;
+        }
+        const UOI_NAME: i32 = 2;
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        // SAFETY: `buf` is valid writable memory of size `size_of_val(&buf)` bytes.
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr().cast::<c_void>(),
+                std::mem::size_of_val(&buf) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let units = ((needed as usize) / 2).min(buf.len());
+        Some((buf, units))
+    }
+
+    fn sync_thread_to_input_desktop() {
+        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)
+        const ACCESS: u32 = 0x0181;
+        // SAFETY: Opens the active interactive WinSta0 input desktop; compares UOI_NAME against
+        // the calling thread's current desktop so `CloseDesktop` is never called on an in-use
+        // handle (zero HDESK kernel handle leak per AGENTS.md §2.3).
+        unsafe {
+            let hdesk = OpenInputDesktop(0, 0, ACCESS);
+            if hdesk.is_null() {
+                return;
+            }
+            let cur = GetThreadDesktop(GetCurrentThreadId());
+            if let (Some((a_buf, a_len)), Some((b_buf, b_len))) =
+                (read_desktop_name(cur), read_desktop_name(hdesk))
+            {
+                if a_len == b_len && a_buf[..a_len] == b_buf[..b_len] {
+                    let _ = CloseDesktop(hdesk);
+                    return;
+                }
+            }
+            if SetThreadDesktop(hdesk) != 0 {
+                OWNED_INPUT_DESKTOP.with(|slot| slot.replace(hdesk));
+            } else {
+                let _ = CloseDesktop(hdesk);
+            }
+        }
+    }
+
+    pub fn release_held_inputs() {
+        const INPUT_MOUSE: u32 = 0;
+        const INPUT_KEYBOARD: u32 = 1;
+        const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+        const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+        const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+        const MOUSEEVENTF_XUP: u32 = 0x0100;
+        const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+        let mask = HELD_MOUSE_MASK.swap(0, std::sync::atomic::Ordering::AcqRel);
+        let btns: [(u8, u32, u32); 5] = [
+            (0, MOUSEEVENTF_LEFTUP, 0),
+            (1, MOUSEEVENTF_RIGHTUP, 0),
+            (2, MOUSEEVENTF_MIDDLEUP, 0),
+            (3, MOUSEEVENTF_XUP, 1),
+            (4, MOUSEEVENTF_XUP, 2),
+        ];
+        for (bit, flag, mdata) in btns {
+            if (mask & (1u8 << bit)) != 0 {
+                let inp = WinInput {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: std::mem::ManuallyDrop::new(MouseInput {
+                            dx: 0,
+                            dy: 0,
+                            mouse_data: mdata,
+                            dw_flags: flag,
+                            time: 0,
+                            dw_extra_info: 0,
+                        }),
+                    },
+                };
+                // SAFETY: Valid Win32 `INPUT` struct releasing a previously held button.
+                unsafe {
+                    if SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32) == 0 {
+                        mouse_event(flag, 0, 0, mdata, 0);
+                    }
+                }
+            }
+        }
+        let keys: Vec<u16> = match HELD_KEY_HIDS.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => Vec::new(),
+        };
+        for hid in keys.into_iter().rev() {
+            let (vk, fixed_scan, is_extended) = hid_to_win_vk_scan_pure(hid);
+            if vk == 0 {
+                continue;
+            }
+            let scan = if fixed_scan != 0 {
+                fixed_scan
+            } else {
+                // SAFETY: Pure read-only Win32 virtual-key lookup.
+                unsafe { MapVirtualKeyW(u32::from(vk), 0) as u16 }
+            };
+            let mut flags = KEYEVENTF_KEYUP;
+            if is_extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let inp = WinInput {
+                r#type: INPUT_KEYBOARD,
+                u: InputUnion {
+                    ki: std::mem::ManuallyDrop::new(KeybdInput {
+                        w_vk: vk,
+                        w_scan: scan,
+                        dw_flags: flags,
+                        time: 0,
+                        dw_extra_info: 0,
+                    }),
+                },
+            };
+            // SAFETY: Valid Win32 `INPUT` struct releasing a previously held key.
+            unsafe {
+                let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
+            }
+        }
+    }
 
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
         use std::sync::atomic::{AtomicI32, Ordering};
@@ -2484,33 +2856,137 @@ mod platform {
         const SM_CXVIRTUALSCREEN: i32 = 78;
         const SM_CYVIRTUALSCREEN: i32 = 79;
 
-        let move_cursor_reliable = |px: i32, py: i32, abs_dx: i32, abs_dy: i32| {
-            // SendInput() is asynchronous into Windows' kernel Raw Input Thread (RIT).
-            // NEVER query GetCursorPos() immediately after SendInput() and overwrite with
-            // SetCursorPos() — doing so destroys WM_MOUSEMOVE drag continuity, window titlebar
-            // dragging, text selection, and cascading submenu hover tracking!
-            let mv_vd = WinInput {
+        let read_cursor_pos = || -> Option<(i32, i32)> {
+            let mut cur = WinPoint {
+                x: i32::MIN,
+                y: i32::MIN,
+            };
+            // SAFETY: `cur` is a valid stack-allocated `POINT`.
+            if unsafe { GetCursorPos(&mut cur) != 0 } {
+                Some((cur.x, cur.y))
+            } else {
+                None
+            }
+        };
+
+        let send_abs_mouse = |abs_dx: i32, abs_dy: i32, use_virtual_desk: bool| -> bool {
+            let flags = if use_virtual_desk {
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+            } else {
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+            };
+            let mv = WinInput {
                 r#type: INPUT_MOUSE,
                 u: InputUnion {
                     mi: std::mem::ManuallyDrop::new(MouseInput {
                         dx: abs_dx,
                         dy: abs_dy,
                         mouse_data: 0,
-                        dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        dw_flags: flags,
                         time: 0,
                         dw_extra_info: 0,
                     }),
                 },
             };
-            // SAFETY: `mv_vd` is a properly initialized Win32 `INPUT` struct.
-            let sent = unsafe { SendInput(1, &mv_vd, std::mem::size_of::<WinInput>() as i32) };
-            if sent > 0 {
-                return;
+            // SAFETY: `mv` is a properly initialized Win32 `INPUT` struct (40 bytes on x64).
+            unsafe { SendInput(1, &mv, std::mem::size_of::<WinInput>() as i32) > 0 }
+        };
+
+        let send_rel_mouse = |dx: i32, dy: i32| -> bool {
+            let mv = WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: std::mem::ManuallyDrop::new(MouseInput {
+                        dx,
+                        dy,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    }),
+                },
+            };
+            // SAFETY: `mv` is a properly initialized Win32 `INPUT` struct.
+            unsafe { SendInput(1, &mv, std::mem::size_of::<WinInput>() as i32) > 0 }
+        };
+
+        let move_cursor_adaptive = |px: i32,
+                                    py: i32,
+                                    abs_dx: i32,
+                                    abs_dy: i32,
+                                    is_primary_single: bool,
+                                    cur_pos: Option<(i32, i32)>| {
+            let now_us = mono_now_us();
+            let any_btn = HELD_MOUSE_MASK.load(Ordering::Relaxed) != 0;
+            let (tier, reattach) = match CURSOR_HEALTH.lock() {
+                Ok(mut h) => h.evaluate_before_input(cur_pos, now_us, any_btn),
+                Err(_) => (WinMouseMoveTier::SendInputPrimary, false),
+            };
+            if reattach {
+                sync_thread_to_input_desktop();
             }
-            // Only fall back to SetCursorPos if the kernel actually rejected SendInput (e.g. UIPI).
-            // SAFETY: Standard Win32 cursor positioning API.
-            unsafe {
-                let _ = SetCursorPos(px, py);
+
+            let sent_ok = match tier {
+                WinMouseMoveTier::SendInputPrimary => {
+                    // On single primary monitors, `MOVE | ABSOLUTE` without `VIRTUALDESK`
+                    // avoids mouse filter/VDD quirks while preserving 100% native RIT dragging!
+                    send_abs_mouse(abs_dx, abs_dy, !is_primary_single)
+                }
+                WinMouseMoveTier::SendInputAltFlag => {
+                    if is_primary_single {
+                        send_abs_mouse(abs_dx, abs_dy, true)
+                    } else if let Some((cx, cy)) = cur_pos {
+                        // On multi-monitor / Super Screen topologies, never drop VIRTUALDESK with
+                        // virtual-desktop coords (which would map onto monitor 0); step straight to
+                        // closed-loop hardware relative motion!
+                        let dx = (px - cx).clamp(-2048, 2048);
+                        let dy = (py - cy).clamp(-2048, 2048);
+                        if dx == 0 && dy == 0 {
+                            true
+                        } else {
+                            send_rel_mouse(dx, dy)
+                        }
+                    } else {
+                        send_abs_mouse(abs_dx, abs_dy, true)
+                    }
+                }
+                WinMouseMoveTier::SendInputRelative => {
+                    if let Some((cx, cy)) = cur_pos {
+                        let dx = (px - cx).clamp(-2048, 2048);
+                        let dy = (py - cy).clamp(-2048, 2048);
+                        if dx == 0 && dy == 0 {
+                            true
+                        } else {
+                            send_rel_mouse(dx, dy)
+                        }
+                    } else {
+                        send_abs_mouse(abs_dx, abs_dy, !is_primary_single)
+                    }
+                }
+                WinMouseMoveTier::SetCursorPosFallback => {
+                    // Guaranteed cursor movement even when UIPI or a driver filter blocks SendInput.
+                    // SAFETY: Standard Win32 cursor positioning API.
+                    unsafe {
+                        let _ = SetCursorPos(px, py);
+                        if any_btn {
+                            // Trigger live WM_MOUSEMOVE during drags without conflicting double-warps.
+                            mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0);
+                        }
+                    }
+                    true
+                }
+            };
+
+            if !sent_ok {
+                sync_thread_to_input_desktop();
+                // Immediate fallback so this exact move event is never lost on SendInput()==0.
+                // SAFETY: Standard Win32 cursor positioning API.
+                unsafe {
+                    let _ = SetCursorPos(px, py);
+                }
+            }
+            if let Ok(mut h) = CURSOR_HEALTH.lock() {
+                h.record_send_result(sent_ok, cur_pos, (px, py), now_us);
             }
         };
 
@@ -2530,17 +3006,63 @@ mod platform {
                 );
                 let prev_x = LAST_TARGET_X.swap(px, Ordering::Relaxed);
                 let prev_y = LAST_TARGET_Y.swap(py, Ordering::Relaxed);
-                let mut cur = WinPoint { x: i32::MIN, y: i32::MIN };
-                // SAFETY: `cur` is a valid stack-allocated `POINT`.
-                let have_cur = unsafe { GetCursorPos(&mut cur) != 0 };
-                if prev_x == px && prev_y == py && have_cur && cur.x == px && cur.y == py {
+                let cur_pos = read_cursor_pos();
+                if prev_x == px && prev_y == py && cur_pos == Some((px, py)) {
                     return;
                 }
-                move_cursor_reliable(px, py, abs_dx, abs_dy);
+                let is_primary_single = origin_x == 0
+                    && origin_y == 0
+                    && vx == 0
+                    && vy == 0
+                    && vw == eff_w as i32
+                    && vh == eff_h as i32;
+                move_cursor_adaptive(px, py, abs_dx, abs_dy, is_primary_single, cur_pos);
                 return;
             }
             INPUT_MOUSE_BTN => {
                 let pressed = b != 0;
+                let btn_bit: u8 = match a {
+                    0..=4 => 1u8 << (a as u8),
+                    _ => 0,
+                };
+                if btn_bit != 0 {
+                    if pressed {
+                        HELD_MOUSE_MASK.fetch_or(btn_bit, Ordering::AcqRel);
+                    } else {
+                        HELD_MOUSE_MASK.fetch_and(!btn_bit, Ordering::AcqRel);
+                    }
+                }
+                // Check async health (never 1us race!) and only position via SetCursorPos when
+                // we are already in SetCursorPosFallback (so RIT drag & cascading submenus never break).
+                let cur_pos = read_cursor_pos();
+                let now_us = mono_now_us();
+                let (tier, reattach) = match CURSOR_HEALTH.lock() {
+                    Ok(mut h) => h.evaluate_before_input(
+                        cur_pos,
+                        now_us,
+                        HELD_MOUSE_MASK.load(Ordering::Relaxed) != 0,
+                    ),
+                    Err(_) => (WinMouseMoveTier::SendInputPrimary, false),
+                };
+                if reattach {
+                    sync_thread_to_input_desktop();
+                }
+                if tier == WinMouseMoveTier::SetCursorPosFallback {
+                    let tx = LAST_TARGET_X.load(Ordering::Relaxed);
+                    let ty = LAST_TARGET_Y.load(Ordering::Relaxed);
+                    if tx != i32::MIN && ty != i32::MIN {
+                        let drifted = cur_pos
+                            .map(|(cx, cy)| (cx - tx).abs() > 2 || (cy - ty).abs() > 2)
+                            .unwrap_or(true);
+                        if drifted {
+                            // SAFETY: Fallback positioning when SendInput movement was proven blocked.
+                            unsafe {
+                                let _ = SetCursorPos(tx, ty);
+                            }
+                        }
+                    }
+                }
+
                 // HudMouseButton: 0 = left, 1 = right, 2 = middle, 3 = X1 (Back), 4 = X2 (Forward)
                 let (btn_flag, mdata) = match a {
                     0 => (if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0u32),
@@ -2550,9 +3072,7 @@ mod platform {
                     4 => (if pressed { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 2u32),
                     _ => (if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0u32),
                 };
-                // Pure button event without SetCursorPos/extra move so both long-press drags and
-                // cascading submenus stay rock-solid!
-                WinInput {
+                let btn_inp = WinInput {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
                         mi: std::mem::ManuallyDrop::new(MouseInput {
@@ -2564,7 +3084,17 @@ mod platform {
                             dw_extra_info: 0,
                         }),
                     },
+                };
+                // SAFETY: `btn_inp` is a properly initialized Win32 `INPUT` struct.
+                unsafe {
+                    if SendInput(1, &btn_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
+                        sync_thread_to_input_desktop();
+                        if SendInput(1, &btn_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
+                            mouse_event(btn_flag, 0, 0, mdata, 0);
+                        }
+                    }
                 }
+                return;
             }
             INPUT_MOUSE_WHEEL => {
                 if b != 0 {
@@ -2583,7 +3113,10 @@ mod platform {
                     };
                     // SAFETY: `v_inp` is a properly initialized Win32 `INPUT` struct.
                     unsafe {
-                        let _ = SendInput(1, &v_inp, std::mem::size_of::<WinInput>() as i32);
+                        if SendInput(1, &v_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
+                            sync_thread_to_input_desktop();
+                            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (b.saturating_mul(120)) as u32, 0);
+                        }
                     }
                 }
                 if a != 0 {
@@ -2602,15 +3135,34 @@ mod platform {
                     };
                     // SAFETY: `h_inp` is a properly initialized Win32 `INPUT` struct.
                     unsafe {
-                        let _ = SendInput(1, &h_inp, std::mem::size_of::<WinInput>() as i32);
+                        if SendInput(1, &h_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
+                            sync_thread_to_input_desktop();
+                            mouse_event(
+                                MOUSEEVENTF_HWHEEL,
+                                0,
+                                0,
+                                (a.saturating_mul(120)) as u32,
+                                0,
+                            );
+                        }
                     }
                 }
                 return;
             }
             INPUT_KEY => {
-                let (vk, fixed_scan, is_extended) = hid_to_win_vk_scan_pure((a & 0xFF) as u16);
+                let hid = (a & 0xFF) as u16;
+                let (vk, fixed_scan, is_extended) = hid_to_win_vk_scan_pure(hid);
                 if vk == 0 {
                     return;
+                }
+                if let Ok(mut g) = HELD_KEY_HIDS.lock() {
+                    if b != 0 {
+                        if !g.contains(&hid) {
+                            g.push(hid);
+                        }
+                    } else {
+                        g.retain(|&k| k != hid);
+                    }
                 }
                 let scan = if fixed_scan != 0 {
                     fixed_scan
@@ -2639,7 +3191,10 @@ mod platform {
         };
         // SAFETY: `inp` is a properly initialized Win32 `INPUT` struct.
         unsafe {
-            let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
+            if SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32) == 0 {
+                sync_thread_to_input_desktop();
+                let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
+            }
         }
     }
 
@@ -3233,6 +3788,7 @@ mod platform {
         None
     }
     pub fn inject_input(_kind: u8, _a: i32, _b: i32, _scr_w: u32, _scr_h: u32) {}
+    pub fn release_held_inputs() {}
     #[allow(clippy::too_many_arguments)]
     pub fn try_spawn_h264_capture(
         _stop: Arc<std::sync::atomic::AtomicBool>,
@@ -3418,5 +3974,41 @@ mod file_transfer_tests {
         let landed_x = -1920 + (abs_dx as i64 * 6400) / 65536;
         let landed_y = (abs_dy as i64 * 1440) / 65536;
         assert_eq!((landed_x, landed_y), (1920 + 2559, 1439));
+    }
+
+    #[test]
+    fn win_cursor_health_tracker_never_races_and_escalates_on_silent_drop() {
+        let mut t = WinCursorHealthTracker::new();
+        assert_eq!(t.tier(), WinMouseMoveTier::SendInputPrimary);
+
+        // 1. Healthy RIT move: checked within 2ms (before 14ms settle) must NOT escalate
+        let (tier, reattach) = t.evaluate_before_input(Some((100, 100)), 1_000, false);
+        assert_eq!((tier, reattach), (WinMouseMoveTier::SendInputPrimary, false));
+        t.record_send_result(true, Some((100, 100)), (300, 300), 1_000);
+        let (tier, reattach) = t.evaluate_before_input(Some((100, 100)), 3_000, true);
+        assert_eq!((tier, reattach), (WinMouseMoveTier::SendInputPrimary, false));
+        // After 15ms, cursor landed at target -> stays on Tier 0!
+        let (tier, reattach) = t.evaluate_before_input(Some((300, 300)), 16_000, true);
+        assert_eq!((tier, reattach), (WinMouseMoveTier::SendInputPrimary, false));
+
+        // 2. Silent drop (SendInput returned >0, cursor frozen after 14ms x2) -> escalates 0->1->2->3
+        for expected in [
+            WinMouseMoveTier::SendInputAltFlag,
+            WinMouseMoveTier::SendInputRelative,
+            WinMouseMoveTier::SetCursorPosFallback,
+        ] {
+            let base = 100_000 + (expected as u64) * 100_000;
+            t.record_send_result(true, Some((100, 100)), (400, 400), base);
+            let (_, r1) = t.evaluate_before_input(Some((100, 100)), base + 15_000, false);
+            assert!(!r1);
+            t.record_send_result(true, Some((100, 100)), (450, 450), base + 15_000);
+            let (next_tier, r2) = t.evaluate_before_input(Some((100, 100)), base + 30_000, false);
+            assert_eq!(next_tier, expected);
+            assert!(r2);
+        }
+
+        // 3. After 4s idle (no buttons down), probes Tier 0 again so transient UIPI self-heals!
+        let (healed_tier, _) = t.evaluate_before_input(Some((450, 450)), 5_000_000, false);
+        assert_eq!(healed_tier, WinMouseMoveTier::SendInputPrimary);
     }
 }

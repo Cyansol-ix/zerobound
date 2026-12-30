@@ -5786,13 +5786,16 @@ struct ZbWinNativeViewer {
                            has_pending_move || !input_queue.empty();
                 });
                 if (stop_flag.load(std::memory_order_acquire)) break;
-                if (has_pending_move) {
-                    batch.push_back(PendingInputPkt{1, pending_move_x, pending_move_y});
-                    has_pending_move = false;
-                }
+                // Strictly preserve FIFO order: pre-click/pre-release moves were already flushed
+                // into `input_queue` ahead of button/key events, so any remaining `has_pending_move`
+                // occurred AFTER queued events and MUST be dispatched AFTER them!
                 while (!input_queue.empty()) {
                     batch.push_back(input_queue.front());
                     input_queue.pop_front();
+                }
+                if (has_pending_move) {
+                    batch.push_back(PendingInputPkt{1, pending_move_x, pending_move_y});
+                    has_pending_move = false;
                 }
             }
             if (!batch.empty()) {

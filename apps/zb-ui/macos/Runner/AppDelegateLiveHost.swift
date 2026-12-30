@@ -439,6 +439,258 @@ private enum MacInputBridge {
         let isWindowServer: Bool
     }
 
+    enum AxDragMode {
+        case move
+        case resize(left: Bool, right: Bool, top: Bool, bottom: Bool)
+    }
+
+    struct AxWindowDragSession {
+        let axWindow: AXUIElement
+        let windowId: CGWindowID
+        let mode: AxDragMode
+        let initialOrigin: CGPoint
+        let initialSize: CGSize
+        let downPt: CGPoint
+        let requireStuckCheck: Bool
+        var activated: Bool
+    }
+
+    private static let nonDraggableAxRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField",
+        "AXTab", "AXTabGroup", "AXTabButton", "AXRadioButton", "AXPopUpButton",
+        "AXMenuButton", "AXMenuItem", "AXCheckBox", "AXSlider", "AXScrollBar",
+        "AXLink", "AXWebArea", "AXImage", "AXTable", "AXOutline", "AXList",
+        "AXCell", "AXRow", "AXSegmentedControl", "AXIncrementor", "AXColorWell",
+        "AXDisclosureTriangle",
+    ]
+
+    private static func copyAxString(_ el: AXUIElement, _ attr: String) -> String? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+              let s = val as? String else {
+            return nil
+        }
+        return s
+    }
+
+    private static func copyAxPoint(_ el: AXUIElement, _ attr: String) -> CGPoint? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+              let cf = val, CFGetTypeID(cf) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axVal = unsafeBitCast(cf, to: AXValue.self)
+        var pt = CGPoint.zero
+        return AXValueGetValue(axVal, .cgPoint, &pt) ? pt : nil
+    }
+
+    private static func copyAxSize(_ el: AXUIElement, _ attr: String) -> CGSize? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+              let cf = val, CFGetTypeID(cf) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axVal = unsafeBitCast(cf, to: AXValue.self)
+        var sz = CGSize.zero
+        return AXValueGetValue(axVal, .cgSize, &sz) ? sz : nil
+    }
+
+    private static func isAxAttrSettable(_ el: AXUIElement, _ attr: String) -> Bool {
+        var settable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(el, attr as CFString, &settable) == .success && settable.boolValue
+    }
+
+    /// Prepares an Accessibility (`AXUIElement`) window move/resize session when LMB is pressed
+    /// on a window's titlebar or resize border. Enables 120 FPS window dragging/resizing even
+    /// when `directPidMode` (`CGEventPostToPid`) is active or WindowServer rejects synthetic drags.
+    static func prepareAxWindowDrag(at pt: CGPoint, hit: HitWindow?, requireStuckCheck: Bool) -> AxWindowDragSession? {
+        guard AXIsProcessTrusted(),
+              let h = hit,
+              h.pid > 0,
+              h.layer == 0,
+              !h.isWindowServer,
+              h.bounds.width >= 80.0,
+              h.bounds.height >= 40.0 else {
+            return nil
+        }
+        let nearLeft = abs(pt.x - h.bounds.minX) <= 7.0
+        let nearRight = abs(pt.x - h.bounds.maxX) <= 7.0
+        let nearTop = abs(pt.y - h.bounds.minY) <= 5.0
+        let nearBottom = abs(pt.y - h.bounds.maxY) <= 7.0
+        let isResize = nearLeft || nearRight || nearTop || nearBottom
+
+        if !isResize {
+            // Only arm titlebar move within standard titlebar chrome, excluding traffic-light buttons.
+            let inOuterStrip = pt.y >= h.bounds.minY && pt.y <= (h.bounds.minY + 52.0)
+            let onTrafficLights = pt.x < (h.bounds.minX + 76.0) && pt.y < (h.bounds.minY + 34.0)
+            guard inOuterStrip && !onTrafficLights else { return nil }
+        }
+
+        let appAx = AXUIElementCreateApplication(h.pid)
+        AXUIElementSetMessagingTimeout(appAx, 0.04)
+
+        var hitElem: AXUIElement?
+        let elemStatus = AXUIElementCopyElementAtPosition(appAx, Float(pt.x), Float(pt.y), &hitElem)
+        var axWin: AXUIElement?
+        if elemStatus == .success, let el = hitElem {
+            // Enforce per-element 40ms AX IPC timeout so hung apps never stall inputQueue.
+            AXUIElementSetMessagingTimeout(el, 0.04)
+            let role = copyAxString(el, kAXRoleAttribute) ?? ""
+            if !isResize {
+                if nonDraggableAxRoles.contains(role) {
+                    return nil
+                }
+                if role == "AXStaticText" {
+                    if pt.y > (h.bounds.minY + 36.0) {
+                        return nil
+                    }
+                    var parentRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
+                       let pf = parentRef, CFGetTypeID(pf) == AXUIElementGetTypeID() {
+                        let parentEl = unsafeBitCast(pf, to: AXUIElement.self)
+                        AXUIElementSetMessagingTimeout(parentEl, 0.04)
+                        let parentRole = copyAxString(parentEl, kAXRoleAttribute) ?? ""
+                        if nonDraggableAxRoles.contains(parentRole) {
+                            return nil
+                        }
+                    }
+                }
+                // For generic container roles (`AXWindow`/`AXGroup`), keep strictly inside the top
+                // 36pt titlebar strip so browser URL bars & editor tabs below y+36 are never captured.
+                if role != "AXTitleBar" && role != "AXToolbar" && pt.y > (h.bounds.minY + 36.0) {
+                    return nil
+                }
+            }
+            if role == "AXWindow" {
+                axWin = el
+            } else {
+                var winRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
+                   let wf = winRef, CFGetTypeID(wf) == AXUIElementGetTypeID() {
+                    axWin = unsafeBitCast(wf, to: AXUIElement.self)
+                }
+            }
+        }
+        // Fallback: match the target window by live bounds inside app's AXWindows list.
+        if axWin == nil {
+            if !isResize && pt.y > (h.bounds.minY + 36.0) {
+                return nil
+            }
+            var winsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appAx, kAXWindowsAttribute as CFString, &winsRef) == .success,
+               let wins = winsRef as? [AXUIElement] {
+                for w in wins {
+                    AXUIElementSetMessagingTimeout(w, 0.04)
+                    if let wp = copyAxPoint(w, kAXPositionAttribute),
+                       let ws = copyAxSize(w, kAXSizeAttribute),
+                       abs(wp.x - h.bounds.origin.x) <= 6.0,
+                       abs(wp.y - h.bounds.origin.y) <= 6.0,
+                       abs(ws.width - h.bounds.width) <= 8.0,
+                       abs(ws.height - h.bounds.height) <= 8.0 {
+                        axWin = w
+                        break
+                    }
+                }
+            }
+        }
+        guard let targetWin = axWin else { return nil }
+        AXUIElementSetMessagingTimeout(targetWin, 0.04)
+        guard let curOrigin = copyAxPoint(targetWin, kAXPositionAttribute),
+              let curSize = copyAxSize(targetWin, kAXSizeAttribute),
+              curSize.width >= 60.0, curSize.height >= 40.0 else {
+            return nil
+        }
+
+        let mode: AxDragMode
+        if isResize {
+            guard isAxAttrSettable(targetWin, kAXSizeAttribute) else { return nil }
+            mode = .resize(left: nearLeft, right: nearRight, top: nearTop, bottom: nearBottom)
+        } else {
+            guard isAxAttrSettable(targetWin, kAXPositionAttribute) else { return nil }
+            mode = .move
+        }
+
+        return AxWindowDragSession(
+            axWindow: targetWin,
+            windowId: h.windowId,
+            mode: mode,
+            initialOrigin: curOrigin,
+            initialSize: curSize,
+            downPt: pt,
+            requireStuckCheck: requireStuckCheck,
+            activated: false
+        )
+    }
+
+    enum AxDragUpdateResult {
+        case waiting
+        case applied(CGRect)
+        case cancelledByNative
+    }
+
+    static func updateAxWindowDrag(
+        _ drag: inout AxWindowDragSession,
+        currentPt pt: CGPoint,
+        displayBounds: CGRect
+    ) -> AxDragUpdateResult {
+        let dx = pt.x - drag.downPt.x
+        let dy = pt.y - drag.downPt.y
+        if !drag.activated {
+            let threshold: CGFloat = drag.requireStuckCheck ? 12.0 : 3.0
+            guard hypot(dx, dy) >= threshold else { return .waiting }
+            if let live = liveBounds(forWindowId: drag.windowId) {
+                let movedNative = hypot(live.origin.x - drag.initialOrigin.x, live.origin.y - drag.initialOrigin.y)
+                let resizedNative = abs(live.width - drag.initialSize.width) + abs(live.height - drag.initialSize.height)
+                if movedNative >= 2.0 || resizedNative >= 2.0 {
+                    return .cancelledByNative
+                }
+            }
+            drag.activated = true
+        }
+
+        switch drag.mode {
+        case .move:
+            let minY = displayBounds.origin.y + 24.0
+            var newOrigin = CGPoint(
+                x: (drag.initialOrigin.x + dx).rounded(),
+                y: max(minY, (drag.initialOrigin.y + dy).rounded())
+            )
+            if let posVal = AXValueCreate(.cgPoint, &newOrigin) {
+                AXUIElementSetAttributeValue(drag.axWindow, kAXPositionAttribute as CFString, posVal)
+            }
+            return .applied(CGRect(origin: newOrigin, size: drag.initialSize))
+
+        case .resize(let left, let right, let top, let bottom):
+            var newOrigin = drag.initialOrigin
+            var newSize = drag.initialSize
+            let minW: CGFloat = 200.0
+            let minH: CGFloat = 120.0
+            if right {
+                newSize.width = max(minW, (drag.initialSize.width + dx).rounded())
+            } else if left {
+                let maxShift = drag.initialSize.width - minW
+                let shift = min(maxShift, dx.rounded())
+                newOrigin.x = drag.initialOrigin.x + shift
+                newSize.width = drag.initialSize.width - shift
+            }
+            if bottom {
+                newSize.height = max(minH, (drag.initialSize.height + dy).rounded())
+            } else if top {
+                let maxShift = drag.initialSize.height - minH
+                let shift = min(maxShift, dy.rounded())
+                newOrigin.y = max(displayBounds.origin.y + 24.0, drag.initialOrigin.y + shift)
+                newSize.height = max(minH, drag.initialSize.height - (newOrigin.y - drag.initialOrigin.y))
+            }
+            if left || top, let posVal = AXValueCreate(.cgPoint, &newOrigin) {
+                AXUIElementSetAttributeValue(drag.axWindow, kAXPositionAttribute as CFString, posVal)
+            }
+            if let sizeVal = AXValueCreate(.cgSize, &newSize) {
+                AXUIElementSetAttributeValue(drag.axWindow, kAXSizeAttribute as CFString, sizeVal)
+            }
+            return .applied(CGRect(origin: newOrigin, size: newSize))
+        }
+    }
+
     static let ownPid: pid_t = getpid()
     // CoreGraphics CGEventField 51 maps directly to NSEvent.windowNumber across CGEventPostToPid.
     static let windowNumberEventField = CGEventField(rawValue: 51)
@@ -1092,6 +1344,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var cachedHitPos: CGPoint = .zero
     private var dragTargetWindow: MacInputBridge.HitWindow? = nil
     private var dragBoundsRefreshTime: CFAbsoluteTime = 0
+    private var axWindowDrag: MacInputBridge.AxWindowDragSession? = nil
     private var lastFocusedWindow: MacInputBridge.HitWindow? = nil
     private var lastFocusedEpoch: UInt64 = 0
     private var lastKeyTarget: (pid: pid_t, wid: CGWindowID)? = nil
@@ -2631,7 +2884,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             lastTapListCheckTime = now
         }
 
-        let anyButtonDown = leftDown || rightDown || middleDown
+        let anyButtonDown = leftDown || rightDown || middleDown || btn3Down || btn4Down
+        // Never flip delivery modes mid-drag while a mouse button is held down!
+        if anyButtonDown && !isPress {
+            return
+        }
         let cursorVisible = MacInputBridge.isCursorVisible()
         if !cursorVisible && !anyButtonDown && (now - lastCursorWakeTime) >= 0.50 {
             lastCursorWakeTime = now
@@ -2768,7 +3025,36 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             let dragNum: Int64? = anyButtonDown ? activeButtonEventNum : nil
 
-            if directPidMode {
+            // Apply real-time Accessibility window move/resize assist whenever active (fixes window
+            // dragging in `directPidMode` and whenever WindowServer suppresses synthetic titlebar drags).
+            var handledByAxDirect = false
+            if leftDown, var axDrag = axWindowDrag {
+                let res = MacInputBridge.updateAxWindowDrag(&axDrag, currentPt: pt, displayBounds: displayBounds)
+                switch res {
+                case .waiting:
+                    axWindowDrag = axDrag
+                case .applied(let newBounds):
+                    axWindowDrag = axDrag
+                    if var drag = dragTargetWindow {
+                        drag.bounds = newBounds
+                        dragTargetWindow = drag
+                    }
+                    if directPidMode {
+                        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                        CGDisplayMoveCursorToPoint(
+                            CGMainDisplayID(),
+                            CGPoint(x: x - displayBounds.origin.x, y: y - displayBounds.origin.y)
+                        )
+                        handledByAxDirect = true
+                    }
+                case .cancelledByNative:
+                    axWindowDrag = nil
+                }
+            }
+
+            if handledByAxDirect {
+                // Cursor and AX window position already updated at full frame rate above.
+            } else if directPidMode {
                 CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
                 CGDisplayMoveCursorToPoint(
                     CGMainDisplayID(),
@@ -2809,12 +3095,14 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             } else {
-                let needOrigin = (pendingVerifyOrigin == nil)
+                let needOrigin = !anyButtonDown && (pendingVerifyOrigin == nil)
                 let preLoc = needOrigin ? CGEvent(source: nil)?.location : nil
                 if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                     stampMouseEvent(ev, deltaX: dx, deltaY: dy, eventNum: dragNum)
                     if anyButtonDown {
                         ev.setIntegerValueField(.mouseEventButtonNumber, value: dragBtnNum)
+                        ev.setIntegerValueField(.mouseEventClickState, value: leftDown ? clickCount : 1)
+                        ev.setDoubleValueField(.mouseEventPressure, value: 1.0)
                     }
                     ev.post(tap: .cghidEventTap)
                 }
@@ -2954,6 +3242,11 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                     lastMoveEventTime = now
                 }
+                if pressed && a == 0 && evClickCount == 1 {
+                    axWindowDrag = MacInputBridge.prepareAxWindowDrag(at: pt, hit: hit, requireStuckCheck: false)
+                } else if !pressed && a == 0 {
+                    axWindowDrag = nil
+                }
                 if let ev = MacInputBridge.makeDirectMouseCGEvent(
                     cgType: evType,
                     button: btn,
@@ -2976,6 +3269,12 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             } else {
+                // Native `.cghidEventTap` mode drives WindowServer drags directly with pressure +
+                // clickState fields below, so never arm AX drag override here (prevents Chromium/
+                // Electron tab-strip or address-bar false captures).
+                if !pressed && a == 0 {
+                    axWindowDrag = nil
+                }
                 if !nowAnyButtonDown {
                     dragTargetWindow = nil
                 }
@@ -2990,6 +3289,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     stampMouseEvent(ev, deltaX: 0, deltaY: 0, eventNum: evNum)
                     ev.setIntegerValueField(.mouseEventClickState, value: evClickCount)
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(a))
+                    ev.setDoubleValueField(.mouseEventPressure, value: pressed ? 1.0 : 0.0)
                     ev.post(tap: .cghidEventTap)
                 }
             }
@@ -3125,6 +3425,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         activeModifiers = []
         pressedKeyCodes.removeAll(keepingCapacity: false)
         dragTargetWindow = nil
+        axWindowDrag = nil
         lastFocusedWindow = nil
         lastKeyTarget = nil
         inputStateLock.unlock()
