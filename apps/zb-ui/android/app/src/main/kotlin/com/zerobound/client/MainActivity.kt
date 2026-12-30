@@ -1,18 +1,27 @@
 package com.zerobound.client
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.graphics.PixelFormat
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CombinedVibration
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
+import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -23,6 +32,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.android.FlutterSurfaceView
 import io.flutter.embedding.android.RenderMode
@@ -30,6 +42,8 @@ import io.flutter.embedding.android.TransparencyMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -47,6 +61,9 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     companion object {
         private const val SURFACE_CHANNEL = "com.zerobound/native_surface"
         private const val PERIPHERALS_CHANNEL = "com.zerobound/android_peripherals"
+        private const val LIVE_VIDEO_CHANNEL = "com.zerobound/android_video"
+        private const val UPDATER_CHANNEL = "com.zerobound/android_updater"
+        private const val REQ_RECORD_AUDIO = 4799
         private const val GYRO_DEADZONE_RAD_S = 0.015f
 
         init {
@@ -92,6 +109,17 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
     private var surfaceChannel: MethodChannel? = null
     private var peripheralsChannel: MethodChannel? = null
+    private var liveVideoChannel: MethodChannel? = null
+    private var updaterChannel: MethodChannel? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var liveClient: AndroidLiveClient? = null
+    private var videoRemoteW: Int = 1920
+    private var videoRemoteH: Int = 1080
+    private var videoFillViewport: Boolean = false
+    private var pendingMicRemoteAudio: Boolean = true
+    private var pendingMicEnableAfterGrant: Boolean = false
 
     private var currentSurface: Surface? = null
     private var boundRuntimePtr: Long = 0L
@@ -147,11 +175,18 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         videoSurfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
             )
             holder.addCallback(this@MainActivity)
             setOnCapturedPointerListener { _, event ->
                 handleCapturedPointerEvent(event)
+            }
+        }
+
+        rootFrame.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                updateVideoSurfaceBounds()
             }
         }
 
@@ -197,6 +232,320 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         ).also { channel ->
             channel.setMethodCallHandler { call, result ->
                 handlePeripheralsMethodCall(call, result)
+            }
+        }
+
+        liveVideoChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            LIVE_VIDEO_CHANNEL
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                handleLiveVideoMethodCall(call, result)
+            }
+        }
+
+        updaterChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            UPDATER_CHANNEL
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                handleUpdaterMethodCall(call, result)
+            }
+        }
+    }
+
+    private fun handleLiveVideoMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "start" -> {
+                val host = call.argument<String>("host") ?: "127.0.0.1"
+                val port = (call.argument<Number>("port"))?.toInt() ?: 47990
+                val pin = call.argument<String>("pin") ?: "000000"
+                val width = (call.argument<Number>("width"))?.toInt() ?: 0
+                val fps = (call.argument<Number>("fps"))?.toInt() ?: 60
+                val quality = (call.argument<Number>("quality"))?.toInt() ?: 85
+                val fill = call.argument<Boolean>("fill") ?: false
+                val remoteAudio = call.argument<Boolean>("remoteAudioEnabled") ?: true
+                val landscape = call.argument<Boolean>("landscape") ?: true
+
+                videoFillViewport = fill
+                liveClient?.stop()
+                liveClient = null
+                acquireWifiLowLatencyLock()
+                if (landscape) {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+
+                val client = AndroidLiveClient(
+                    host = host,
+                    port = port,
+                    pin6 = pin,
+                    requestedWidth = width,
+                    targetFps = fps,
+                    quality = quality,
+                    remoteAudioInit = remoteAudio,
+                    surfaceProvider = { currentSurface },
+                    onResolutionChanged = { w, h ->
+                        mainHandler.post {
+                            videoRemoteW = w
+                            videoRemoteH = h
+                            updateVideoSurfaceBounds()
+                        }
+                    },
+                    onMetrics = { curFps, kbps, rttMs, rw, rh ->
+                        mainHandler.post {
+                            liveVideoChannel?.invokeMethod(
+                                "onMetrics",
+                                mapOf(
+                                    "fps" to curFps,
+                                    "bitrateKbps" to kbps,
+                                    "rttMs" to rttMs,
+                                    "remoteW" to rw,
+                                    "remoteH" to rh
+                                )
+                            )
+                        }
+                    },
+                    onAudioStatus = { statusMap ->
+                        mainHandler.post {
+                            liveVideoChannel?.invokeMethod("onAudioStatus", statusMap)
+                        }
+                    },
+                    onDisconnected = { reason ->
+                        mainHandler.post {
+                            liveVideoChannel?.invokeMethod(
+                                "onDisconnected",
+                                mapOf("reason" to (reason ?: ""))
+                            )
+                        }
+                    }
+                )
+                liveClient = client
+                ioExecutor.execute {
+                    val res = client.connectAndStart()
+                    mainHandler.post {
+                        if (res.ok) {
+                            videoRemoteW = res.width
+                            videoRemoteH = res.height
+                            updateVideoSurfaceBounds()
+                            result.success(
+                                mapOf(
+                                    "ok" to true,
+                                    "width" to res.width,
+                                    "height" to res.height,
+                                    "rttMs" to res.rttMs
+                                )
+                            )
+                        } else {
+                            if (liveClient === client) {
+                                liveClient = null
+                            }
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            result.success(
+                                mapOf(
+                                    "ok" to false,
+                                    "error" to (res.error ?: "连接失败")
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            "stop" -> {
+                val c = liveClient
+                liveClient = null
+                pendingMicEnableAfterGrant = false
+                ioExecutor.execute { c?.stop() }
+                releaseWifiLowLatencyLock()
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                result.success(null)
+            }
+
+            "sendInput" -> {
+                val kind = (call.argument<Number>("kind"))?.toInt() ?: 0
+                val a = (call.argument<Number>("a"))?.toInt() ?: 0
+                val b = (call.argument<Number>("b"))?.toInt() ?: 0
+                liveClient?.sendInput(kind, a, b)
+                result.success(null)
+            }
+
+            "setAudioConfig" -> {
+                val remoteAudio = call.argument<Boolean>("remoteAudioEnabled") ?: true
+                val mic = call.argument<Boolean>("micEnabled") ?: false
+                if (mic) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        pendingMicRemoteAudio = remoteAudio
+                        pendingMicEnableAfterGrant = true
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            REQ_RECORD_AUDIO
+                        )
+                        result.success(null)
+                        return
+                    }
+                    liveClient?.setAudioConfig(remoteAudio, true, hasMicPermission = true)
+                } else {
+                    pendingMicEnableAfterGrant = false
+                    liveClient?.setAudioConfig(remoteAudio, false, hasMicPermission = false)
+                }
+                result.success(null)
+            }
+
+            "setFillViewport" -> {
+                videoFillViewport = call.argument<Boolean>("fill") ?: false
+                updateVideoSurfaceBounds()
+                result.success(null)
+            }
+
+            "setViewOnly" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                liveClient?.setViewOnly(enabled)
+                result.success(null)
+            }
+
+            "setOrientation" -> {
+                val mode = call.argument<String>("mode") ?: "auto"
+                requestedOrientation = when (mode) {
+                    "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+                result.success(null)
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun handleUpdaterMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "getAppDirs" -> {
+                val model = buildDeviceDisplayName()
+                result.success(
+                    mapOf(
+                        "filesDir" to filesDir.absolutePath,
+                        "cacheDir" to cacheDir.absolutePath,
+                        "deviceModel" to model
+                    )
+                )
+            }
+
+            "getUpdateCacheDir" -> {
+                val dir = File(cacheDir, "updates")
+                if (!dir.exists()) dir.mkdirs()
+                result.success(dir.absolutePath)
+            }
+
+            "installApk" -> {
+                val apkPath = call.argument<String>("path") ?: ""
+                val apkFile = File(apkPath)
+                if (!apkFile.exists()) {
+                    result.error("NOT_FOUND", "APK 文件不存在", null)
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !packageManager.canRequestPackageInstalls()
+                ) {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(permIntent)
+                    result.success(mapOf("needsPermission" to true))
+                    return
+                }
+                val contentUri = FileProvider.getUriForFile(
+                    this,
+                    "$packageName.fileprovider",
+                    apkFile
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(installIntent)
+                result.success(mapOf("needsPermission" to false))
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun buildDeviceDisplayName(): String {
+        val brand = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        if (model.isEmpty()) return "Android 设备"
+        if (brand.isNotEmpty() && !model.startsWith(brand, ignoreCase = true)) {
+            return "${brand.replaceFirstChar { it.uppercase() }} $model"
+        }
+        return model
+    }
+
+    private fun updateVideoSurfaceBounds() {
+        if (!::rootFrame.isInitialized || !::videoSurfaceView.isInitialized) return
+        val cw = rootFrame.width
+        val ch = rootFrame.height
+        if (cw <= 0 || ch <= 0) return
+        val rw = videoRemoteW.coerceAtLeast(1)
+        val rh = videoRemoteH.coerceAtLeast(1)
+
+        val targetW: Int
+        val targetH: Int
+        if (videoFillViewport) {
+            targetW = cw
+            targetH = ch
+        } else {
+            val containerRatio = cw.toDouble() / ch.toDouble()
+            val videoRatio = rw.toDouble() / rh.toDouble()
+            if (containerRatio > videoRatio) {
+                targetH = ch
+                targetW = (ch * videoRatio).roundToInt().coerceIn(1, cw)
+            } else {
+                targetW = cw
+                targetH = (cw / videoRatio).roundToInt().coerceIn(1, ch)
+            }
+        }
+        val lp = (videoSurfaceView.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(targetW, targetH, Gravity.CENTER)
+        if (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            videoSurfaceView.layoutParams = lp
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO && pendingMicEnableAfterGrant) {
+            pendingMicEnableAfterGrant = false
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            liveClient?.setAudioConfig(
+                pendingMicRemoteAudio,
+                granted,
+                hasMicPermission = granted
+            )
+            if (!granted) {
+                liveVideoChannel?.invokeMethod(
+                    "onAudioStatus",
+                    mapOf(
+                        "micPermissionDenied" to true,
+                        "error" to "未授予麦克风权限，已保持静音"
+                    )
+                )
             }
         }
     }
@@ -293,6 +642,7 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
             if (boundRuntimePtr != 0L && boundSessionId != 0L) {
                 safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
             }
+            liveClient?.onSurfaceAvailable(surface)
         }
     }
 
@@ -305,16 +655,22 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        liveClient?.onSurfaceDestroyed()
         detachCurrentSurface()
         currentSurface = null
     }
 
     private fun applySurfaceFrameRateHint(surface: Surface, fps: Float) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             surface.setFrameRate(
                 fps,
                 Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                 Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            surface.setFrameRate(
+                fps,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
             )
         }
     }
@@ -595,6 +951,10 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     }
 
     override fun onDestroy() {
+        val c = liveClient
+        liveClient = null
+        c?.stop()
+        ioExecutor.shutdownNow()
         setGyroAimActive(false)
         releaseWifiLowLatencyLock()
         detachCurrentSurface()

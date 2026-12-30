@@ -1,0 +1,100 @@
+name: Release ZeroBound (Windows + macOS + Android)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    uses: ./.github/workflows/ci-windows.yml
+    secrets: inherit
+
+  macos:
+    uses: ./.github/workflows/ci-macos.yml
+    secrets: inherit
+
+  android:
+    uses: ./.github/workflows/ci-android.yml
+    secrets: inherit
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    runs-on: ubuntu-latest
+    needs: [windows, macos, android]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows ZIP artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zerobound-windows-x64-zip
+          path: release-assets
+
+      - name: Download macOS DMG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zerobound-macos-universal-dmg
+          path: release-assets
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zerobound-android-arm64-apk
+          path: release-assets
+
+      - name: Assemble release assets & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-final
+          find release-assets -type f \( -name 'ZeroBound-*.zip' -o -name 'ZeroBound-*.dmg' -o -name 'ZeroBound-*.apk' \) -exec cp {} release-final/ \;
+          ls -lh release-final/
+          (cd release-final && sha256sum ZeroBound-* > SHA256SUMS.txt)
+          cat release-final/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          fi
+          VERSION="${TAG#v}"
+          NOTES="$(cat <<EOF
+          ## ZeroBound V${VERSION}
+
+          ### 更新内容
+          - **全键盘 & 鼠标完整控制**：修复 Windows 中文输入法拦截字母键及 macOS 焦点吞键问题；修复 Windows/macOS 鼠标长按拖拽与 5 键组合按键状态。
+          - **在线升级体系（V0.1.0 起步）**：新增 PC 左下角与移动端内置在线检查与一键覆盖升级；支持 macOS 持久证书签名，升级不掉录屏与辅助功能权限。
+          - **全新 PC & 移动端 UI**：PC 账号管理与升级入口整合至左下角；新增 Android arm64-v8a 零拷贝硬解客户端与移动端三栏界面（我的设备 / 远程协助 / 我的）。
+
+          ### 安装包说明
+          - **Windows x64**：下载 \`ZeroBound-${VERSION}-Windows-x64.zip\` 解压运行 \`ZeroBound.exe\`
+          - **macOS Universal (Apple Silicon + Intel)**：下载 \`ZeroBound-${VERSION}-universal.dmg\` 拖入「应用程序」
+          - **Android (arm64-v8a, Android 10+)**：下载 \`ZeroBound-${VERSION}-arm64.apk\` 直接安装测试
+          EOF
+          )"
+          NOTES="$(printf '%s\n' "${NOTES}" | sed 's/^          //')"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-final/* --clobber
+            gh release edit "${TAG}" --title "ZeroBound V${VERSION}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" release-final/* \
+              --title "ZeroBound V${VERSION}" \
+              --notes "${NOTES}" \
+              --latest
+          fi

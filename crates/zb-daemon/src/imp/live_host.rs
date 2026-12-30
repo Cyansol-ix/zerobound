@@ -44,68 +44,117 @@ pub(crate) fn fnv1a_64_clip(kind: u8, data: &[u8]) -> u64 {
     h
 }
 
-/// Maps USB HID Usage Page 0x07 scancodes (including full Numpad, F1-F24, navigation, and
-/// extended keys) to Windows Virtual-Key codes plus `KEYEVENTF_EXTENDEDKEY` flag.
+/// Maps USB HID Usage Page 0x07 scancodes (including full Numpad, F1-F24, navigation, modifiers,
+/// and extended keys) to exact `(Windows VK, PS/2 Set-1 Hardware ScanCode, KEYEVENTF_EXTENDEDKEY)`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn hid_to_win_vk_scan_pure(hid: u16) -> (u16, u16, bool) {
+    match hid {
+        0x04 => (0x41, 0x1E, false), // A
+        0x05 => (0x42, 0x30, false), // B
+        0x06 => (0x43, 0x2E, false), // C
+        0x07 => (0x44, 0x20, false), // D
+        0x08 => (0x45, 0x12, false), // E
+        0x09 => (0x46, 0x21, false), // F
+        0x0A => (0x47, 0x22, false), // G
+        0x0B => (0x48, 0x23, false), // H
+        0x0C => (0x49, 0x17, false), // I
+        0x0D => (0x4A, 0x24, false), // J
+        0x0E => (0x4B, 0x25, false), // K
+        0x0F => (0x4C, 0x26, false), // L
+        0x10 => (0x4D, 0x32, false), // M
+        0x11 => (0x4E, 0x31, false), // N
+        0x12 => (0x4F, 0x18, false), // O
+        0x13 => (0x50, 0x19, false), // P
+        0x14 => (0x51, 0x10, false), // Q
+        0x15 => (0x52, 0x13, false), // R
+        0x16 => (0x53, 0x1F, false), // S
+        0x17 => (0x54, 0x14, false), // T
+        0x18 => (0x55, 0x16, false), // U
+        0x19 => (0x56, 0x2F, false), // V
+        0x1A => (0x57, 0x11, false), // W
+        0x1B => (0x58, 0x2D, false), // X
+        0x1C => (0x59, 0x15, false), // Y
+        0x1D => (0x5A, 0x2C, false), // Z
+        0x1E => (0x31, 0x02, false), // 1
+        0x1F => (0x32, 0x03, false), // 2
+        0x20 => (0x33, 0x04, false), // 3
+        0x21 => (0x34, 0x05, false), // 4
+        0x22 => (0x35, 0x06, false), // 5
+        0x23 => (0x36, 0x07, false), // 6
+        0x24 => (0x37, 0x08, false), // 7
+        0x25 => (0x38, 0x09, false), // 8
+        0x26 => (0x39, 0x0A, false), // 9
+        0x27 => (0x30, 0x0B, false), // 0
+        0x28 => (0x0D, 0x1C, false), // Return
+        0x29 => (0x1B, 0x01, false), // Escape
+        0x2A => (0x08, 0x0E, false), // Backspace
+        0x2B => (0x09, 0x0F, false), // Tab
+        0x2C => (0x20, 0x39, false), // Space
+        0x2D => (0xBD, 0x0C, false), // -
+        0x2E => (0xBB, 0x0D, false), // =
+        0x2F => (0xDB, 0x1A, false), // [
+        0x30 => (0xDD, 0x1B, false), // ]
+        0x31 => (0xDC, 0x2B, false), // \
+        0x33 => (0xBA, 0x27, false), // ;
+        0x34 => (0xDE, 0x28, false), // '
+        0x35 => (0xC0, 0x29, false), // `
+        0x36 => (0xBC, 0x33, false), // ,
+        0x37 => (0xBE, 0x34, false), // .
+        0x38 => (0xBF, 0x35, false), // /
+        0x39 => (0x14, 0x3A, false), // CapsLock
+        0x3A..=0x43 => (0x70 + (hid - 0x3A), 0x3B + (hid - 0x3A), false), // F1-F10
+        0x44 => (0x7A, 0x57, false), // F11
+        0x45 => (0x7B, 0x58, false), // F12
+        0x46 => (0x2C, 0x37, true),  // PrintScreen (VK_SNAPSHOT)
+        0x47 => (0x91, 0x46, false), // ScrollLock (VK_SCROLL)
+        0x48 => (0x13, 0x45, false), // Pause (VK_PAUSE)
+        0x49 => (0x2D, 0x52, true),  // Insert
+        0x4A => (0x24, 0x47, true),  // Home
+        0x4B => (0x21, 0x49, true),  // PageUp (VK_PRIOR)
+        0x4C => (0x2E, 0x53, true),  // Delete
+        0x4D => (0x23, 0x4F, true),  // End
+        0x4E => (0x22, 0x51, true),  // PageDown (VK_NEXT)
+        0x4F => (0x27, 0x4D, true),  // Right Arrow
+        0x50 => (0x25, 0x4B, true),  // Left Arrow
+        0x51 => (0x28, 0x50, true),  // Down Arrow
+        0x52 => (0x26, 0x48, true),  // Up Arrow
+        0x53 => (0x90, 0x45, true),  // NumLock (VK_NUMLOCK)
+        0x54 => (0x6F, 0x35, true),  // Keypad / (VK_DIVIDE)
+        0x55 => (0x6A, 0x37, false), // Keypad * (VK_MULTIPLY)
+        0x56 => (0x6D, 0x4A, false), // Keypad - (VK_SUBTRACT)
+        0x57 => (0x6B, 0x4E, false), // Keypad + (VK_ADD)
+        0x58 => (0x0D, 0x1C, true),  // Keypad Enter (VK_RETURN + EXTENDED)
+        0x59 => (0x61, 0x4F, false), // Keypad 1
+        0x5A => (0x62, 0x50, false), // Keypad 2
+        0x5B => (0x63, 0x51, false), // Keypad 3
+        0x5C => (0x64, 0x4B, false), // Keypad 4
+        0x5D => (0x65, 0x4C, false), // Keypad 5
+        0x5E => (0x66, 0x4D, false), // Keypad 6
+        0x5F => (0x67, 0x47, false), // Keypad 7
+        0x60 => (0x68, 0x48, false), // Keypad 8
+        0x61 => (0x69, 0x49, false), // Keypad 9
+        0x62 => (0x60, 0x52, false), // Keypad 0
+        0x63 => (0x6E, 0x53, false), // Keypad .
+        0x64 => (0xE2, 0x56, false), // Non-US \ (VK_OEM_102)
+        0x65 => (0x5D, 0x5D, true),  // Application / Context Menu (VK_APPS)
+        0x67 => (0xBB, 0x59, false), // Keypad =
+        0x68..=0x73 => (0x7C + (hid - 0x68), 0x64 + (hid - 0x68), false), // F13-F24
+        0xE0 => (0xA2, 0x1D, false), // LCtrl
+        0xE1 => (0xA0, 0x2A, false), // LShift
+        0xE2 => (0xA4, 0x38, false), // LAlt
+        0xE3 => (0x5B, 0x5B, true),  // LWin
+        0xE4 => (0xA3, 0x1D, true),  // RCtrl
+        0xE5 => (0xA1, 0x36, false), // RShift
+        0xE6 => (0xA5, 0x38, true),  // RAlt
+        0xE7 => (0x5C, 0x5C, true),  // RWin
+        _ => (0, 0, false),
+    }
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn hid_to_win_vk_pure(hid: u16) -> (u16, bool) {
-    match hid {
-        0x04..=0x1D => (0x41 + (hid - 0x04), false), // A-Z
-        0x1E..=0x26 => (0x31 + (hid - 0x1E), false), // 1-9
-        0x27 => (0x30, false),                       // 0
-        0x28 => (0x0D, false),                       // Return
-        0x29 => (0x1B, false),                       // Escape
-        0x2A => (0x08, false),                       // Backspace
-        0x2B => (0x09, false),                       // Tab
-        0x2C => (0x20, false),                       // Space
-        0x2D => (0xBD, false),                       // -
-        0x2E => (0xBB, false),                       // =
-        0x2F => (0xDB, false),                       // [
-        0x30 => (0xDD, false),                       // ]
-        0x31 => (0xDC, false),                       // \
-        0x33 => (0xBA, false),                       // ;
-        0x34 => (0xDE, false),                       // '
-        0x35 => (0xC0, false),                       // `
-        0x36 => (0xBC, false),                       // ,
-        0x37 => (0xBE, false),                       // .
-        0x38 => (0xBF, false),                       // /
-        0x39 => (0x14, false),                       // CapsLock
-        0x3A..=0x45 => (0x70 + (hid - 0x3A), false), // F1-F12
-        0x46 => (0x2C, true),                        // PrintScreen (VK_SNAPSHOT)
-        0x47 => (0x91, false),                       // ScrollLock (VK_SCROLL)
-        0x48 => (0x13, false),                       // Pause (VK_PAUSE)
-        0x49 => (0x2D, true),                        // Insert
-        0x4A => (0x24, true),                        // Home
-        0x4B => (0x21, true),                        // PageUp (VK_PRIOR)
-        0x4C => (0x2E, true),                        // Delete
-        0x4D => (0x23, true),                        // End
-        0x4E => (0x22, true),                        // PageDown (VK_NEXT)
-        0x4F => (0x27, true),                        // Right Arrow
-        0x50 => (0x25, true),                        // Left Arrow
-        0x51 => (0x28, true),                        // Down Arrow
-        0x52 => (0x26, true),                        // Up Arrow
-        0x53 => (0x90, true),                        // NumLock (VK_NUMLOCK)
-        0x54 => (0x6F, true),                        // Keypad / (VK_DIVIDE)
-        0x55 => (0x6A, false),                       // Keypad * (VK_MULTIPLY)
-        0x56 => (0x6D, false),                       // Keypad - (VK_SUBTRACT)
-        0x57 => (0x6B, false),                       // Keypad + (VK_ADD)
-        0x58 => (0x0D, true),                        // Keypad Enter (VK_RETURN + EXTENDED)
-        0x59..=0x61 => (0x61 + (hid - 0x59), false), // Keypad 1-9 (VK_NUMPAD1..VK_NUMPAD9)
-        0x62 => (0x60, false),                       // Keypad 0 (VK_NUMPAD0)
-        0x63 => (0x6E, false),                       // Keypad . (VK_DECIMAL)
-        0x64 => (0xE2, false),                       // Non-US \ (VK_OEM_102)
-        0x65 => (0x5D, true),                        // Application / Context Menu (VK_APPS)
-        0x67 => (0xBB, false),                       // Keypad =
-        0x68..=0x73 => (0x7C + (hid - 0x68), false), // F13-F24
-        0xE0 => (0xA2, false),                       // LCtrl
-        0xE1 => (0xA0, false),                       // LShift
-        0xE2 => (0xA4, false),                       // LAlt
-        0xE3 => (0x5B, true),                        // LWin
-        0xE4 => (0xA3, true),                        // RCtrl
-        0xE5 => (0xA1, false),                       // RShift
-        0xE6 => (0xA5, true),                        // RAlt
-        0xE7 => (0x5C, true),                        // RWin
-        _ => (0, false),
-    }
+    let (vk, _scan, ext) = hid_to_win_vk_scan_pure(hid);
+    (vk, ext)
 }
 
 /// Maps USB HID Usage Page 0x07 scancodes to macOS CoreGraphics virtual keycodes (`CGKeyCode`).
@@ -2421,6 +2470,8 @@ mod platform {
         const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
         const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
         const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+        const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+        const MOUSEEVENTF_XUP: u32 = 0x0100;
         const MOUSEEVENTF_WHEEL: u32 = 0x0800;
         const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
         const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
@@ -2432,17 +2483,11 @@ mod platform {
         const SM_CXVIRTUALSCREEN: i32 = 78;
         const SM_CYVIRTUALSCREEN: i32 = 79;
 
-        let move_cursor_reliable = |px: i32, py: i32, abs_dx: i32, abs_dy: i32, vx: i32, vy: i32, vw: i32, vh: i32| {
-            // Check actual OS cursor first so we never drop moves after a failed SendInput or
-            // local mouse movement, while deduplicating true no-op moves cleanly.
-            let mut cur = WinPoint { x: i32::MIN, y: i32::MIN };
-            // SAFETY: `cur` is a valid stack-allocated `POINT`.
-            let have_cur = unsafe { GetCursorPos(&mut cur) != 0 };
-            if have_cur && cur.x == px && cur.y == py {
-                return;
-            }
-            // Primary path: genuine kernel RIT hardware motion (`SendInput` + `VIRTUALDESK`) so
-            // Windows cascading submenus, hover flyouts (`TrackMouseEvent`), and WinUI 3 menus work.
+        let move_cursor_reliable = |px: i32, py: i32, abs_dx: i32, abs_dy: i32| {
+            // SendInput() is asynchronous into Windows' kernel Raw Input Thread (RIT).
+            // NEVER query GetCursorPos() immediately after SendInput() and overwrite with
+            // SetCursorPos() — doing so destroys WM_MOUSEMOVE drag continuity, window titlebar
+            // dragging, text selection, and cascading submenu hover tracking!
             let mv_vd = WinInput {
                 r#type: INPUT_MOUSE,
                 u: InputUnion {
@@ -2458,46 +2503,10 @@ mod platform {
             };
             // SAFETY: `mv_vd` is a properly initialized Win32 `INPUT` struct.
             let sent = unsafe { SendInput(1, &mv_vd, std::mem::size_of::<WinInput>() as i32) };
-            let mut after = WinPoint { x: i32::MIN, y: i32::MIN };
-            // SAFETY: `after` is a valid stack-allocated `POINT`.
-            let got_after = unsafe { GetCursorPos(&mut after) != 0 };
-            let landed = sent > 0
-                && got_after
-                && (after.x - px).abs() <= 4
-                && (after.y - py).abs() <= 4;
-            if landed {
+            if sent > 0 {
                 return;
             }
-            // Secondary path: single-monitor `SendInput` without `VIRTUALDESK` (handles some
-            // headless/virtual display drivers that ignore VIRTUALDESK).
-            if vx == 0 && vy == 0 && vw == eff_w as i32 && vh == eff_h as i32 {
-                let mv_pri = WinInput {
-                    r#type: INPUT_MOUSE,
-                    u: InputUnion {
-                        mi: std::mem::ManuallyDrop::new(MouseInput {
-                            dx: abs_dx,
-                            dy: abs_dy,
-                            mouse_data: 0,
-                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                            time: 0,
-                            dw_extra_info: 0,
-                        }),
-                    },
-                };
-                // SAFETY: `mv_pri` is a properly initialized Win32 `INPUT` struct.
-                let sent2 = unsafe { SendInput(1, &mv_pri, std::mem::size_of::<WinInput>() as i32) };
-                // SAFETY: `after` is a valid stack-allocated `POINT`.
-                let got_after2 = unsafe { GetCursorPos(&mut after) != 0 };
-                if sent2 > 0
-                    && got_after2
-                    && (after.x - px).abs() <= 4
-                    && (after.y - py).abs() <= 4
-                {
-                    return;
-                }
-            }
-            // Last-resort fallback (e.g. UIPI / driver filter): `SetCursorPos` ensures cursor
-            // NEVER freezes completely.
+            // Only fall back to SetCursorPos if the kernel actually rejected SendInput (e.g. UIPI).
             // SAFETY: Standard Win32 cursor positioning API.
             unsafe {
                 let _ = SetCursorPos(px, py);
@@ -2518,55 +2527,37 @@ mod platform {
                 let (px, py, abs_dx, abs_dy) = map_win_abs_to_virtual_desk_pure(
                     a, b, origin_x, origin_y, eff_w, eff_h, vx, vy, vw, vh,
                 );
-                LAST_TARGET_X.store(px, Ordering::Relaxed);
-                LAST_TARGET_Y.store(py, Ordering::Relaxed);
-                move_cursor_reliable(px, py, abs_dx, abs_dy, vx, vy, vw, vh);
+                let prev_x = LAST_TARGET_X.swap(px, Ordering::Relaxed);
+                let prev_y = LAST_TARGET_Y.swap(py, Ordering::Relaxed);
+                let mut cur = WinPoint { x: i32::MIN, y: i32::MIN };
+                // SAFETY: `cur` is a valid stack-allocated `POINT`.
+                let have_cur = unsafe { GetCursorPos(&mut cur) != 0 };
+                if prev_x == px && prev_y == py && have_cur && cur.x == px && cur.y == py {
+                    return;
+                }
+                move_cursor_reliable(px, py, abs_dx, abs_dy);
                 return;
             }
             INPUT_MOUSE_BTN => {
-                // Only nudge cursor before clicking if actual OS cursor drifted > 2px away from
-                // the last target pixel; otherwise emit a pure button event so fragile cascading
-                // submenus NEVER receive a spurious WM_MOUSEMOVE on click!
-                let tx = LAST_TARGET_X.load(Ordering::Relaxed);
-                let ty = LAST_TARGET_Y.load(Ordering::Relaxed);
-                if tx != i32::MIN && ty != i32::MIN {
-                    let mut cur = WinPoint { x: i32::MIN, y: i32::MIN };
-                    // SAFETY: `cur` is a valid stack-allocated `POINT`.
-                    if unsafe { GetCursorPos(&mut cur) != 0 }
-                        && ((cur.x - tx).abs() > 2 || (cur.y - ty).abs() > 2)
-                    {
-                        // SAFETY: Pure read-only Win32 virtual desktop bounds queries.
-                        let (vx, vy, vw, vh) = unsafe {
-                            (
-                                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(eff_w as i32),
-                                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(eff_h as i32),
-                            )
-                        };
-                        let vwidth = vw.max(1) as i64;
-                        let vheight = vh.max(1) as i64;
-                        let rel_x = (tx as i64 - vx as i64).clamp(0, vwidth - 1);
-                        let rel_y = (ty as i64 - vy as i64).clamp(0, vheight - 1);
-                        let abs_dx = ((rel_x * 65536 + 32767) / vwidth).clamp(0, 65535) as i32;
-                        let abs_dy = ((rel_y * 65536 + 32767) / vheight).clamp(0, 65535) as i32;
-                        move_cursor_reliable(tx, ty, abs_dx, abs_dy, vx, vy, vw, vh);
-                    }
-                }
                 let pressed = b != 0;
-                // HudMouseButton: 0 = left, 1 = right, 2 = middle
-                let btn_flag = match a {
-                    0 => if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP },
-                    1 => if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP },
-                    _ => if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP },
+                // HudMouseButton: 0 = left, 1 = right, 2 = middle, 3 = X1 (Back), 4 = X2 (Forward)
+                let (btn_flag, mdata) = match a {
+                    0 => (if pressed { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0u32),
+                    1 => (if pressed { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }, 0u32),
+                    2 => (if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0u32),
+                    3 => (if pressed { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 1u32),
+                    4 => (if pressed { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 2u32),
+                    _ => (if pressed { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0u32),
                 };
+                // Pure button event without SetCursorPos/extra move so both long-press drags and
+                // cascading submenus stay rock-solid!
                 WinInput {
                     r#type: INPUT_MOUSE,
                     u: InputUnion {
                         mi: std::mem::ManuallyDrop::new(MouseInput {
                             dx: 0,
                             dy: 0,
-                            mouse_data: 0,
+                            mouse_data: mdata,
                             dw_flags: btn_flag,
                             time: 0,
                             dw_extra_info: 0,
@@ -2616,12 +2607,16 @@ mod platform {
                 return;
             }
             INPUT_KEY => {
-                let (vk, is_extended) = hid_to_win_vk_pure((a & 0xFF) as u16);
+                let (vk, fixed_scan, is_extended) = hid_to_win_vk_scan_pure((a & 0xFF) as u16);
                 if vk == 0 {
                     return;
                 }
-                // SAFETY: `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC=0)` is a pure read-only lookup.
-                let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) as u16 };
+                let scan = if fixed_scan != 0 {
+                    fixed_scan
+                } else {
+                    // SAFETY: `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC=0)` is a pure read-only lookup.
+                    unsafe { MapVirtualKeyW(u32::from(vk), 0) as u16 }
+                };
                 let mut flags = if b == 0 { KEYEVENTF_KEYUP } else { 0 };
                 if is_extended {
                     flags |= KEYEVENTF_EXTENDEDKEY;

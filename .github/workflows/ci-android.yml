@@ -5,6 +5,8 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -75,3 +77,111 @@ jobs:
           test -s installers/android/proguard-rules.pro
           grep -q 'native <methods>;' installers/android/proguard-rules.pro
           grep -q 'com.zerobound.client.video' installers/android/proguard-rules.pro
+
+      - name: Setup JDK 17 for Android Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter SDK (stable) for Android APK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build runnable ZeroBound Android arm64-v8a Release APK (<= 25 MB)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(sed -n 's/^version:[[:space:]]*\([0-9][0-9.]*\).*/\1/p' apps/zb-ui/pubspec.yaml | head -n 1)"
+          APP_VERSION="${APP_VERSION:-0.1.0}"
+          echo "Building ZeroBound Android arm64-v8a APK V${APP_VERSION}"
+
+          WORK_DIR="/tmp/zb_ui_android_build"
+          rm -rf "${WORK_DIR}"
+          flutter create --platforms=android --project-name zb_ui --org com.zerobound "${WORK_DIR}"
+
+          cp apps/zb-ui/pubspec.yaml "${WORK_DIR}/pubspec.yaml"
+          cp apps/zb-ui/analysis_options.yaml "${WORK_DIR}/analysis_options.yaml"
+          rm -rf "${WORK_DIR}/lib" "${WORK_DIR}/assets"
+          cp -R apps/zb-ui/lib "${WORK_DIR}/lib"
+          if [ -d apps/zb-ui/assets ]; then cp -R apps/zb-ui/assets "${WORK_DIR}/assets"; fi
+
+          # Overlay ZeroBound Android package com.zerobound.client, zero-copy SurfaceView Activity,
+          # MediaCodec H.264/Audio client, FileProvider, ProGuard rules, and 16 KB aligned libzb_ffi.so
+          rm -rf "${WORK_DIR}/android/app/src/main/kotlin"
+          mkdir -p "${WORK_DIR}/android/app/src/main/kotlin/com/zerobound/client" \
+                   "${WORK_DIR}/android/app/src/main/res/values" \
+                   "${WORK_DIR}/android/app/src/main/res/xml" \
+                   "${WORK_DIR}/android/app/src/main/jniLibs/arm64-v8a"
+          cp apps/zb-ui/android/app/build.gradle.kts "${WORK_DIR}/android/app/build.gradle.kts"
+          cp apps/zb-ui/android/app/proguard-rules.pro "${WORK_DIR}/android/app/proguard-rules.pro"
+          cp apps/zb-ui/android/app/src/main/AndroidManifest.xml "${WORK_DIR}/android/app/src/main/AndroidManifest.xml"
+          cp apps/zb-ui/android/app/src/main/kotlin/com/zerobound/client/*.kt "${WORK_DIR}/android/app/src/main/kotlin/com/zerobound/client/"
+          cp apps/zb-ui/android/app/src/main/res/values/styles.xml "${WORK_DIR}/android/app/src/main/res/values/styles.xml"
+          cp apps/zb-ui/android/app/src/main/res/xml/*.xml "${WORK_DIR}/android/app/src/main/res/xml/"
+          cp apps/zb-ui/android/app/src/main/jniLibs/arm64-v8a/libzb_ffi.so "${WORK_DIR}/android/app/src/main/jniLibs/arm64-v8a/libzb_ffi.so"
+
+          # Generate crisp ZeroBound launcher icons across Android mipmap densities
+          ICON_SRC="apps/zb-ui/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png"
+          for spec in "mdpi:48:64" "hdpi:72:64" "xhdpi:96:128" "xxhdpi:144:128" "xxxhdpi:192:256"; do
+            IFS=':' read -r density px fallback_px <<< "${spec}"
+            dst_dir="${WORK_DIR}/android/app/src/main/res/mipmap-${density}"
+            mkdir -p "${dst_dir}"
+            if command -v convert >/dev/null 2>&1; then
+              convert "${ICON_SRC}" -resize "${px}x${px}" "${dst_dir}/ic_launcher.png"
+            else
+              cp "apps/zb-ui/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_${fallback_px}.png" "${dst_dir}/ic_launcher.png"
+            fi
+          done
+
+          # Optional persistent release keystore via GitHub Secrets (falls back to debug keystore otherwise)
+          KS_FILE=""
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASS:-}" && -n "${ANDROID_KEY_ALIAS:-}" && -n "${ANDROID_KEY_PASS:-}" ]]; then
+            KS_FILE="${RUNNER_TEMP:-/tmp}/zb_release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KS_FILE}"
+            export ZB_ANDROID_KEYSTORE_PATH="${KS_FILE}"
+            export ZB_ANDROID_KEYSTORE_PASS="${ANDROID_KEYSTORE_PASS}"
+            export ZB_ANDROID_KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            export ZB_ANDROID_KEY_PASS="${ANDROID_KEY_PASS}"
+            echo "Signing Android APK with persistent release keystore."
+          else
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; signing release APK with debug keystore for testing."
+          fi
+
+          pushd "${WORK_DIR}"
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+          popd
+          if [[ -n "${KS_FILE}" ]]; then rm -f "${KS_FILE}"; fi
+
+          RAW_APK="${WORK_DIR}/build/app/outputs/flutter-apk/app-release.apk"
+          test -f "${RAW_APK}"
+
+          mkdir -p dist/android
+          FINAL_APK="dist/android/ZeroBound-${APP_VERSION}-arm64.apk"
+          cp "${RAW_APK}" "${FINAL_APK}"
+
+          # Verify APK embeds arm64-v8a libzb_ffi.so and meets <= 25 MB SLA budget
+          unzip -l "${FINAL_APK}" | grep -q 'lib/arm64-v8a/libzb_ffi.so'
+          APK_BYTES="$(stat -c%s "${FINAL_APK}")"
+          MAX_BYTES=$((25 * 1024 * 1024))
+          APK_MB="$(awk "BEGIN { printf \"%.2f\", ${APK_BYTES} / (1024 * 1024) }")"
+          echo "Android APK size: ${APK_MB} MB (${APK_BYTES} bytes; budget <= 25.00 MB)"
+          if (( APK_BYTES > MAX_BYTES )); then
+            echo "ERROR: Android APK ${APK_MB} MB exceeds 25 MB budget!" >&2
+            exit 1
+          fi
+          ls -lh "${FINAL_APK}"
+
+      - name: Upload Android arm64-v8a Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerobound-android-arm64-apk
+          path: dist/android/ZeroBound-*-arm64.apk
+          if-no-files-found: error

@@ -195,7 +195,13 @@ fn persistent_identity_path() -> Option<std::path::PathBuf> {
         p.push("device_key.bin");
         Some(p)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        Some(std::path::PathBuf::from(
+            "/data/user/0/com.zerobound.client/files/device_key.bin",
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
     {
         let home = std::env::var_os("HOME")?;
         let mut p = std::path::PathBuf::from(home);

@@ -20,6 +20,7 @@ export interface Env {
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
   ZB_ADMIN_PASSWORD?: string;
+  GITHUB_TOKEN?: string;
 }
 
 export interface GeoInfo {
@@ -92,6 +93,11 @@ const ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const ADMIN_LOGIN_MAX_FAILS = 8;
 const ADMIN_COOKIE_NAME = 'zb_admin_session';
 const TELEMETRY_HEARTBEAT_SYNC_MS = 5 * 60 * 1000; // throttle SQLite writes to <=1 per 5m per device
+const GITHUB_RELEASE_REPO = 'Cyansol-ix/zerobound';
+const GITHUB_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_RELEASE_REPO}/releases/latest`;
+const GITHUB_RELEASE_DOWNLOAD_PREFIX = `https://github.com/${GITHUB_RELEASE_REPO}/releases/download/`;
+const RELEASE_TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/;
+const RELEASE_ASSET_RE = /^[A-Za-z0-9._-]{3,128}\.(?:dmg|zip|apk|exe|sha256)$/;
 
 const RESERVED_ACCOUNT_NAMES = new Set([
   'admin',
@@ -585,6 +591,228 @@ export function isValidSixDigitOtp(raw: unknown): raw is string {
   return typeof raw === 'string' && /^[0-9]{6}$/.test(raw.trim());
 }
 
+export function isSafeReleaseTag(tag: string): boolean {
+  return RELEASE_TAG_RE.test(tag) && !tag.includes('..');
+}
+
+export function isSafeReleaseAssetName(name: string): boolean {
+  return (
+    RELEASE_ASSET_RE.test(name) &&
+    !name.includes('..') &&
+    !name.includes('/') &&
+    !name.includes('\\')
+  );
+}
+
+interface NormalizedReleaseAsset {
+  name: string;
+  size: number;
+  sha256?: string;
+  url: string;
+  proxyUrl: string;
+}
+
+function buildNormalizedReleaseAssets(
+  rawAssets: unknown,
+  tag: string,
+  origin: string,
+): Record<'macos' | 'windows' | 'android', NormalizedReleaseAsset | null> {
+  const result: Record<'macos' | 'windows' | 'android', NormalizedReleaseAsset | null> = {
+    macos: null,
+    windows: null,
+    android: null,
+  };
+  if (!Array.isArray(rawAssets) || !isSafeReleaseTag(tag)) return result;
+
+  for (const item of rawAssets) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    const size = typeof obj.size === 'number' && Number.isFinite(obj.size) ? Math.max(0, Math.trunc(obj.size)) : 0;
+    const dlUrl = typeof obj.browser_download_url === 'string' ? obj.browser_download_url.trim() : '';
+    if (!isSafeReleaseAssetName(name) || !dlUrl.startsWith(GITHUB_RELEASE_DOWNLOAD_PREFIX)) continue;
+
+    let sha256: string | undefined;
+    if (typeof obj.digest === 'string' && obj.digest.startsWith('sha256:')) {
+      const candidate = obj.digest.slice('sha256:'.length).trim().toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(candidate)) sha256 = candidate;
+    }
+
+    const entry: NormalizedReleaseAsset = {
+      name,
+      size,
+      ...(sha256 ? { sha256 } : {}),
+      url: dlUrl,
+      proxyUrl: `${origin}/api/v1/releases/download?tag=${encodeURIComponent(tag)}&asset=${encodeURIComponent(name)}`,
+    };
+
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.dmg')) {
+      if (!result.macos || lower.includes('universal')) {
+        result.macos = entry;
+      }
+    } else if ((lower.endsWith('.zip') && lower.includes('win')) || lower.endsWith('.exe')) {
+      if (!result.windows || lower.endsWith('.zip')) {
+        result.windows = entry;
+      }
+    } else if (lower.endsWith('.apk')) {
+      if (!result.android || lower.includes('arm64')) {
+        result.android = entry;
+      }
+    }
+  }
+  return result;
+}
+
+async function handleLatestReleaseRequest(request: Request, env: Env): Promise<Response> {
+  const reqUrl = new URL(request.url);
+  const origin = reqUrl.origin;
+  const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
+  const cache = caches.default;
+  const cacheKey = new Request(`${origin}/api/v1/releases/latest`, { method: 'GET' });
+
+  if (!forceRefresh) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached;
+  }
+
+  const ghHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'ZeroBound-Updater/0.1.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (env.GITHUB_TOKEN && env.GITHUB_TOKEN.trim().length > 0) {
+    ghHeaders.Authorization = `Bearer ${env.GITHUB_TOKEN.trim()}`;
+  }
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(GITHUB_RELEASE_API_URL, {
+      method: 'GET',
+      headers: ghHeaders,
+      cf: { cacheTtl: 60, cacheEverything: true } as RequestInitCfProperties,
+    });
+  } catch {
+    return jsonResponse({ ok: false, error: 'release_fetch_failed', message: '暂时无法连接更新源，请稍后重试' }, 502);
+  }
+
+  if (upstream.status === 404) {
+    return jsonResponse({
+      ok: true,
+      hasRelease: false,
+      version: '0.1.0',
+      tag: 'v0.1.0',
+      name: 'ZeroBound V0.1.0',
+      notes: '',
+      publishedAt: '',
+      htmlUrl: `https://github.com/${GITHUB_RELEASE_REPO}/releases`,
+      assets: { macos: null, windows: null, android: null },
+      checkedAtMs: Date.now(),
+    });
+  }
+
+  if (!upstream.ok) {
+    return jsonResponse(
+      { ok: false, error: 'release_upstream_error', status: upstream.status, message: '更新元数据拉取失败' },
+      502,
+    );
+  }
+
+  const payload = (await upstream.json()) as Record<string, unknown>;
+  const tag = typeof payload.tag_name === 'string' ? payload.tag_name.trim() : '';
+  const version = tag.replace(/^v/i, '');
+  const notes = typeof payload.body === 'string' ? payload.body.slice(0, 8192) : '';
+  const name = typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : `ZeroBound V${version}`;
+  const publishedAt = typeof payload.published_at === 'string' ? payload.published_at : '';
+  const htmlUrl =
+    typeof payload.html_url === 'string' && payload.html_url.startsWith(`https://github.com/${GITHUB_RELEASE_REPO}/`)
+      ? payload.html_url
+      : `https://github.com/${GITHUB_RELEASE_REPO}/releases`;
+  const assets = buildNormalizedReleaseAssets(payload.assets, tag, origin);
+
+  const response = new Response(
+    JSON.stringify({
+      ok: true,
+      hasRelease: Boolean(isSafeReleaseTag(tag)),
+      version,
+      tag,
+      name,
+      notes,
+      publishedAt,
+      htmlUrl,
+      assets,
+      checkedAtMs: Date.now(),
+    }),
+    {
+      status: 200,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'public, max-age=60',
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, OPTIONS',
+      },
+    },
+  );
+  if (!forceRefresh) {
+    await cache.put(cacheKey, response.clone());
+  }
+  return response;
+}
+
+async function handleReleaseDownloadProxy(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const tag = (url.searchParams.get('tag') ?? '').trim();
+  const asset = (url.searchParams.get('asset') ?? '').trim();
+  if (!isSafeReleaseTag(tag) || !isSafeReleaseAssetName(asset)) {
+    return jsonResponse({ ok: false, error: 'invalid_release_asset', message: '非法的升级包参数' }, 400);
+  }
+
+  const upstreamUrl = `${GITHUB_RELEASE_DOWNLOAD_PREFIX}${tag}/${asset}`;
+  const reqHeaders: Record<string, string> = {
+    'User-Agent': 'ZeroBound-Updater/0.1.0',
+  };
+  const rangeHeader = request.headers.get('range');
+  if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
+    reqHeaders.Range = rangeHeader.trim();
+  }
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(upstreamUrl, {
+      method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers: reqHeaders,
+      redirect: 'follow',
+    });
+  } catch {
+    return jsonResponse({ ok: false, error: 'download_fetch_failed', message: '升级包拉取失败' }, 502);
+  }
+
+  if (!upstream.ok && upstream.status !== 206) {
+    return jsonResponse(
+      { ok: false, error: 'asset_not_found', status: upstream.status, message: '未找到指定版本的升级包' },
+      upstream.status === 404 ? 404 : 502,
+    );
+  }
+
+  const outHeaders = new Headers();
+  outHeaders.set('content-type', upstream.headers.get('content-type') || 'application/octet-stream');
+  const contentLength = upstream.headers.get('content-length');
+  if (contentLength) outHeaders.set('content-length', contentLength);
+  const contentRange = upstream.headers.get('content-range');
+  if (contentRange) outHeaders.set('content-range', contentRange);
+  const acceptRanges = upstream.headers.get('accept-ranges');
+  if (acceptRanges) outHeaders.set('accept-ranges', acceptRanges);
+  outHeaders.set('content-disposition', `attachment; filename="${asset}"`);
+  outHeaders.set('cache-control', 'public, max-age=300');
+  outHeaders.set('x-content-type-options', 'nosniff');
+  outHeaders.set('access-control-allow-origin', '*');
+
+  return new Response(request.method === 'HEAD' ? null : upstream.body, {
+    status: upstream.status,
+    headers: outHeaders,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Worker Fetch Entrypoint -> routes to global SQLite Durable Object SignalHub
 // ---------------------------------------------------------------------------
@@ -612,6 +840,15 @@ export default {
             `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${cspNonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
         },
       });
+    }
+    if (url.pathname === '/api/v1/releases/latest' && request.method === 'GET') {
+      return handleLatestReleaseRequest(request, env);
+    }
+    if (
+      url.pathname === '/api/v1/releases/download' &&
+      (request.method === 'GET' || request.method === 'HEAD')
+    ) {
+      return handleReleaseDownloadProxy(request);
     }
     if (url.pathname === '/api/health' || url.pathname === '/') {
       const stuns = (

@@ -3,12 +3,16 @@ import 'dart:io' show Platform, exit;
 
 import 'package:flutter/material.dart';
 
+import 'core/app_updater.dart';
+import 'core/app_version.dart';
 import 'core/cloud_signal_client.dart';
 import 'core/p2p_ffi.dart';
 import 'core/session_controller.dart';
+import 'core/update_widgets.dart';
 import 'core/win_native_viewer.dart';
 import 'features/discovery/all_devices_page.dart';
 import 'features/discovery/discovery_page.dart';
+import 'features/mobile/mobile_shell_page.dart';
 import 'features/settings/settings_page.dart';
 import 'features/viewer/viewer_overlay_page.dart';
 
@@ -364,6 +368,8 @@ class ZeroBoundApp extends StatefulWidget {
 
 class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver {
   late final SessionController _controller;
+  late final AppUpdater _updater;
+  Timer? _startupUpdateTimer;
 
   @override
   void initState() {
@@ -372,7 +378,13 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
     // Restore Windows main window geometry independently from remote viewer windows!
     WinNativeViewer.initWindowState(isViewer: false);
     _controller = SessionController();
+    _updater = AppUpdater();
     unawaited(_controller.initializeDesktopServices(startHidden: widget.startHidden));
+    _startupUpdateTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) {
+        unawaited(_updater.checkForUpdates(silent: true));
+      }
+    });
   }
 
   @override
@@ -392,7 +404,9 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
 
   @override
   void dispose() {
+    _startupUpdateTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    _updater.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -414,8 +428,16 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
               brightness: Brightness.light,
               surface: Colors.white,
             ),
-            scaffoldBackgroundColor: streaming ? Colors.transparent : Colors.white,
-            canvasColor: streaming ? Colors.transparent : Colors.white,
+            scaffoldBackgroundColor: streaming
+                ? Colors.transparent
+                : ((Platform.isAndroid || Platform.isIOS)
+                    ? const Color(0xFFF5F6FA)
+                    : Colors.white),
+            canvasColor: streaming
+                ? Colors.transparent
+                : ((Platform.isAndroid || Platform.isIOS)
+                    ? const Color(0xFFF5F6FA)
+                    : Colors.white),
             dividerColor: const Color(0xFFE5E7EB),
             cardTheme: CardThemeData(
               color: Colors.white,
@@ -443,7 +465,7 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
               ),
             ),
           ),
-          home: _ZeroBoundShell(controller: _controller),
+          home: _ZeroBoundShell(controller: _controller, updater: _updater),
         );
       },
     );
@@ -453,9 +475,13 @@ class _ZeroBoundAppState extends State<ZeroBoundApp> with WidgetsBindingObserver
 enum _MainSection { deviceDetail, allDevices, remoteAssist }
 
 class _ZeroBoundShell extends StatefulWidget {
-  const _ZeroBoundShell({required this.controller});
+  const _ZeroBoundShell({
+    required this.controller,
+    required this.updater,
+  });
 
   final SessionController controller;
+  final AppUpdater updater;
 
   @override
   State<_ZeroBoundShell> createState() => _ZeroBoundShellState();
@@ -464,12 +490,18 @@ class _ZeroBoundShell extends StatefulWidget {
 class _ZeroBoundShellState extends State<_ZeroBoundShell> {
   _MainSection _section = _MainSection.allDevices;
   String? _selectedHostId;
+  String _activeRemoteName = '远程桌面';
   bool _inViewerOverlay = false;
   bool _myDevicesExpanded = true;
   bool _assistExpanded = true;
 
-  void _openViewerOverlay() {
-    setState(() => _inViewerOverlay = true);
+  void _openViewerOverlay({String? remoteName}) {
+    setState(() {
+      if (remoteName != null && remoteName.isNotEmpty) {
+        _activeRemoteName = remoteName;
+      }
+      _inViewerOverlay = true;
+    });
   }
 
   void _closeViewerOverlay() {
@@ -495,6 +527,99 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
     );
   }
 
+  void _openUpdateModal() {
+    unawaited(
+      showAppUpdateDialog(
+        context,
+        updater: widget.updater,
+        onBeforeExit: (Platform.isMacOS || Platform.isWindows)
+            ? () => widget.controller.handleDesktopWindowClose(exitDeadlineMs: 900)
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _connectCodeOrIpInWindow({
+    required String target,
+    String? pin,
+    String? displayName,
+    bool viewOnly = false,
+  }) async {
+    final trimmed = target.trim();
+    if (trimmed.isEmpty) return;
+
+    final code9 = SessionController.parseDeviceCode9(trimmed);
+    if (code9 != null) {
+      final label = (displayName != null && displayName.isNotEmpty) ? displayName : '设备 $trimmed';
+      if (Platform.isMacOS || Platform.isWindows) {
+        await widget.controller.launchP2pViewerWindow(
+          targetCode9: code9,
+          displayName: label,
+          pinCode: pin,
+          viewOnly: viewOnly,
+        );
+        return;
+      }
+      final ok = await widget.controller.connectInWindowP2p(
+        targetCode9: code9,
+        displayName: label,
+        pinCode: pin,
+        viewOnly: viewOnly,
+      );
+      if (ok && mounted) {
+        _openViewerOverlay(remoteName: label);
+      } else if (mounted && widget.controller.lastError != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(widget.controller.lastError!)),
+        );
+      }
+      return;
+    }
+
+    String addr = trimmed;
+    int port = 47990;
+    final lastColon = trimmed.lastIndexOf(':');
+    if (lastColon > 0 && !trimmed.contains(']')) {
+      final maybePort = int.tryParse(trimmed.substring(lastColon + 1));
+      if (maybePort != null && maybePort >= 1024 && maybePort <= 65535) {
+        addr = trimmed.substring(0, lastColon);
+        port = maybePort;
+      }
+    }
+    final label = (displayName != null && displayName.isNotEmpty) ? displayName : addr;
+    if (Platform.isMacOS || Platform.isWindows) {
+      await widget.controller.launchViewerWindow(
+        hostAddr: addr,
+        port: port,
+        displayName: label,
+        pinCode: pin,
+        viewOnly: viewOnly,
+      );
+      return;
+    }
+    widget.controller.setViewOnlyMode(viewOnly);
+    final cfg = widget.controller.streamConfig.copyWith(
+      hostId: 'direct-$addr',
+      targetAddr: addr,
+      port: port,
+    );
+    final ok = await widget.controller.connectToHost(config: cfg, pinCode: pin);
+    if (ok && mounted) {
+      widget.controller.recordRecentConnection(
+        targetKey: 'lan-$addr:$port',
+        displayName: label,
+        osTag: 'Desktop',
+        address: addr,
+        port: port,
+      );
+      _openViewerOverlay(remoteName: label);
+    } else if (mounted && widget.controller.lastError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.controller.lastError!)),
+      );
+    }
+  }
+
   Future<void> _connectSelectedHost(DiscoveredHost host, {bool viewOnly = false}) async {
     if (!host.isOnline) {
       if (mounted) {
@@ -504,6 +629,16 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
       }
       return;
     }
+    widget.controller.recordRecentConnection(
+      targetKey: host.isCloudPeer ? 'cloud-${host.cloudDeviceId ?? host.hostId}' : host.hostId,
+      displayName: host.displayName,
+      osTag: host.osTag,
+      address: host.address,
+      port: host.port,
+      deviceCode9: host.deviceCode9,
+      isCloudPeer: host.isCloudPeer,
+      cloudDeviceId: host.cloudDeviceId,
+    );
     if (host.isCloudPeer) {
       if (Platform.isMacOS || Platform.isWindows) {
         final launched = await widget.controller.launchP2pViewerWindow(
@@ -519,9 +654,17 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         }
         return;
       }
-      if (mounted) {
+      final ok = await widget.controller.connectInWindowP2p(
+        targetDeviceId: host.cloudDeviceId ?? '',
+        targetCode9: host.deviceCode9,
+        displayName: host.displayName,
+        viewOnly: viewOnly,
+      );
+      if (ok && mounted) {
+        _openViewerOverlay(remoteName: host.displayName);
+      } else if (mounted && widget.controller.lastError != null) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('请在桌面端通过独立窗口发起跨网 P2P 远控')),
+          SnackBar(content: Text(widget.controller.lastError!)),
         );
       }
       return;
@@ -548,7 +691,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
     );
     final ok = await widget.controller.connectToHost(config: cfg);
     if (ok && mounted) {
-      _openViewerOverlay();
+      _openViewerOverlay(remoteName: host.displayName);
     } else if (mounted && widget.controller.lastError != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(widget.controller.lastError!)),
@@ -565,6 +708,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         if (_inViewerOverlay && ctrl.isStreaming) {
           return ViewerOverlayPage(
             controller: ctrl,
+            remoteHostName: _activeRemoteName,
             onOpenHudEditor: _openSettingsModal,
             onOpenTransferPanel: _openSettingsModal,
             onOpenSettings: _openSettingsModal,
@@ -589,7 +733,8 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         }
 
         final isDesktop = Platform.isWindows || Platform.isMacOS;
-        final wideLayout = MediaQuery.of(context).size.width >= 720;
+        final isMobileOs = Platform.isAndroid || Platform.isIOS;
+        final wideLayout = !isMobileOs && MediaQuery.of(context).size.width >= 720;
 
         if (wideLayout) {
           final isMac = Platform.isMacOS;
@@ -621,14 +766,6 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                         )
                       else
                         const SizedBox(height: 14),
-                      // UU Remote-style Same-Account Cloud Login / Presence Pill
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                        child: _SidebarAccountBanner(
-                          cloud: ctrl.cloudSignal,
-                          onTap: _openAccountModal,
-                        ),
-                      ),
                       Expanded(
                         child: ListView(
                           padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -703,63 +840,64 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                           ],
                         ),
                       ),
-                      // Bottom local agent status bar
+                      // Bottom-left footer: Account Management + Image-1 Upgrade Button + Settings/Quit
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        padding: const EdgeInsets.fromLTRB(10, 10, 10, 11),
                         decoration: const BoxDecoration(
                           border: Border(top: BorderSide(color: Color(0xFFE8EDF3))),
                         ),
-                        child: Row(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: ctrl.daemonConnected
-                                    ? const Color(0xFF22C55E)
-                                    : const Color(0xFFF59E0B),
-                                shape: BoxShape.circle,
-                              ),
+                            _SidebarAccountBanner(
+                              cloud: ctrl.cloudSignal,
+                              onTap: _openAccountModal,
                             ),
-                            const SizedBox(width: 9),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(
-                                    ctrl.daemonConnected ? '本机已就绪' : '守护进程待机',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: Color(0xFF1F2937),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: <Widget>[
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: _openUpdateModal,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 4,
+                                    ),
+                                    child: Text(
+                                      kAppVersionLabel,
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF64748B),
+                                      ),
                                     ),
                                   ),
-                                  Text(
-                                    ctrl.localLanIp,
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      color: Color(0xFF6B7280),
-                                    ),
+                                ),
+                                const Spacer(),
+                                UpgradeCircleButton(
+                                  updater: widget.updater,
+                                  onTap: _openUpdateModal,
+                                  size: 30,
+                                ),
+                                const SizedBox(width: 4),
+                                IconButton(
+                                  tooltip: '系统与画质设置',
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.settings_outlined, size: 18),
+                                  color: const Color(0xFF4B5563),
+                                  onPressed: () => _openSettingsModal(initialTab: 0),
+                                ),
+                                if (isDesktop)
+                                  IconButton(
+                                    tooltip: '退出',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.power_settings_new_rounded, size: 18),
+                                    color: const Color(0xFF6B7280),
+                                    onPressed: () => unawaited(ctrl.handleDesktopWindowClose()),
                                   ),
-                                ],
-                              ),
+                              ],
                             ),
-                            IconButton(
-                              tooltip: '系统与画质设置',
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.settings_outlined, size: 18),
-                              color: const Color(0xFF4B5563),
-                              onPressed: () => _openSettingsModal(initialTab: 0),
-                            ),
-                            if (isDesktop)
-                              IconButton(
-                                tooltip: '退出',
-                                visualDensity: VisualDensity.compact,
-                                icon: const Icon(Icons.power_settings_new_rounded, size: 18),
-                                color: const Color(0xFF6B7280),
-                                onPressed: () => unawaited(ctrl.handleDesktopWindowClose()),
-                              ),
                           ],
                         ),
                       ),
@@ -776,55 +914,15 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           );
         }
 
-        // Compact mobile / narrow-window layout with full tab navigation
-        final compactNavIndex = _section == _MainSection.remoteAssist ? 1 : 0;
-        return Scaffold(
-          appBar: AppBar(
-            leading: _section == _MainSection.deviceDetail
-                ? IconButton(
-                    tooltip: '返回全部设备',
-                    icon: const Icon(Icons.arrow_back_rounded),
-                    onPressed: () => setState(() => _section = _MainSection.allDevices),
-                  )
-                : null,
-            title: const Text('ZeroBound'),
-            actions: <Widget>[
-              IconButton(
-                tooltip: '跨网账号与信令',
-                icon: Icon(
-                  ctrl.cloudSignal.account.isSignedIn
-                      ? Icons.cloud_done_rounded
-                      : Icons.person_outline_rounded,
-                ),
-                onPressed: _openAccountModal,
-              ),
-              IconButton(
-                icon: const Icon(Icons.settings_outlined),
-                onPressed: _openSettingsModal,
-              ),
-            ],
-          ),
-          body: _buildRightContent(ctrl, selectedHost),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: compactNavIndex,
-            onDestinationSelected: (int idx) {
-              setState(() {
-                _section = idx == 0 ? _MainSection.allDevices : _MainSection.remoteAssist;
-              });
-            },
-            destinations: const <NavigationDestination>[
-              NavigationDestination(
-                icon: Icon(Icons.grid_view_outlined),
-                selectedIcon: Icon(Icons.grid_view_rounded),
-                label: '全部设备',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.cast_connected_outlined),
-                selectedIcon: Icon(Icons.cast_connected_rounded),
-                label: '开始协助',
-              ),
-            ],
-          ),
+        // Mobile / Android / Narrow Layout matching Image 2 (3-tab floating pill bottom bar)
+        return MobileShellPage(
+          controller: ctrl,
+          updater: widget.updater,
+          onConnectHost: _connectSelectedHost,
+          onConnectCodeOrIp: _connectCodeOrIpInWindow,
+          onOpenAccount: _openAccountModal,
+          onOpenSettings: () => _openSettingsModal(initialTab: 1),
+          onOpenUpdate: _openUpdateModal,
         );
       },
     );
@@ -1501,9 +1599,8 @@ class _UuSettingsDialogState extends State<_UuSettingsDialog> {
       backgroundColor: Colors.white,
       surfaceTintColor: Colors.white,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: SizedBox(
-        width: 640,
-        height: 560,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 640, maxHeight: 560),
         child: Column(
           children: <Widget>[
             // Top Title + Icon Tabs
@@ -2014,9 +2111,9 @@ class _CloudAccountDialogState extends State<_CloudAccountDialog> {
       backgroundColor: Colors.white,
       surfaceTintColor: Colors.white,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: SizedBox(
-        width: 420,
-        child: Padding(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 18, 24, 22),
           child: Column(
             mainAxisSize: MainAxisSize.min,

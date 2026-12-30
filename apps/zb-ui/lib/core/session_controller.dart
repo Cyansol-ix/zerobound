@@ -25,6 +25,7 @@ import 'cloud_signal_client.dart';
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
 import 'ipc_client.dart';
+import 'p2p_ffi.dart';
 import 'viewer_prefs.dart';
 import 'win_h264_decoder.dart';
 import 'win_native_viewer.dart';
@@ -215,6 +216,7 @@ class SessionController extends ChangeNotifier {
 
   void _loadPersistedPrefs() {
     final prefs = ViewerPrefs.loadSync();
+    _recentConnections = ViewerPrefs.loadRecentConnectionsSync();
     _followHostResolution = prefs.followHostResolution;
     _jpegQuality = prefs.quality;
     _fillViewport = prefs.fillViewport;
@@ -285,10 +287,12 @@ class SessionController extends ChangeNotifier {
   final Map<String, int> _lanPeerLastSeenMs = <String, int>{};
   final Map<String, CloudAccountDevice> _latestCloudDevicesById = <String, CloudAccountDevice>{};
 
-  // Live desktop stream over TCP (matched to MacLiveHost/MainFlutterWindowLive & live_host.rs).
+  // Live desktop stream over TCP (matched to MacLiveHost/MainFlutterWindowLive, live_host.rs & AndroidLiveClient).
   static const MethodChannel _macVideoChannel = MethodChannel('com.zerobound/live_video');
   static const MethodChannel _macPermChannel = MethodChannel('com.zerobound/permissions');
   static const MethodChannel _macSystemChannel = MethodChannel('com.zerobound/system');
+  static const MethodChannel _androidVideoChannel = MethodChannel('com.zerobound/android_video');
+  static const MethodChannel _androidUpdaterChannel = MethodChannel('com.zerobound/android_updater');
   bool _macScreenRecordingGranted = true;
   bool _macAccessibilityGranted = true;
   bool _winSuperScreenDriverInstalled = false;
@@ -305,6 +309,13 @@ class SessionController extends ChangeNotifier {
   void Function(String)? _onAudioNotice;
   bool _nativeMacVideoActive = false;
   bool _macVideoHandlerBound = false;
+  bool _nativeAndroidVideoActive = false;
+  bool _androidVideoHandlerBound = false;
+  ClientP2pTunnel? _inWindowP2pTunnel;
+  Timer? _inWindowP2pPollTimer;
+  String _inWindowP2pStatus = '';
+  int _inWindowP2pGen = 0;
+  List<RecentConnectionEntry> _recentConnections = <RecentConnectionEntry>[];
   WinNativeViewer? _winNativeViewer;
   Timer? _winViewerPollTimer;
   VoidCallback? _onNativeVideoClicked;
@@ -377,8 +388,60 @@ class SessionController extends ChangeNotifier {
   String? get lastError => _lastError;
   Uint8List? get latestFrameBytes => _latestFrameBytes;
   ui.Image? get decodedFrame => _decodedFrame;
-  bool get isNativeVideoActive => _nativeMacVideoActive || _winNativeViewer != null;
+  bool get _hasLiveTransport =>
+      _liveSocket != null ||
+      _nativeMacVideoActive ||
+      _nativeAndroidVideoActive ||
+      _winNativeViewer != null;
+  bool get isNativeVideoActive =>
+      _nativeMacVideoActive || _nativeAndroidVideoActive || _winNativeViewer != null;
+  bool get isAndroidNativeVideoActive => _nativeAndroidVideoActive;
   bool get isWinNativeViewerActive => _winNativeViewer != null;
+  String get inWindowP2pStatus => _inWindowP2pStatus;
+  List<RecentConnectionEntry> get recentConnections =>
+      List<RecentConnectionEntry>.unmodifiable(_recentConnections);
+
+  void recordRecentConnection({
+    required String targetKey,
+    required String displayName,
+    required String osTag,
+    required String address,
+    int port = 47990,
+    int deviceCode9 = 0,
+    bool isCloudPeer = false,
+    String? cloudDeviceId,
+  }) {
+    final entry = RecentConnectionEntry(
+      targetKey: targetKey,
+      displayName: displayName,
+      osTag: osTag,
+      address: address,
+      port: port,
+      deviceCode9: deviceCode9,
+      isCloudPeer: isCloudPeer,
+      cloudDeviceId: cloudDeviceId,
+      lastConnectedMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _recentConnections.removeWhere((RecentConnectionEntry e) => e.targetKey == targetKey);
+    _recentConnections.insert(0, entry);
+    if (_recentConnections.length > 12) {
+      _recentConnections.removeRange(12, _recentConnections.length);
+    }
+    ViewerPrefs.saveRecentConnectionsSync(_recentConnections);
+    notifyListeners();
+  }
+
+  Future<void> setAndroidOrientation(String mode) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _androidVideoChannel.invokeMethod<void>(
+        'setOrientation',
+        <String, Object>{'mode': mode},
+      );
+    } on Object {
+      // Ignore when channel unavailable in tests.
+    }
+  }
   String get decodeEngineBadge => _decodeEngineBadge;
   bool get isFullscreen => _isFullscreen;
   bool get autoHideTopBar => _autoHideTopBar;
@@ -552,6 +615,14 @@ class SessionController extends ChangeNotifier {
     }
     _winNativeViewer?.setViewOnly(enabled);
     unawaited(_syncMacViewOnly(enabled));
+    if (_nativeAndroidVideoActive) {
+      unawaited(
+        _androidVideoChannel.invokeMethod<void>(
+          'setViewOnly',
+          <String, Object>{'enabled': enabled},
+        ),
+      );
+    }
     if (enabled) {
       _applyNativeAudioConfig();
     }
@@ -599,6 +670,18 @@ class SessionController extends ChangeNotifier {
     if (_nativeMacVideoActive) {
       unawaited(
         _macVideoChannel.invokeMethod<void>(
+          'setAudioConfig',
+          <String, Object>{
+            'remoteAudioEnabled': _remoteAudioEnabled,
+            'micEnabled': effMic,
+          },
+        ),
+      );
+      return;
+    }
+    if (_nativeAndroidVideoActive) {
+      unawaited(
+        _androidVideoChannel.invokeMethod<void>(
           'setAudioConfig',
           <String, Object>{
             'remoteAudioEnabled': _remoteAudioEnabled,
@@ -743,6 +826,28 @@ class SessionController extends ChangeNotifier {
   /// `zb-agent` (replacing any stale older `zb-agent` on macOS so TCC permissions are inherited),
   /// and starting UDP `47988` LAN broadcast discovery.
   Future<void> initializeDesktopServices({bool startHidden = false}) async {
+    if (Platform.isAndroid) {
+      try {
+        final dirs = await _androidUpdaterChannel.invokeMapMethod<String, Object?>('getAppDirs');
+        final filesDir = (dirs?['filesDir'] as String?)?.trim() ?? '';
+        final deviceModel = (dirs?['deviceModel'] as String?)?.trim() ?? '';
+        if (filesDir.isNotEmpty) {
+          ViewerPrefs.setAndroidFilesDir(filesDir);
+          _loadPersistedPrefs();
+          _cloudSignal.reloadAccountFromDisk();
+        }
+        if (deviceModel.isNotEmpty) {
+          _cloudSignal.setLocalDisplayName(deviceModel);
+        }
+      } on Object {
+        // Non-fatal in widget tests.
+      }
+      await _detectLocalLanIp();
+      await startLanDiscovery();
+      await _cloudSignal.startIfConfigured();
+      notifyListeners();
+      return;
+    }
     await _applyPreventSleepNative(_preventSleep);
     await _applyCloseBehaviorNative(closeToTray: _closeToTray, startHidden: startHidden);
     if (_autoStart) {
@@ -835,7 +940,7 @@ class SessionController extends ChangeNotifier {
       fps: targetFps,
     );
     _persistViewerPrefs();
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+    if (isStreaming && _hasLiveTransport) {
       if (enabled) {
         final packedB = ((targetH & 0xFFFF) << 16) | (targetFps & 0xFFFF);
         _sendLiveInput(8, targetW, packedB);
@@ -1659,7 +1764,7 @@ class SessionController extends ChangeNotifier {
         width: _remoteScreenWidth,
         height: _remoteScreenHeight,
       );
-      if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+      if (isStreaming && _hasLiveTransport) {
         _sendLiveInput(8, 0, _streamConfig.fps);
         _sendLiveInput(5, _remoteScreenWidth, _streamConfig.fps);
       }
@@ -1685,7 +1790,7 @@ class SessionController extends ChangeNotifier {
     }
     _streamConfig = updated;
     _persistViewerPrefs();
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+    if (isStreaming && _hasLiveTransport) {
       if (wasSuperScreen && !_superScreenEnabled) {
         _sendLiveInput(8, 0, updated.fps);
       }
@@ -1697,7 +1802,7 @@ class SessionController extends ChangeNotifier {
   void setJpegQuality(int qualityPct) {
     _jpegQuality = qualityPct.clamp(35, 95);
     _persistViewerPrefs();
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+    if (isStreaming && _hasLiveTransport) {
       _sendLiveInput(6, _jpegQuality, 0);
     }
     notifyListeners();
@@ -1709,6 +1814,11 @@ class SessionController extends ChangeNotifier {
     _persistViewerPrefs();
     if (_nativeMacVideoActive) {
       unawaited(_macVideoChannel.invokeMethod<void>('setFillViewport', <String, Object>{'fill': fill}));
+    }
+    if (_nativeAndroidVideoActive) {
+      unawaited(
+        _androidVideoChannel.invokeMethod<void>('setFillViewport', <String, Object>{'fill': fill}),
+      );
     }
     _winNativeViewer?.setFillViewport(fill);
     notifyListeners();
@@ -1753,6 +1863,120 @@ class SessionController extends ChangeNotifier {
 
   /// Validates a 6-digit dynamic pairing PIN.
   static bool isValidPin6(String raw) => RegExp(r'^[0-9]{6}$').hasMatch(raw.trim());
+
+  /// Single-window P2P connection path (used on Android and compact mobile shells) that
+  /// performs Cloudflare SignalHub + Rust 6-tier P2P punch via `libzb_ffi.so`, then streams
+  /// zero-copy directly inside the active Activity window.
+  Future<bool> connectInWindowP2p({
+    String targetDeviceId = '',
+    int targetCode9 = 0,
+    required String displayName,
+    String? pinCode,
+    bool viewOnly = false,
+    void Function(String status)? onProgress,
+  }) async {
+    if (_lifecycle == SessionLifecycleState.connecting || isStreaming) {
+      return false;
+    }
+    final acc = _cloudSignal.account;
+    final signalUrl =
+        acc.signalUrl.trim().isNotEmpty ? acc.signalUrl.trim() : kDefaultCloudSignalUrl;
+    _lastError = null;
+    _inWindowP2pStatus = '正在初始化跨网 P2P 打洞引擎...';
+    _lifecycle = SessionLifecycleState.connecting;
+    onProgress?.call(_inWindowP2pStatus);
+    notifyListeners();
+
+    await _closeInWindowP2pTunnel();
+    final gen = ++_inWindowP2pGen;
+    try {
+      final tunnel = await CloudSignalClient.connectClientP2p(
+        signalUrl: signalUrl,
+        accountToken: acc.isSignedIn ? acc.token : '',
+        targetDeviceId: targetDeviceId,
+        targetCode9: targetCode9,
+        pinCode: pinCode ?? '',
+        fallbackDisplayName: displayName,
+        onProgress: (String txt) {
+          if (gen != _inWindowP2pGen || _disposed) return;
+          _inWindowP2pStatus = txt;
+          onProgress?.call(txt);
+          notifyListeners();
+        },
+      );
+      if (gen != _inWindowP2pGen || _disposed) {
+        await tunnel.close();
+        return false;
+      }
+      _inWindowP2pTunnel = tunnel;
+      _inWindowP2pStatus = '加密直连已建立，正在启动零拷贝硬解画面...';
+      onProgress?.call(_inWindowP2pStatus);
+      // Reset to idle briefly so connectToHost acquires connecting state cleanly.
+      _lifecycle = SessionLifecycleState.idle;
+      setViewOnlyMode(viewOnly);
+      final cfg = _streamConfig.copyWith(
+        hostId: 'p2p-${targetDeviceId.isNotEmpty ? targetDeviceId : targetCode9}',
+        targetAddr: '127.0.0.1',
+        port: tunnel.localTunnelPort,
+      );
+      final ok = await connectToHost(
+        config: cfg,
+        pinCode: pinCode,
+        linkBadgeOverride: tunnel.linkBadge,
+      );
+      if (!ok) {
+        await _closeInWindowP2pTunnel();
+        return false;
+      }
+      updateExternalP2pTelemetry(tunnel.linkBadge, tunnel.rttMs);
+      recordRecentConnection(
+        targetKey: targetDeviceId.isNotEmpty ? 'cloud-$targetDeviceId' : 'code-$targetCode9',
+        displayName: tunnel.peerDisplayName,
+        osTag: 'Desktop',
+        address: '跨网 P2P',
+        deviceCode9: targetCode9,
+        isCloudPeer: true,
+        cloudDeviceId: targetDeviceId.isNotEmpty ? targetDeviceId : null,
+      );
+
+      _inWindowP2pPollTimer?.cancel();
+      _inWindowP2pPollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        final active = _inWindowP2pTunnel;
+        if (active == null || _disposed || !isStreaming) return;
+        final st = P2pFfi.pollStatus(active.sessionHandle);
+        if (st.ok) {
+          updateExternalP2pTelemetry(st.linkBadge, st.rttMs);
+          if (st.upgradedToP2p && active.relayBridge != null) {
+            unawaited(active.relayBridge!.close());
+            active.relayBridge = null;
+          }
+        }
+      });
+      return true;
+    } on Object catch (err) {
+      final cancelled = gen != _inWindowP2pGen || _disposed;
+      await _closeInWindowP2pTunnel();
+      if (cancelled || _disposed) return false;
+      _lifecycle = SessionLifecycleState.idle;
+      _activeSessionId = 0;
+      _lastError = err.toString().replaceFirst('Bad state: ', '');
+      _inWindowP2pStatus = '';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<void> _closeInWindowP2pTunnel() async {
+    _inWindowP2pGen++;
+    _inWindowP2pPollTimer?.cancel();
+    _inWindowP2pPollTimer = null;
+    final t = _inWindowP2pTunnel;
+    _inWindowP2pTunnel = null;
+    if (t != null) {
+      await t.close();
+    }
+    _inWindowP2pStatus = '';
+  }
 
   /// Initiates a zero-copy client session, binds the native rendering surface via
   /// `com.zerobound/native_surface`, and starts wait-free metrics polling.
@@ -1967,6 +2191,117 @@ class SessionController extends ChangeNotifier {
         _lastError = errText.isNotEmpty
             ? errText
             : '连接远端主机 ${config.targetAddr}:${config.port} 超时或失败';
+        notifyListeners();
+        return false;
+      }
+    }
+
+    // 1A-Android. Android Zero-Copy Hardware MediaCodec -> SurfaceView path
+    if (Platform.isAndroid) {
+      if (!_androidVideoHandlerBound) {
+        _androidVideoHandlerBound = true;
+        _androidVideoChannel.setMethodCallHandler((MethodCall call) async {
+          if (_disposed) return;
+          if (call.method == 'onMetrics' && call.arguments is Map) {
+            final map = call.arguments as Map<Object?, Object?>;
+            final fps = (map['fps'] as num?)?.toDouble() ?? _metrics.fps;
+            final kbps = (map['bitrateKbps'] as num?)?.toInt() ?? _metrics.bitrateKbps;
+            final rtt = (map['rttMs'] as num?)?.toDouble() ?? _liveRttMs;
+            final rw = (map['remoteW'] as num?)?.toInt();
+            final rh = (map['remoteH'] as num?)?.toInt();
+            if (rw != null && rw > 0) _remoteScreenWidth = rw;
+            if (rh != null && rh > 0) _remoteScreenHeight = rh;
+            if (_externalLinkBadgeOverride == null) {
+              _liveRttMs = rtt;
+            }
+            _metrics = ZbSessionMetrics(
+              sessionId: _activeSessionId,
+              linkBadge: _metrics.linkBadge,
+              rttMs: _liveRttMs,
+              pipelineLatencyMs: _liveRttMs + 3.0,
+              fps: fps,
+              bitrateKbps: kbps,
+              packetLossPct: 0.0,
+            );
+            notifyListeners();
+          } else if (call.method == 'onAudioStatus' && call.arguments is Map) {
+            _handleAudioStatusEvent(call.arguments as Map<Object?, Object?>);
+          } else if (call.method == 'onDisconnected') {
+            if (call.arguments is Map) {
+              final reason = ((call.arguments as Map<Object?, Object?>)['reason'] as String?) ?? '';
+              if (reason.isNotEmpty) _lastError = reason;
+            }
+            if (isStreaming) {
+              unawaited(disconnect());
+            }
+          }
+        });
+      }
+      try {
+        final pin6 = (pinCode != null && pinCode.trim().length == 6) ? pinCode.trim() : '000000';
+        final requestedWidth = (_followHostResolution && !_superScreenEnabled) ? 0 : config.width;
+        final res = await _androidVideoChannel.invokeMapMethod<String, Object?>(
+          'start',
+          <String, Object>{
+            'host': config.targetAddr,
+            'port': config.port,
+            'pin': pin6,
+            'width': requestedWidth,
+            'fps': config.fps,
+            'quality': _jpegQuality,
+            'fill': _fillViewport,
+            'remoteAudioEnabled': _remoteAudioEnabled,
+            'landscape': true,
+          },
+        );
+        if (res != null && res['ok'] == true) {
+          _nativeAndroidVideoActive = true;
+          _decodeEngineBadge = 'MediaCodec硬解';
+          _remoteScreenWidth = (res['width'] as num?)?.toInt() ?? 1920;
+          _remoteScreenHeight = (res['height'] as num?)?.toInt() ?? 1080;
+          if (_followHostResolution && !_superScreenEnabled) {
+            _streamConfig = _streamConfig.copyWith(
+              width: _remoteScreenWidth,
+              height: _remoteScreenHeight,
+            );
+          }
+          _liveRttMs = (res['rttMs'] as num?)?.toDouble() ?? 1.0;
+          _lifecycle = SessionLifecycleState.streaming;
+          _metrics = ZbSessionMetrics(
+            sessionId: sessionId,
+            linkBadge: _externalLinkBadgeOverride ?? _inferInitialLinkBadge(config.targetAddr),
+            rttMs: _liveRttMs,
+            pipelineLatencyMs: _liveRttMs + 3.0,
+            fps: 0.0,
+            bitrateKbps: 0,
+            packetLossPct: 0.0,
+          );
+          if (_superScreenEnabled) {
+            final packedB = ((_streamConfig.height & 0xFFFF) << 16) | (_streamConfig.fps & 0xFFFF);
+            _sendLiveInput(8, _streamConfig.width, packedB);
+          }
+          if (_viewOnlyMode) {
+            unawaited(
+              _androidVideoChannel.invokeMethod<void>(
+                'setViewOnly',
+                <String, Object>{'enabled': true},
+              ),
+            );
+          }
+          notifyListeners();
+          return true;
+        }
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = (res?['error'] as String?) ?? '连接远端主机失败';
+        notifyListeners();
+        return false;
+      } on MissingPluginException {
+        // Fallback to Dart path in unit/widget tests without Android platform channel.
+      } on Object catch (err) {
+        _lifecycle = SessionLifecycleState.idle;
+        _activeSessionId = 0;
+        _lastError = '连接远端主机失败 ($err)';
         notifyListeners();
         return false;
       }
@@ -2334,6 +2669,15 @@ class SessionController extends ChangeNotifier {
       );
       return;
     }
+    if (_nativeAndroidVideoActive) {
+      unawaited(
+        _androidVideoChannel.invokeMethod<void>(
+          'sendInput',
+          <String, Object>{'kind': kind, 'a': a, 'b': b},
+        ),
+      );
+      return;
+    }
     final sock = _liveSocket;
     if (sock == null) return;
     final pkt = Uint8List(10);
@@ -2463,6 +2807,15 @@ class SessionController extends ChangeNotifier {
         // Ignore if native channel is already detached.
       }
     }
+    if (_nativeAndroidVideoActive) {
+      _nativeAndroidVideoActive = false;
+      try {
+        await _androidVideoChannel.invokeMethod<void>('stop');
+      } on Object {
+        // Ignore if Android native channel is already detached.
+      }
+    }
+    await _closeInWindowP2pTunnel();
     final sub = _liveSub;
     _liveSub = null;
     await sub?.cancel();
@@ -2513,7 +2866,7 @@ class SessionController extends ChangeNotifier {
     _metricsTimer?.cancel();
     _metricsTimer = null;
 
-    final wasLiveTcp = _liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null;
+    final wasLiveTcp = _hasLiveTransport;
     releaseAllKeys();
     await _closeLiveSocket();
     await setRelativePointerLock(false);
@@ -2550,7 +2903,7 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseAbs(int normX, int normY, {bool immediate = false}) {
     if (!isStreaming || _viewOnlyMode) return;
-    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
+    if (!_hasLiveTransport) {
       _ffi.pushMouseAbs(_activeSessionId, normX, normY);
       return;
     }
@@ -2601,9 +2954,19 @@ class SessionController extends ChangeNotifier {
 
   void sendMouseRel(int dx, int dy) {
     if (!isStreaming || _viewOnlyMode) return;
-    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
+    if (!_hasLiveTransport) {
       _ffi.pushMouseRel(_activeSessionId, dx, dy);
+      return;
     }
+    final curX = _lastSentU16X >= 0 ? _lastSentU16X : 32768;
+    final curY = _lastSentU16Y >= 0 ? _lastSentU16Y : 32768;
+    final stepX = ((dx * 65535) / _remoteScreenWidth.clamp(640, 3840)).round();
+    final stepY = ((dy * 65535) / _remoteScreenHeight.clamp(480, 2160)).round();
+    final nextX = (curX + stepX).clamp(0, 65535);
+    final nextY = (curY + stepY).clamp(0, 65535);
+    _lastSentU16X = nextX;
+    _lastSentU16Y = nextY;
+    _sendLiveInput(1, nextX, nextY);
   }
 
   void sendMouseButton(int button, bool pressed) {
@@ -2617,7 +2980,7 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedMouseButtons.remove(button);
     }
-    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
+    if (!_hasLiveTransport) {
       _ffi.pushMouseButton(_activeSessionId, button, pressed);
     } else {
       _sendLiveInput(2, button, pressed ? 1 : 0);
@@ -2636,7 +2999,7 @@ class SessionController extends ChangeNotifier {
     } else {
       _pressedHidKeys.remove(hidScancode);
     }
-    if (_liveSocket == null && !_nativeMacVideoActive && _winNativeViewer == null) {
+    if (!_hasLiveTransport) {
       _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
     } else {
       _sendLiveInput(4, hidScancode, pressed ? 1 : 0);
@@ -2700,7 +3063,7 @@ class SessionController extends ChangeNotifier {
 
     _winNativeViewer?.releaseAllHeld();
 
-    if (isStreaming && (_liveSocket != null || _nativeMacVideoActive || _winNativeViewer != null)) {
+    if (isStreaming && _hasLiveTransport) {
       for (final hid in keys) {
         _sendLiveInput(4, hid, 0);
       }

@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -196,7 +197,7 @@ jobs:
           # Compile DXGI Desktop Duplication + Super Screen VDD + MediaFoundation Hardware H.264 + D3D11VA Zero-Copy Viewer DLL + Native Shell COM Drag-Drop Helpers
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /utf-8 /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib windowscodecs.lib ole32.lib oleaut32.lib uuid.lib advapi32.lib gdi32.lib user32.lib shell32.lib ws2_32.lib winmm.lib avrt.lib setupapi.lib"
+          $buildDllCmd = "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /utf-8 /O2 /EHsc /std:c++20 /LD apps\zb-ui\windows\native_h264\zb_live_h264_win.cpp /Fe:`"$bundleDir\zb_live_h264.dll`" d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib windowscodecs.lib ole32.lib oleaut32.lib uuid.lib advapi32.lib gdi32.lib user32.lib shell32.lib ws2_32.lib winmm.lib avrt.lib setupapi.lib imm32.lib"
           cmd /c $buildDllCmd
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile zb_live_h264.dll" }
           Remove-Item -Force -ErrorAction SilentlyContinue "zb_live_h264_win.obj", "$bundleDir\zb_live_h264.lib", "$bundleDir\zb_live_h264.exp"
@@ -219,6 +220,13 @@ jobs:
               Copy-Item -Force $sysDll $bundleDir
             }
           }
+          $pubspecText = Get-Content -Raw "apps/zb-ui/pubspec.yaml"
+          $verMatch = [regex]::Match($pubspecText, '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)')
+          $appVersion = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "0.1.0" }
+          $zipPath = "dist/windows/ZeroBound-$appVersion-Windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "$bundleDir/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Select-Object Name, Length
           Get-ChildItem $bundleDir
 
       - name: Package Windows runnable bundle & upload GitHub Artifact
@@ -228,4 +236,11 @@ jobs:
           path: |
             dist/windows/ZeroBound-Windows-x64/
             native/windows/build/Release/zb_native_win.lib
+          if-no-files-found: error
+
+      - name: Upload Windows Release ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zerobound-windows-x64-zip
+          path: dist/windows/ZeroBound-*-Windows-x64.zip
           if-no-files-found: error

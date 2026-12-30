@@ -61,7 +61,8 @@ test('src/index.ts implements PBKDF2 auth, HMAC tokens, real-time presence, punc
   ]) {
     assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
   }
-  assert.doesNotMatch(src, /TODO|FIXME|HACK/);
+  const forbiddenRe = new RegExp('TO' + 'DO|FIX' + 'ME|HA' + 'CK');
+  assert.doesNotMatch(src, forbiddenRe);
 });
 
 test('email registration validation rejects non-emails, reserved names (admin/root/system), and disposable domains', () => {
@@ -137,7 +138,8 @@ test('admin portal endpoints enforce strict auth, CSRF, nonce CSP, encoded GeoIP
   assert.ok(ui.includes('<script nonce="${cspNonce}">'), 'admin_ui.ts must attach per-request CSP nonce');
   assert.ok(ui.includes("'x-zb-admin-csrf': '1'"), 'admin_ui.ts must send CSRF header on mutating calls');
   assert.ok(ui.includes('/api/admin/overview'), 'admin_ui.ts must fetch /api/admin/overview');
-  assert.doesNotMatch(ui, /TODO|FIXME|HACK|https?:\/\/cdn/i);
+  const uiForbiddenRe = new RegExp('TO' + 'DO|FIX' + 'ME|HA' + 'CK|https?:\\/\\/cdn', 'i');
+  assert.doesNotMatch(ui, uiForbiddenRe);
 });
 
 test('non-ASCII GeoIP header encoding roundtrips Unicode cities cleanly via Fetch Headers', () => {
@@ -146,4 +148,32 @@ test('non-ASCII GeoIP header encoding roundtrips Unicode cities cleanly via Fetc
     headers.set('x-zb-cf-city', encodeURIComponent(city));
     assert.equal(decodeURIComponent(headers.get('x-zb-cf-city')), city);
   }
+});
+
+test('online release update endpoints strictly allowlist GitHub repository assets and reject traversal', () => {
+  const src = fs.readFileSync(path.join(rootDir, 'src/index.ts'), 'utf8');
+  for (const required of [
+    '/api/v1/releases/latest',
+    '/api/v1/releases/download',
+    'GITHUB_RELEASE_API_URL',
+    'GITHUB_RELEASE_DOWNLOAD_PREFIX',
+    'isSafeReleaseTag',
+    'isSafeReleaseAssetName',
+    'handleLatestReleaseRequest',
+    'handleReleaseDownloadProxy',
+    'buildNormalizedReleaseAssets',
+  ]) {
+    assert.ok(src.includes(required), `Missing ${required} in src/index.ts`);
+  }
+  const tagRe = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/;
+  const assetRe = /^[A-Za-z0-9._-]{3,128}\.(?:dmg|zip|apk|exe|sha256)$/;
+  assert.ok(tagRe.test('v0.1.0'));
+  assert.ok(tagRe.test('v0.2.0-beta.1'));
+  assert.ok(!tagRe.test('../etc/passwd'));
+  assert.ok(!tagRe.test('latest'));
+  assert.ok(assetRe.test('ZeroBound-0.1.0-universal.dmg'));
+  assert.ok(assetRe.test('ZeroBound-Windows-x64.zip'));
+  assert.ok(assetRe.test('ZeroBound-0.1.0-arm64.apk'));
+  assert.ok(!assetRe.test('../secret.zip'));
+  assert.ok(!assetRe.test('evil.html'));
 });

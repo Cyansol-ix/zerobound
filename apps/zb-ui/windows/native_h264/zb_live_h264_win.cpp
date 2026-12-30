@@ -17,6 +17,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlguid.h>
@@ -204,11 +205,153 @@ void ConvertNv12ToRgba(
     }
 }
 
+// Direct PS/2 Set-1 hardware scancode -> USB HID Usage Page 0x07 mapping.
+// Works 100% identically even when Windows Chinese/Japanese IME turns WM_KEYDOWN into
+// VK_PROCESSKEY (0xE5), guaranteeing A-Z, 0-9, Space, Enter, Backspace, punctuation, F1-F24,
+// modifiers, navigation, and Numpad keys NEVER drop!
+uint16_t WinScancodeToHid(uint8_t scan, bool extended) {
+    if (extended) {
+        switch (scan) {
+            case 0x1C: return 0x58;  // Keypad Enter
+            case 0x1D: return 0xE4;  // RCtrl
+            case 0x35: return 0x54;  // Keypad /
+            case 0x37: return 0x46;  // PrintScreen
+            case 0x38: return 0xE6;  // RAlt
+            case 0x45: return 0x53;  // NumLock
+            case 0x47: return 0x4A;  // Home
+            case 0x48: return 0x52;  // Up Arrow
+            case 0x49: return 0x4B;  // PageUp
+            case 0x4B: return 0x50;  // Left Arrow
+            case 0x4D: return 0x4F;  // Right Arrow
+            case 0x4F: return 0x4D;  // End
+            case 0x50: return 0x51;  // Down Arrow
+            case 0x51: return 0x4E;  // PageDown
+            case 0x52: return 0x49;  // Insert
+            case 0x53: return 0x4C;  // Delete
+            case 0x5B: return 0xE3;  // LWin
+            case 0x5C: return 0xE7;  // RWin
+            case 0x5D: return 0x65;  // Menu / Apps
+            default: return 0;
+        }
+    }
+    switch (scan) {
+        case 0x01: return 0x29;  // Escape
+        case 0x02: return 0x1E;  // 1
+        case 0x03: return 0x1F;  // 2
+        case 0x04: return 0x20;  // 3
+        case 0x05: return 0x21;  // 4
+        case 0x06: return 0x22;  // 5
+        case 0x07: return 0x23;  // 6
+        case 0x08: return 0x24;  // 7
+        case 0x09: return 0x25;  // 8
+        case 0x0A: return 0x26;  // 9
+        case 0x0B: return 0x27;  // 0
+        case 0x0C: return 0x2D;  // -
+        case 0x0D: return 0x2E;  // =
+        case 0x0E: return 0x2A;  // Backspace
+        case 0x0F: return 0x2B;  // Tab
+        case 0x10: return 0x14;  // Q
+        case 0x11: return 0x1A;  // W
+        case 0x12: return 0x08;  // E
+        case 0x13: return 0x15;  // R
+        case 0x14: return 0x17;  // T
+        case 0x15: return 0x1C;  // Y
+        case 0x16: return 0x18;  // U
+        case 0x17: return 0x0C;  // I
+        case 0x18: return 0x12;  // O
+        case 0x19: return 0x13;  // P
+        case 0x1A: return 0x2F;  // [
+        case 0x1B: return 0x30;  // ]
+        case 0x1C: return 0x28;  // Enter
+        case 0x1D: return 0xE0;  // LCtrl
+        case 0x1E: return 0x04;  // A
+        case 0x1F: return 0x16;  // S
+        case 0x20: return 0x07;  // D
+        case 0x21: return 0x09;  // F
+        case 0x22: return 0x0A;  // G
+        case 0x23: return 0x0B;  // H
+        case 0x24: return 0x0D;  // J
+        case 0x25: return 0x0E;  // K
+        case 0x26: return 0x0F;  // L
+        case 0x27: return 0x33;  // ;
+        case 0x28: return 0x34;  // '
+        case 0x29: return 0x35;  // `
+        case 0x2A: return 0xE1;  // LShift
+        case 0x2B: return 0x31;  // '\'
+        case 0x2C: return 0x1D;  // Z
+        case 0x2D: return 0x1B;  // X
+        case 0x2E: return 0x06;  // C
+        case 0x2F: return 0x19;  // V
+        case 0x30: return 0x05;  // B
+        case 0x31: return 0x11;  // N
+        case 0x32: return 0x10;  // M
+        case 0x33: return 0x36;  // ,
+        case 0x34: return 0x37;  // .
+        case 0x35: return 0x38;  // /
+        case 0x36: return 0xE5;  // RShift
+        case 0x37: return 0x55;  // Keypad *
+        case 0x38: return 0xE2;  // LAlt
+        case 0x39: return 0x2C;  // Space
+        case 0x3A: return 0x39;  // CapsLock
+        case 0x3B: return 0x3A;  // F1
+        case 0x3C: return 0x3B;  // F2
+        case 0x3D: return 0x3C;  // F3
+        case 0x3E: return 0x3D;  // F4
+        case 0x3F: return 0x3E;  // F5
+        case 0x40: return 0x3F;  // F6
+        case 0x41: return 0x40;  // F7
+        case 0x42: return 0x41;  // F8
+        case 0x43: return 0x42;  // F9
+        case 0x44: return 0x43;  // F10
+        case 0x45: return 0x48;  // Pause (non-extended 0x45)
+        case 0x46: return 0x47;  // ScrollLock
+        case 0x47: return 0x5F;  // Keypad 7
+        case 0x48: return 0x60;  // Keypad 8
+        case 0x49: return 0x61;  // Keypad 9
+        case 0x4A: return 0x56;  // Keypad -
+        case 0x4B: return 0x5C;  // Keypad 4
+        case 0x4C: return 0x5D;  // Keypad 5
+        case 0x4D: return 0x5E;  // Keypad 6
+        case 0x4E: return 0x57;  // Keypad +
+        case 0x4F: return 0x59;  // Keypad 1
+        case 0x50: return 0x5A;  // Keypad 2
+        case 0x51: return 0x5B;  // Keypad 3
+        case 0x52: return 0x62;  // Keypad 0
+        case 0x53: return 0x63;  // Keypad .
+        case 0x56: return 0x64;  // Non-US '\'
+        case 0x57: return 0x44;  // F11
+        case 0x58: return 0x45;  // F12
+        case 0x59: return 0x67;  // Keypad =
+        case 0x64: return 0x68;  // F13
+        case 0x65: return 0x69;  // F14
+        case 0x66: return 0x6A;  // F15
+        case 0x67: return 0x6B;  // F16
+        case 0x68: return 0x6C;  // F17
+        case 0x69: return 0x6D;  // F18
+        case 0x6A: return 0x6E;  // F19
+        case 0x6B: return 0x6F;  // F20
+        case 0x6C: return 0x70;  // F21
+        case 0x6D: return 0x71;  // F22
+        case 0x6E: return 0x72;  // F23
+        case 0x76: return 0x73;  // F24
+        default: return 0;
+    }
+}
+
 uint16_t WinVkToHid(WPARAM vk, LPARAM lparam) {
     const bool extended = ((lparam >> 24) & 1) != 0;
-    const UINT scan = static_cast<UINT>((lparam >> 16) & 0xFF);
+    const uint8_t scan = static_cast<uint8_t>((lparam >> 16) & 0xFF);
+    // Prefer physical PS/2 Set-1 scancode first so Chinese/Japanese IME (VK_PROCESSKEY = 0xE5),
+    // CapsLock/NumLock state, and international layouts never drop or mis-map physical keys!
+    if (scan != 0) {
+        if (vk == VK_PAUSE) return 0x48;
+        if (vk == VK_NUMLOCK) return 0x53;
+        if (vk == VK_SNAPSHOT) return 0x46;
+        const uint16_t sc_hid = WinScancodeToHid(scan, extended);
+        if (sc_hid != 0) return sc_hid;
+    }
     if (vk == VK_SHIFT) {
-        vk = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX);
+        vk = MapVirtualKeyW(static_cast<UINT>(scan), MAPVK_VSC_TO_VK_EX);
     } else if (vk == VK_CONTROL) {
         vk = extended ? VK_RCONTROL : VK_LCONTROL;
     } else if (vk == VK_MENU) {
@@ -5760,14 +5903,19 @@ struct ZbWinNativeViewer {
             }
             case WM_LBUTTONDOWN:
             case WM_RBUTTONDOWN:
-            case WM_MBUTTONDOWN: {
+            case WM_MBUTTONDOWN:
+            case WM_XBUTTONDOWN: {
                 self->user_clicked_video.store(true, std::memory_order_relaxed);
                 SetFocus(hwnd);
                 if (self->view_only.load(std::memory_order_relaxed)) {
                     return 0;
                 }
                 SetCapture(hwnd);
-                const int32_t btn = (msg == WM_LBUTTONDOWN) ? 0 : (msg == WM_RBUTTONDOWN ? 1 : 2);
+                int32_t btn = 0;
+                if (msg == WM_LBUTTONDOWN) btn = 0;
+                else if (msg == WM_RBUTTONDOWN) btn = 1;
+                else if (msg == WM_MBUTTONDOWN) btn = 2;
+                else btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 3 : 4;
                 if (msg == WM_LBUTTONDOWN) {
                     self->lmb_drag_started = true;
                     self->lmb_down_pt = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -5778,19 +5926,24 @@ struct ZbWinNativeViewer {
                     self->pressed_btns.insert(btn);
                 }
                 self->SendInput(2, btn, 1);
-                return 0;
+                return (msg == WM_XBUTTONDOWN) ? TRUE : 0;
             }
             case WM_LBUTTONUP:
             case WM_RBUTTONUP:
-            case WM_MBUTTONUP: {
+            case WM_MBUTTONUP:
+            case WM_XBUTTONUP: {
                 if (self->view_only.load(std::memory_order_relaxed)) {
                     self->lmb_drag_started = false;
                     if (GetCapture() == hwnd) {
                         ReleaseCapture();
                     }
-                    return 0;
+                    return (msg == WM_XBUTTONUP) ? TRUE : 0;
                 }
-                const int32_t btn = (msg == WM_LBUTTONUP) ? 0 : (msg == WM_RBUTTONUP ? 1 : 2);
+                int32_t btn = 0;
+                if (msg == WM_LBUTTONUP) btn = 0;
+                else if (msg == WM_RBUTTONUP) btn = 1;
+                else if (msg == WM_MBUTTONUP) btn = 2;
+                else btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 3 : 4;
                 const int ux = GET_X_LPARAM(lp);
                 const int uy = GET_Y_LPARAM(lp);
                 bool trigger_pull = false;
@@ -5815,19 +5968,43 @@ struct ZbWinNativeViewer {
                 } else {
                     self->SendMouseMoveFromPoint(ux, uy, true);
                 }
+                bool should_release_capture = false;
                 {
                     std::lock_guard<std::mutex> lk(self->held_input_mu);
                     self->pressed_btns.erase(btn);
-                    if (self->pressed_btns.empty() && GetCapture() == hwnd) {
-                        ReleaseCapture();
-                    }
+                    should_release_capture = self->pressed_btns.empty();
+                }
+                if (should_release_capture && GetCapture() == hwnd) {
+                    ReleaseCapture();
                 }
                 self->SendInput(2, btn, 0);
                 if (trigger_pull) {
                     self->RequestPullFromRemote(true);
                 }
+                return (msg == WM_XBUTTONUP) ? TRUE : 0;
+            }
+            case WM_CAPTURECHANGED: {
+                if (reinterpret_cast<HWND>(lp) != hwnd) {
+                    self->lmb_drag_started = false;
+                    std::vector<int32_t> btns;
+                    {
+                        std::lock_guard<std::mutex> lk(self->held_input_mu);
+                        btns.assign(self->pressed_btns.begin(), self->pressed_btns.end());
+                        self->pressed_btns.clear();
+                    }
+                    for (int32_t b : btns) {
+                        self->SendInput(2, b, 0);
+                    }
+                }
                 return 0;
             }
+            case WM_GETDLGCODE:
+                return DLGC_WANTALLKEYS;
+            case WM_CHAR:
+            case WM_SYSCHAR:
+            case WM_DEADCHAR:
+            case WM_SYSDEADCHAR:
+                return 0;
             case WM_MOUSEWHEEL: {
                 if (self->view_only.load(std::memory_order_relaxed)) return 0;
                 const int32_t delta = GET_WHEEL_DELTA_WPARAM(wp);
@@ -6117,6 +6294,9 @@ struct ZbWinNativeViewer {
             0, top_px, w, h,
             parent_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!video_hwnd) return false;
+        // Disable local Windows IME on the remote desktop canvas so Chinese/Japanese IME NEVER
+        // turns letter/space/enter keys into VK_PROCESSKEY (0xE5); remote host handles IME natively.
+        ImmAssociateContext(video_hwnd, nullptr);
 
         stats_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

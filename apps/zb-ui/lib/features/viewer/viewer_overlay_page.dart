@@ -153,7 +153,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
   Timer? _elapsedTimer;
   String _elapsedLabel = '00:00:00';
 
+  final FocusNode _viewerFocusNode = FocusNode();
   final Map<int, Offset> _activePointers = <int, Offset>{};
+  final Map<int, int> _pointerButtonsMask = <int, int>{};
+  final Map<int, Offset> _trackpadDownPos = <int, Offset>{};
+  final Map<int, int> _trackpadDownMs = <int, int>{};
+  Offset? _lmbDragDownPos;
   final Map<String, Offset> _stickOffsets = <String, Offset>{};
   final Map<String, Offset> _lookPadLastPos = <String, Offset>{};
   final Map<String, Offset> _buttonDragPrev = <String, Offset>{};
@@ -413,7 +418,9 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     _autoHideTimer?.cancel();
     _elapsedTimer?.cancel();
     _noticeTimer?.cancel();
+    _viewerFocusNode.dispose();
     _activePointers.clear();
+    _pointerButtonsMask.clear();
     _stickOffsets.clear();
     _lookPadLastPos.clear();
     _buttonDragPrev.clear();
@@ -489,13 +496,32 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     }
   }
 
-  final Map<int, int> _pointerButtons = <int, int>{};
-  Offset? _lmbDragDownPos;
+  static const List<(int, int)> _mouseMaskToButton = <(int, int)>[
+    (kPrimaryMouseButton, HudMouseButton.left),
+    (kSecondaryMouseButton, HudMouseButton.right),
+    (kMiddleMouseButton, HudMouseButton.middle),
+    (kBackMouseButton, 3),
+    (kForwardMouseButton, 4),
+  ];
 
-  int _mouseButtonFromMask(int mask) {
-    if ((mask & kSecondaryMouseButton) != 0) return HudMouseButton.right;
-    if ((mask & kMiddleMouseButton) != 0) return HudMouseButton.middle;
-    return HudMouseButton.left;
+  void _syncPointerButtonMask(int pointerId, int newMask, Offset pos, Size viewport) {
+    final prevMask = _pointerButtonsMask[pointerId] ?? 0;
+    if (prevMask == newMask) return;
+    _pointerButtonsMask[pointerId] = newMask;
+    final (nx, ny) = _toNormCoords(pos, viewport);
+    widget.controller.sendMouseAbs(nx, ny, immediate: true);
+    for (final (bit, btn) in _mouseMaskToButton) {
+      final wasDown = (prevMask & bit) != 0;
+      final isDown = (newMask & bit) != 0;
+      if (!wasDown && isDown) {
+        if (btn == HudMouseButton.left) {
+          _lmbDragDownPos = pos;
+        }
+        widget.controller.sendMouseButton(btn, true);
+      } else if (wasDown && !isDown) {
+        widget.controller.sendMouseButton(btn, false);
+      }
+    }
   }
 
   void _handleBackgroundPointerHover(PointerHoverEvent ev, Size viewport) {
@@ -517,9 +543,12 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent ev) {
     if (widget.controller.viewOnlyMode) return KeyEventResult.ignored;
+    // On macOS native viewer window, MainFlutterWindow.sendEvent captures ALL hardware keys
+    // natively (bypassing macOS Chinese IME & Flutter focus loss), so avoid double-sending.
+    if (Platform.isMacOS && widget.controller.isNativeVideoActive) {
+      return KeyEventResult.handled;
+    }
     final usage = ev.physicalKey.usbHidUsage;
-    // Strictly forward USB HID Usage Page 0x07 (Keyboard/Keypad, including Numpad 0x53..0x67,
-    // F1-F12 0x3A..0x45, and navigation keys 0x49..0x52) without Consumer-page collisions.
     if ((usage & 0xFFFF0000) != 0x00070000) return KeyEventResult.ignored;
     final hid = usage & 0xFF;
     if (hid == 0) return KeyEventResult.ignored;
@@ -538,17 +567,18 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     if (_toolbarExpanded) {
       _setControlCenterState(expanded: false, submenu: null);
     }
+    if (!_viewerFocusNode.hasFocus) {
+      _viewerFocusNode.requestFocus();
+    }
     if (widget.controller.viewOnlyMode) return;
     _activePointers[ev.pointer] = ev.localPosition;
-    final btn = _mouseButtonFromMask(ev.buttons);
-    _pointerButtons[ev.pointer] = btn;
-    if (btn == HudMouseButton.left) {
-      _lmbDragDownPos = ev.localPosition;
-    }
     if (widget.controller.touchMode == TouchInteractionMode.directTouch) {
-      final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
-      widget.controller.sendMouseAbs(nx, ny, immediate: true);
-      widget.controller.sendMouseButton(btn, true);
+      // Touch screens report ev.buttons == 0 or kPrimaryMouseButton; default touch to Left click.
+      final effMask = ev.buttons != 0 ? ev.buttons : kPrimaryMouseButton;
+      _syncPointerButtonMask(ev.pointer, effMask, ev.localPosition, viewport);
+    } else {
+      _trackpadDownPos[ev.pointer] = ev.localPosition;
+      _trackpadDownMs[ev.pointer] = DateTime.now().millisecondsSinceEpoch;
     }
   }
 
@@ -567,20 +597,25 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     } else {
       final (nx, ny) = _toNormCoords(ev.localPosition, viewport);
       widget.controller.sendMouseAbs(nx, ny);
+      // Track chorded mouse button presses/releases mid-drag (e.g. LMB + RMB simultaneously)!
+      if (ev.kind == PointerDeviceKind.mouse) {
+        _syncPointerButtonMask(ev.pointer, ev.buttons, ev.localPosition, viewport);
+      }
     }
   }
 
   void _handleBackgroundPointerUp(PointerUpEvent ev, Size viewport) {
     if (widget.controller.viewOnlyMode) {
       _activePointers.remove(ev.pointer);
-      _pointerButtons.remove(ev.pointer);
+      _pointerButtonsMask.remove(ev.pointer);
       _lmbDragDownPos = null;
       return;
     }
     _activePointers.remove(ev.pointer);
-    final btn = _pointerButtons.remove(ev.pointer) ?? HudMouseButton.left;
-    final downPos = btn == HudMouseButton.left ? _lmbDragDownPos : null;
-    if (btn == HudMouseButton.left) {
+    final prevMask = _pointerButtonsMask.remove(ev.pointer) ?? kPrimaryMouseButton;
+    final hadLeft = (prevMask & kPrimaryMouseButton) != 0;
+    final downPos = hadLeft ? _lmbDragDownPos : null;
+    if (hadLeft) {
       _lmbDragDownPos = null;
     }
     final pos = ev.localPosition;
@@ -597,7 +632,20 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         final (nx, ny) = _toNormCoords(pos, viewport);
         widget.controller.sendMouseAbs(nx, ny, immediate: true);
       }
-      widget.controller.sendMouseButton(btn, false);
+      for (final (bit, btn) in _mouseMaskToButton) {
+        if ((prevMask & bit) != 0) {
+          widget.controller.sendMouseButton(btn, false);
+        }
+      }
+    } else {
+      final tpDown = _trackpadDownPos.remove(ev.pointer);
+      final tpMs = _trackpadDownMs.remove(ev.pointer) ?? 0;
+      final elapsed = DateTime.now().millisecondsSinceEpoch - tpMs;
+      if (tpDown != null && elapsed <= 240 && (pos - tpDown).distance < 12.0) {
+        final btn = _activePointers.isNotEmpty ? HudMouseButton.right : HudMouseButton.left;
+        widget.controller.sendMouseButton(btn, true);
+        widget.controller.sendMouseButton(btn, false);
+      }
     }
     if (droppedOutside) {
       widget.controller.pullRemoteSelectedFiles(fromEdgeDrag: true);
@@ -606,6 +654,9 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   void _handleBackgroundPointerCancel(PointerCancelEvent ev) {
     _activePointers.remove(ev.pointer);
+    _pointerButtonsMask.remove(ev.pointer);
+    _trackpadDownPos.remove(ev.pointer);
+    _trackpadDownMs.remove(ev.pointer);
     _lmbDragDownPos = null;
     widget.controller.releaseAllKeys();
   }
@@ -662,14 +713,17 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         final isMigrating = ctrl.lifecycle == SessionLifecycleState.migrating;
         final autoHide = _isAutoHideActive;
         final double videoTopPadding =
-            ctrl.isWinNativeViewerActive
-                ? ((autoHide && !_topBarRevealed) ? 0.0 : _topBarHeight)
-                : (autoHide ? 0.0 : _topBarHeight);
+            ctrl.isAndroidNativeVideoActive
+                ? 0.0
+                : (ctrl.isWinNativeViewerActive
+                    ? ((autoHide && !_topBarRevealed) ? 0.0 : _topBarHeight)
+                    : (autoHide ? 0.0 : _topBarHeight));
 
         return Scaffold(
           // MANDATORY: alpha = 0 transparent surface exposing native GPU video layer underneath.
           backgroundColor: Colors.transparent,
           body: Focus(
+            focusNode: _viewerFocusNode,
             autofocus: true,
             onKeyEvent: _handleKeyEvent,
             child: Stack(

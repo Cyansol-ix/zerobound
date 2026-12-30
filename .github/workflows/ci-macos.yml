@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,6 +64,10 @@ jobs:
           cache: true
 
       - name: Build runnable macOS Flutter ZeroBound.app & DMG
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_CERT_IDENTITY: ${{ secrets.MACOS_CERT_IDENTITY }}
         run: |
           set -euo pipefail
           WORK_DIR="/tmp/zb_ui_macos_build"
@@ -92,10 +97,16 @@ jobs:
           flutter build macos --release
           popd
 
+          # Extract canonical app version from apps/zb-ui/pubspec.yaml (e.g. 0.1.0)
+          APP_VERSION="$(sed -n 's/^version:[[:space:]]*\([0-9][0-9.]*\).*/\1/p' apps/zb-ui/pubspec.yaml | head -n 1)"
+          APP_VERSION="${APP_VERSION:-0.1.0}"
+          echo "Building ZeroBound macOS Universal V${APP_VERSION}"
+
           mkdir -p dist/macos/stage
-          rm -rf dist/macos/stage/ZeroBound.app dist/macos/ZeroBound-0.1.0-universal.dmg
+          rm -rf dist/macos/stage/ZeroBound.app dist/macos/ZeroBound-*-universal.dmg
           cp -R "${WORK_DIR}/build/macos/Build/Products/Release/zb_ui.app" dist/macos/stage/ZeroBound.app
           APP_PLIST="dist/macos/stage/ZeroBound.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "${APP_PLIST}" || true
           /usr/libexec/PlistBuddy -c "Set :CFBundleName ZeroBound" "${APP_PLIST}" || true
           /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string ZeroBound" "${APP_PLIST}" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName ZeroBound" "${APP_PLIST}" || true
@@ -130,17 +141,61 @@ jobs:
           cp installers/macos/com.zerobound.agent.plist dist/macos/stage/ZeroBound.app/Contents/Resources/LaunchAgents/
           cp installers/macos/com.zerobound.daemon.plist dist/macos/stage/ZeroBound.app/Contents/Resources/LaunchDaemons/
 
-          codesign --force --deep --sign "-" dist/macos/stage/ZeroBound.app
+          # Persistent X.509 certificate signing (when MACOS_CERT_P12 secret is configured) keeps
+          # macOS TCC Designated Requirement constant across versions so ALL users retain Screen
+          # Recording & Accessibility permissions across upgrades! Falls back to ad-hoc "-" otherwise.
+          SIGN_IDENTITY="-"
+          SIGN_EXTRA_ARGS=""
+          TEMP_KEYCHAIN=""
+          if [[ -n "${MACOS_CERT_P12:-}" && -n "${MACOS_CERT_PASSWORD:-}" ]]; then
+            TEMP_KEYCHAIN="${RUNNER_TEMP:-/tmp}/zb_build_sign.keychain-db"
+            CERT_P12_FILE="${RUNNER_TEMP:-/tmp}/zb_cert.p12"
+            KEYCHAIN_PASS="zb-ci-ephemeral-$(date +%s)"
+            printf '%s' "${MACOS_CERT_P12}" | base64 --decode > "${CERT_P12_FILE}"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${TEMP_KEYCHAIN}"
+            security set-keychain-settings -lut 21600 "${TEMP_KEYCHAIN}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${TEMP_KEYCHAIN}"
+            security import "${CERT_P12_FILE}" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${TEMP_KEYCHAIN}"
+            security list-keychain -d user -s "${TEMP_KEYCHAIN}" login.keychain-db || true
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${TEMP_KEYCHAIN}"
+            rm -f "${CERT_P12_FILE}"
+            if [[ -n "${MACOS_CERT_IDENTITY:-}" ]]; then
+              SIGN_IDENTITY="${MACOS_CERT_IDENTITY}"
+            else
+              SIGN_IDENTITY="$(security find-identity -p codesigning "${TEMP_KEYCHAIN}" | awk -F'"' '/1\)/{print $2; exit}')"
+            fi
+            if [[ -z "${SIGN_IDENTITY}" ]]; then
+              echo "ERROR: Could not extract code-signing identity from MACOS_CERT_P12" >&2
+              exit 1
+            fi
+            SIGN_EXTRA_ARGS="--keychain ${TEMP_KEYCHAIN}"
+            echo "Signing ZeroBound.app with persistent certificate identity: ${SIGN_IDENTITY}"
+          else
+            echo "MACOS_CERT_P12 secret not set; falling back to ad-hoc signing (-)."
+          fi
+
+          # Sign embedded universal binaries before outer .app bundle
+          # shellcheck disable=SC2086
+          codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS} dist/macos/stage/ZeroBound.app/Contents/Frameworks/libzb_ffi.dylib
+          # shellcheck disable=SC2086
+          codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS} dist/macos/stage/ZeroBound.app/Contents/MacOS/zb-agent
+          # shellcheck disable=SC2086
+          codesign --force --deep --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS} dist/macos/stage/ZeroBound.app
           codesign --verify --deep --strict dist/macos/stage/ZeroBound.app
+          codesign -dvvv dist/macos/stage/ZeroBound.app 2>&1 | head -n 12 || true
+
+          if [[ -n "${TEMP_KEYCHAIN}" ]]; then
+            security delete-keychain "${TEMP_KEYCHAIN}" || true
+          fi
 
           ln -sfn /Applications dist/macos/stage/Applications
           hdiutil create \
-            -volname "ZeroBound 0.1.0" \
+            -volname "ZeroBound ${APP_VERSION}" \
             -srcfolder dist/macos/stage \
             -ov -format UDZO -imagekey zlib-level=9 \
-            dist/macos/ZeroBound-0.1.0-universal.dmg
+            "dist/macos/ZeroBound-${APP_VERSION}-universal.dmg"
 
-          ls -lh dist/macos/ZeroBound-0.1.0-universal.dmg
+          ls -lh "dist/macos/ZeroBound-${APP_VERSION}-universal.dmg"
 
       - name: Run macOS SLA footprint self-test
         run: bash scripts/check_sla_footprint.sh --self-test

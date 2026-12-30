@@ -1063,6 +1063,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var leftDown = false
     private var rightDown = false
     private var middleDown = false
+    private var btn3Down = false
+    private var btn4Down = false
     private var lastClickTime: CFAbsoluteTime = 0
     private var lastClickPos: CGPoint = .zero
     private var clickCount: Int64 = 1
@@ -2728,7 +2730,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
             evaluateTapAndCursorHealth(targetPt: pt, now: now, isPress: false)
 
-            let anyButtonDown = leftDown || rightDown || middleDown
+            let anyButtonDown = leftDown || rightDown || middleDown || btn3Down || btn4Down
             if (firstMove || idleWake) && !anyButtonDown && !MacInputBridge.isCursorVisible() && (now - lastCursorWakeTime) >= 0.50 {
                 lastCursorWakeTime = now
                 CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
@@ -2738,18 +2740,31 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
             let evType: CGEventType
             let btn: CGMouseButton
+            let dragBtnNum: Int64
             if leftDown {
                 evType = .leftMouseDragged
                 btn = .left
+                dragBtnNum = 0
             } else if rightDown {
                 evType = .rightMouseDragged
                 btn = .right
+                dragBtnNum = 1
             } else if middleDown {
                 evType = .otherMouseDragged
                 btn = .center
+                dragBtnNum = 2
+            } else if btn3Down {
+                evType = .otherMouseDragged
+                btn = CGMouseButton(rawValue: 3) ?? .center
+                dragBtnNum = 3
+            } else if btn4Down {
+                evType = .otherMouseDragged
+                btn = CGMouseButton(rawValue: 4) ?? .center
+                dragBtnNum = 4
             } else {
                 evType = .mouseMoved
                 btn = .left
+                dragBtnNum = 0
             }
             let dragNum: Int64? = anyButtonDown ? activeButtonEventNum : nil
 
@@ -2798,6 +2813,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 let preLoc = needOrigin ? CGEvent(source: nil)?.location : nil
                 if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
                     stampMouseEvent(ev, deltaX: dx, deltaY: dy, eventNum: dragNum)
+                    if anyButtonDown {
+                        ev.setIntegerValueField(.mouseEventButtonNumber, value: dragBtnNum)
+                    }
                     ev.post(tap: .cghidEventTap)
                 }
                 lastPostedTarget = pt
@@ -2807,10 +2825,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
 
-        case 2: // MOUSE_BTN (0=left, 1=right, 2=middle)
+        case 2: // MOUSE_BTN (0=left, 1=right, 2=middle, 3=X1/Back, 4=X2/Forward)
             let pt = CGPoint(x: lastX, y: lastY)
             let pressed = (b != 0)
-            let wasAnyButtonDown = leftDown || rightDown || middleDown
+            let wasAnyButtonDown = leftDown || rightDown || middleDown || btn3Down || btn4Down
             evaluateTapAndCursorHealth(targetPt: pt, now: now, isPress: pressed)
 
             if a == 0 && pressed {
@@ -2833,7 +2851,9 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             if a == 0 { leftDown = pressed }
             if a == 1 { rightDown = pressed }
             if a == 2 { middleDown = pressed }
-            let nowAnyButtonDown = leftDown || rightDown || middleDown
+            if a == 3 { btn3Down = pressed }
+            if a == 4 { btn4Down = pressed }
+            let nowAnyButtonDown = leftDown || rightDown || middleDown || btn3Down || btn4Down
 
             let (evType, btn): (CGEventType, CGMouseButton)
             switch a {
@@ -2841,6 +2861,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 (evType, btn) = (pressed ? .leftMouseDown : .leftMouseUp, .left)
             case 1:
                 (evType, btn) = (pressed ? .rightMouseDown : .rightMouseUp, .right)
+            case 3:
+                (evType, btn) = (pressed ? .otherMouseDown : .otherMouseUp, CGMouseButton(rawValue: 3) ?? .center)
+            case 4:
+                (evType, btn) = (pressed ? .otherMouseDown : .otherMouseUp, CGMouseButton(rawValue: 4) ?? .center)
             default:
                 (evType, btn) = (pressed ? .otherMouseDown : .otherMouseUp, .center)
             }
@@ -3088,12 +3112,16 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let relLeft = leftDown
         let relRight = rightDown
         let relMiddle = middleDown
+        let relBtn3 = btn3Down
+        let relBtn4 = btn4Down
         let relKeys = pressedKeyCodes
         let relTarget = dragTargetWindow ?? cachedHitWindow
         let relKeyTarget = lastKeyTarget
         leftDown = false
         rightDown = false
         middleDown = false
+        btn3Down = false
+        btn4Down = false
         activeModifiers = []
         pressedKeyCodes.removeAll(keepingCapacity: false)
         dragTargetWindow = nil
@@ -3140,6 +3168,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if relLeft { makeAndPostMouseRelease(.leftMouseUp, .left) }
         if relRight { makeAndPostMouseRelease(.rightMouseUp, .right) }
         if relMiddle { makeAndPostMouseRelease(.otherMouseUp, .center) }
+        if relBtn3, let b3 = CGMouseButton(rawValue: 3) { makeAndPostMouseRelease(.otherMouseUp, b3) }
+        if relBtn4, let b4 = CGMouseButton(rawValue: 4) { makeAndPostMouseRelease(.otherMouseUp, b4) }
         // Release every held key/modifier cleanly on disconnect (AGENTS.md §4.5 anti-stuck-key rule)
         let keyPid: pid_t
         let keyWid: CGWindowID

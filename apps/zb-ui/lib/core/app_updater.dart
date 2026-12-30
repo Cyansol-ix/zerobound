@@ -1,0 +1,697 @@
+import 'dart:convert';
+import 'dart:io'
+    show
+        Directory,
+        File,
+        HttpClient,
+        HttpClientRequest,
+        HttpClientResponse,
+        Platform,
+        Process,
+        ProcessStartMode,
+        exit,
+        pid;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+
+import 'app_version.dart';
+
+/// Single downloadable release asset for one OS platform.
+class ReleaseAssetInfo {
+  const ReleaseAssetInfo({
+    required this.name,
+    required this.size,
+    required this.url,
+    required this.proxyUrl,
+    this.sha256,
+  });
+
+  final String name;
+  final int size;
+  final String url;
+  final String proxyUrl;
+  final String? sha256;
+
+  static ReleaseAssetInfo? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final name = (raw['name'] as String?)?.trim() ?? '';
+    final url = (raw['url'] as String?)?.trim() ?? '';
+    final proxyUrl = (raw['proxyUrl'] as String?)?.trim() ?? '';
+    final size = (raw['size'] as num?)?.toInt() ?? 0;
+    final sha256 = (raw['sha256'] as String?)?.trim();
+    if (name.isEmpty || (url.isEmpty && proxyUrl.isEmpty)) return null;
+    return ReleaseAssetInfo(
+      name: name,
+      size: size,
+      url: url,
+      proxyUrl: proxyUrl,
+      sha256: (sha256 != null && sha256.isNotEmpty) ? sha256 : null,
+    );
+  }
+}
+
+/// Normalized latest-release metadata returned by ZeroBound Worker or GitHub Releases API.
+class ReleaseInfo {
+  const ReleaseInfo({
+    required this.hasRelease,
+    required this.version,
+    required this.tag,
+    required this.name,
+    required this.notes,
+    required this.publishedAt,
+    required this.htmlUrl,
+    this.macos,
+    this.windows,
+    this.android,
+  });
+
+  final bool hasRelease;
+  final String version;
+  final String tag;
+  final String name;
+  final String notes;
+  final String publishedAt;
+  final String htmlUrl;
+  final ReleaseAssetInfo? macos;
+  final ReleaseAssetInfo? windows;
+  final ReleaseAssetInfo? android;
+
+  String get displayVersion => version.isEmpty ? kAppVersionLabel : 'V$version';
+
+  ReleaseAssetInfo? get assetForCurrentPlatform {
+    if (Platform.isMacOS) return macos;
+    if (Platform.isWindows) return windows;
+    if (Platform.isAndroid) return android;
+    return null;
+  }
+
+  static ReleaseInfo? fromWorkerJson(Map<String, Object?> json) {
+    if (json['ok'] != true) return null;
+    final hasRelease = (json['hasRelease'] as bool?) ?? false;
+    final version = ((json['version'] as String?) ?? kAppVersion).trim();
+    final tag = ((json['tag'] as String?) ?? 'v$version').trim();
+    final name = ((json['name'] as String?) ?? 'ZeroBound V$version').trim();
+    final notes = (json['notes'] as String?) ?? '';
+    final publishedAt = (json['publishedAt'] as String?) ?? '';
+    final htmlUrl =
+        (json['htmlUrl'] as String?) ?? 'https://github.com/Cyansol-ix/zerobound/releases';
+    final assetsRaw = json['assets'];
+    ReleaseAssetInfo? macos;
+    ReleaseAssetInfo? windows;
+    ReleaseAssetInfo? android;
+    if (assetsRaw is Map<Object?, Object?>) {
+      macos = ReleaseAssetInfo.fromJson(assetsRaw['macos']);
+      windows = ReleaseAssetInfo.fromJson(assetsRaw['windows']);
+      android = ReleaseAssetInfo.fromJson(assetsRaw['android']);
+    }
+    return ReleaseInfo(
+      hasRelease: hasRelease,
+      version: version,
+      tag: tag,
+      name: name,
+      notes: notes,
+      publishedAt: publishedAt,
+      htmlUrl: htmlUrl,
+      macos: macos,
+      windows: windows,
+      android: android,
+    );
+  }
+
+  static ReleaseInfo? fromGitHubJson(Map<String, Object?> json) {
+    final tag = ((json['tag_name'] as String?) ?? '').trim();
+    if (tag.isEmpty) return null;
+    final version = tag.replaceFirst(RegExp(r'^[vV]'), '');
+    final name = ((json['name'] as String?) ?? 'ZeroBound V$version').trim();
+    final notes = (json['body'] as String?) ?? '';
+    final publishedAt = (json['published_at'] as String?) ?? '';
+    final htmlUrl =
+        (json['html_url'] as String?) ?? 'https://github.com/Cyansol-ix/zerobound/releases';
+
+    ReleaseAssetInfo? macos;
+    ReleaseAssetInfo? windows;
+    ReleaseAssetInfo? android;
+    final rawAssets = json['assets'];
+    if (rawAssets is List<Object?>) {
+      for (final item in rawAssets) {
+        if (item is! Map<Object?, Object?>) continue;
+        final aName = ((item['name'] as String?) ?? '').trim();
+        final dlUrl = ((item['browser_download_url'] as String?) ?? '').trim();
+        final size = (item['size'] as num?)?.toInt() ?? 0;
+        if (aName.isEmpty || dlUrl.isEmpty) continue;
+        final entry = ReleaseAssetInfo(
+          name: aName,
+          size: size,
+          url: dlUrl,
+          proxyUrl: '',
+        );
+        final lower = aName.toLowerCase();
+        if (lower.endsWith('.dmg')) {
+          if (macos == null || lower.contains('universal')) macos = entry;
+        } else if ((lower.endsWith('.zip') && lower.contains('win')) || lower.endsWith('.exe')) {
+          if (windows == null || lower.endsWith('.zip')) windows = entry;
+        } else if (lower.endsWith('.apk')) {
+          if (android == null || lower.contains('arm64')) android = entry;
+        }
+      }
+    }
+
+    return ReleaseInfo(
+      hasRelease: true,
+      version: version,
+      tag: tag,
+      name: name,
+      notes: notes,
+      publishedAt: publishedAt,
+      htmlUrl: htmlUrl,
+      macos: macos,
+      windows: windows,
+      android: android,
+    );
+  }
+}
+
+/// Cross-platform online updater supporting macOS (with TCC certificate-preserving upgrade),
+/// Windows (in-place ZIP replacement), and Android (FileProvider APK install).
+class AppUpdater extends ChangeNotifier {
+  static const MethodChannel _androidUpdaterChannel =
+      MethodChannel('com.zerobound/android_updater');
+
+  bool _checking = false;
+  bool _downloading = false;
+  bool _installing = false;
+  bool _checkedOnce = false;
+  bool _disposed = false;
+  ReleaseInfo? _latestRelease;
+  double _downloadProgress = 0.0;
+  int _downloadedBytes = 0;
+  int _totalBytes = 0;
+  String _statusText = '当前版本 $kAppVersionLabel';
+  String? _error;
+
+  bool get checking => _checking;
+  bool get downloading => _downloading;
+  bool get installing => _installing;
+  bool get busy => _checking || _downloading || _installing;
+  bool get checkedOnce => _checkedOnce;
+  ReleaseInfo? get latestRelease => _latestRelease;
+  double get downloadProgress => _downloadProgress;
+  int get downloadedBytes => _downloadedBytes;
+  int get totalBytes => _totalBytes;
+  String get statusText => _statusText;
+  String? get error => _error;
+
+  bool get hasUpdate {
+    final rel = _latestRelease;
+    if (rel == null || !rel.hasRelease) return false;
+    return compareSemver(rel.version, kAppVersion) > 0;
+  }
+
+  /// Checks Cloudflare Signal Worker (and falls back to GitHub Releases API) for newer versions.
+  Future<bool> checkForUpdates({bool silent = false, bool forceRefresh = false}) async {
+    if (_checking || _downloading || _installing) return hasUpdate;
+    _checking = true;
+    _error = null;
+    if (!silent) {
+      _statusText = '正在检查新版本...';
+    }
+    _safeNotify();
+
+    try {
+      ReleaseInfo? info = await _fetchWorkerManifest(forceRefresh: forceRefresh);
+      info ??= await _fetchGitHubManifest();
+      _checkedOnce = true;
+      if (info == null) {
+        _error = '暂时无法连接更新服务器，请检查网络后重试';
+        _statusText = '检查更新失败';
+        return false;
+      }
+      _latestRelease = info;
+      if (hasUpdate) {
+        _statusText = '发现新版本 ${info.displayVersion}';
+      } else {
+        _statusText = '当前已是最新版本 $kAppVersionLabel';
+      }
+      return hasUpdate;
+    } on Object catch (err) {
+      _checkedOnce = true;
+      _error = '检查更新失败: $err';
+      _statusText = '检查更新失败';
+      return false;
+    } finally {
+      _checking = false;
+      _safeNotify();
+    }
+  }
+
+  Future<ReleaseInfo?> _fetchWorkerManifest({bool forceRefresh = false}) async {
+    final url = forceRefresh ? '$kUpdateManifestUrl?refresh=1' : kUpdateManifestUrl;
+    final json = await _getJson(url, timeout: const Duration(seconds: 8));
+    if (json == null) return null;
+    return ReleaseInfo.fromWorkerJson(json);
+  }
+
+  Future<ReleaseInfo?> _fetchGitHubManifest() async {
+    final json = await _getJson(
+      kGitHubLatestReleaseUrl,
+      timeout: const Duration(seconds: 10),
+      extraHeaders: const <String, String>{
+        'Accept': 'application/vnd.github+json',
+      },
+    );
+    if (json == null) return null;
+    return ReleaseInfo.fromGitHubJson(json);
+  }
+
+  Future<Map<String, Object?>?> _getJson(
+    String url, {
+    required Duration timeout,
+    Map<String, String> extraHeaders = const <String, String>{},
+  }) async {
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+      req.headers.set('User-Agent', 'ZeroBound-Client/$kAppVersion');
+      for (final entry in extraHeaders.entries) {
+        req.headers.set(entry.key, entry.value);
+      }
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join().timeout(timeout);
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, Object?>) return decoded;
+      if (decoded is Map<Object?, Object?>) {
+        return decoded.map<String, Object?>(
+          (Object? k, Object? v) => MapEntry<String, Object?>(k.toString(), v),
+        );
+      }
+      return null;
+    } on Object {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Downloads the release package for the current OS and launches in-place upgrade.
+  Future<bool> downloadAndInstallUpdate({
+    Future<void> Function()? onBeforeExit,
+  }) async {
+    if (_downloading || _installing) return false;
+    final rel = _latestRelease;
+    final asset = rel?.assetForCurrentPlatform;
+    if (rel == null || asset == null) {
+      _error = '当前平台暂无可用安装包，请稍后再试';
+      _safeNotify();
+      return false;
+    }
+
+    _downloading = true;
+    _installing = false;
+    _error = null;
+    _downloadProgress = 0.0;
+    _downloadedBytes = 0;
+    _totalBytes = asset.size;
+    _statusText = '正在下载 ${rel.displayVersion} (${asset.name})...';
+    _safeNotify();
+
+    File? downloadedFile;
+    try {
+      final downloadDir = await _resolveDownloadDirectory();
+      if (!downloadDir.existsSync()) {
+        downloadDir.createSync(recursive: true);
+      }
+      final safeName = asset.name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      final targetFile = File(p.join(downloadDir.path, safeName));
+      if (targetFile.existsSync()) {
+        try {
+          targetFile.deleteSync();
+        } on Object {
+          // Overwrite in-place below.
+        }
+      }
+
+      final candidates = <String>[
+        if (asset.proxyUrl.isNotEmpty) asset.proxyUrl,
+        if (asset.url.isNotEmpty) asset.url,
+      ];
+
+      Object? lastErr;
+      var downloaded = false;
+      for (final dlUrl in candidates) {
+        try {
+          await _streamDownloadToFile(dlUrl, targetFile, expectedSize: asset.size);
+          downloaded = true;
+          break;
+        } on Object catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!downloaded || !targetFile.existsSync()) {
+        throw StateError('安装包下载失败: ${lastErr ?? '网络异常'}');
+      }
+
+      final actualLen = targetFile.lengthSync();
+      if (actualLen < 256 * 1024 || (asset.size > 0 && actualLen != asset.size)) {
+        throw StateError('安装包大小校验不完整 ($actualLen / ${asset.size} 字节)，已取消安装');
+      }
+
+      downloadedFile = targetFile;
+      _downloading = false;
+      _installing = true;
+      _downloadProgress = 1.0;
+      _statusText = Platform.isAndroid
+          ? '下载完成，正在调起系统安装器...'
+          : '下载完成，正在覆盖升级并自动重启...';
+      _safeNotify();
+
+      if (Platform.isMacOS) {
+        await _installMacOsDmg(targetFile, onBeforeExit: onBeforeExit);
+      } else if (Platform.isWindows) {
+        await _installWindowsZip(targetFile, onBeforeExit: onBeforeExit);
+      } else if (Platform.isAndroid) {
+        await _installAndroidApk(targetFile);
+      } else {
+        throw StateError('当前系统暂不支持自动覆盖升级');
+      }
+      return true;
+    } on Object catch (err) {
+      _error = err.toString().replaceFirst('Bad state: ', '');
+      _statusText = '升级失败';
+      if (downloadedFile != null && !Platform.isAndroid) {
+        try {
+          if (downloadedFile.existsSync()) downloadedFile.deleteSync();
+        } on Object {
+          // Best-effort cleanup.
+        }
+      }
+      return false;
+    } finally {
+      _downloading = false;
+      _installing = false;
+      _safeNotify();
+    }
+  }
+
+  Future<Directory> _resolveDownloadDirectory() async {
+    if (Platform.isAndroid) {
+      try {
+        final dirPath = await _androidUpdaterChannel.invokeMethod<String>('getUpdateCacheDir');
+        if (dirPath != null && dirPath.isNotEmpty) {
+          return Directory(dirPath);
+        }
+      } on Object {
+        // Fallback to system temp.
+      }
+    }
+    return Directory(p.join(Directory.systemTemp.path, 'zerobound_updates'));
+  }
+
+  Future<void> _streamDownloadToFile(
+    String url,
+    File targetFile, {
+    required int expectedSize,
+  }) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final HttpClientRequest req =
+          await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 15));
+      req.headers.set('User-Agent', 'ZeroBound-Updater/$kAppVersion');
+      final HttpClientResponse resp = await req.close().timeout(const Duration(seconds: 30));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        throw StateError('HTTP ${resp.statusCode}');
+      }
+      final total = resp.contentLength > 0 ? resp.contentLength : expectedSize;
+      _totalBytes = total;
+      _downloadedBytes = 0;
+      _downloadProgress = 0.0;
+      _safeNotify();
+
+      final sink = targetFile.openWrite();
+      var received = 0;
+      var lastNotifyMs = 0;
+      try {
+        await for (final chunk in resp) {
+          sink.add(chunk);
+          received += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastNotifyMs >= 120) {
+            lastNotifyMs = nowMs;
+            _downloadedBytes = received;
+            if (total > 0) {
+              _downloadProgress = (received / total).clamp(0.0, 0.99);
+            }
+            _safeNotify();
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+      _downloadedBytes = received;
+      if (total > 0) {
+        _downloadProgress = (received / total).clamp(0.0, 1.0);
+      }
+      _safeNotify();
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  String _detectMacTargetAppPath() {
+    var cur = File(Platform.resolvedExecutable).parent;
+    for (var i = 0; i < 6; i++) {
+      if (cur.path.endsWith('.app')) {
+        // Avoid writing back into a read-only mounted DMG volume.
+        if (cur.path.startsWith('/Volumes/')) {
+          return '/Applications/ZeroBound.app';
+        }
+        return cur.path;
+      }
+      final parent = cur.parent;
+      if (parent.path == cur.path) break;
+      cur = parent;
+    }
+    return '/Applications/ZeroBound.app';
+  }
+
+  static String _shQuote(String s) => "'${s.replaceAll("'", "'\"'\"'")}'";
+
+  Future<void> _installMacOsDmg(
+    File dmgFile, {
+    Future<void> Function()? onBeforeExit,
+  }) async {
+    final targetApp = _detectMacTargetAppPath();
+    final scriptFile = File(p.join(Directory.systemTemp.path, 'zb_macos_upgrade_$pid.sh'));
+    final mountPoint = p.join(Directory.systemTemp.path, 'zb_dmg_mnt_$pid');
+
+    // Detached shell updater:
+    // 1. Waits for current ZeroBound process exit & stops zb-agent.
+    // 2. Mounts DMG, swaps .app atomically via ditto (with rollback on error).
+    // 3. Preserves macOS TCC permissions:
+    //    - If the new release DMG carries an official non-adhoc certificate signature, keep it
+    //      intact (constant Designated Requirement across versions for ALL users).
+    //    - If the new release DMG is ad-hoc signed, inspect the previous installed app's local
+    //      Keychain signing identity (or "ZeroBound Local Signer") and re-sign with it so
+    //      macOS Screen Recording & Accessibility permissions stay bound without re-granting.
+    final script = '''#!/bin/sh
+set -eu
+PARENT_PID=$pid
+DMG_PATH=${_shQuote(dmgFile.path)}
+TARGET_APP=${_shQuote(targetApp)}
+MNT_DIR=${_shQuote(mountPoint)}
+BACKUP_APP="\${TARGET_APP}.zb-prev"
+
+# Wait up to 15s for the UI process to exit cleanly
+i=0
+while [ \$i -lt 30 ]; do
+  if ! kill -0 "\$PARENT_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+  i=\$((i + 1))
+done
+pkill -x zb-agent 2>/dev/null || true
+
+# Record current app's non-adhoc Authority (if signed locally or with developer cert)
+OLD_AUTH=""
+if [ -d "\$TARGET_APP" ]; then
+  OLD_AUTH=\$(codesign -dvvv "\$TARGET_APP" 2>&1 | sed -n 's/^Authority=//p' | head -n 1 || true)
+fi
+
+mkdir -p "\$MNT_DIR"
+cleanup() {
+  hdiutil detach "\$MNT_DIR" -force >/dev/null 2>&1 || true
+  rmdir "\$MNT_DIR" >/dev/null 2>&1 || true
+  rm -f "\$DMG_PATH" "\$0" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+hdiutil attach "\$DMG_PATH" -nobrowse -readonly -mountpoint "\$MNT_DIR" >/dev/null
+SRC_APP="\$MNT_DIR/ZeroBound.app"
+if [ ! -d "\$SRC_APP" ]; then
+  SRC_APP=\$(find "\$MNT_DIR" -maxdepth 2 -name "*.app" -type d | head -n 1 || true)
+fi
+if [ -z "\$SRC_APP" ] || [ ! -d "\$SRC_APP" ]; then
+  exit 1
+fi
+
+NEW_IS_ADHOC=0
+if codesign -dv "\$SRC_APP" 2>&1 | grep -q 'Signature=adhoc'; then
+  NEW_IS_ADHOC=1
+fi
+
+rm -rf "\$BACKUP_APP"
+if [ -d "\$TARGET_APP" ]; then
+  mv "\$TARGET_APP" "\$BACKUP_APP"
+fi
+
+if ! ditto "\$SRC_APP" "\$TARGET_APP"; then
+  rm -rf "\$TARGET_APP"
+  if [ -d "\$BACKUP_APP" ]; then
+    mv "\$BACKUP_APP" "\$TARGET_APP"
+  fi
+  exit 1
+fi
+
+xattr -dr com.apple.quarantine "\$TARGET_APP" >/dev/null 2>&1 || true
+
+# Preserve local Keychain code-signing identity when installing an ad-hoc DMG so macOS TCC never resets
+if [ "\$NEW_IS_ADHOC" -eq 1 ]; then
+  SIGN_ID=""
+  if [ -n "\$OLD_AUTH" ] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"\$OLD_AUTH\""; then
+    SIGN_ID="\$OLD_AUTH"
+  elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"ZeroBound Local Signer"'; then
+    SIGN_ID="ZeroBound Local Signer"
+  fi
+  if [ -n "\$SIGN_ID" ]; then
+    if [ -f "\$TARGET_APP/Contents/Frameworks/libzb_ffi.dylib" ]; then
+      codesign --force --sign "\$SIGN_ID" "\$TARGET_APP/Contents/Frameworks/libzb_ffi.dylib" >/dev/null 2>&1 || true
+    fi
+    if [ -f "\$TARGET_APP/Contents/MacOS/zb-agent" ]; then
+      codesign --force --sign "\$SIGN_ID" "\$TARGET_APP/Contents/MacOS/zb-agent" >/dev/null 2>&1 || true
+    fi
+    codesign --force --deep --sign "\$SIGN_ID" "\$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+fi
+
+rm -rf "\$BACKUP_APP"
+open "\$TARGET_APP"
+''';
+
+    scriptFile.writeAsStringSync(script, flush: true);
+    await Process.run('chmod', <String>['+x', scriptFile.path]);
+    await Process.start(
+      '/bin/sh',
+      <String>[scriptFile.path],
+      mode: ProcessStartMode.detached,
+    );
+
+    if (onBeforeExit != null) {
+      await onBeforeExit();
+    }
+    exit(0);
+  }
+
+  static String _psQuote(String s) => "'${s.replaceAll("'", "''")}'";
+
+  Future<void> _installWindowsZip(
+    File zipFile, {
+    Future<void> Function()? onBeforeExit,
+  }) async {
+    final installDir = File(Platform.resolvedExecutable).parent.path;
+    final scriptFile = File(p.join(Directory.systemTemp.path, 'zb_win_upgrade_$pid.ps1'));
+    final stageDir = p.join(Directory.systemTemp.path, 'zb_win_stage_$pid');
+
+    final ps = '''
+\$ErrorActionPreference = "Stop"
+\$ParentPid = $pid
+\$ZipPath = ${_psQuote(zipFile.path)}
+\$InstallDir = ${_psQuote(installDir)}
+\$StageDir = ${_psQuote(stageDir)}
+
+for (\$i = 0; \$i -lt 30; \$i++) {
+  if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 500
+}
+Get-Process -Name "zb-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
+
+if (Test-Path \$StageDir) { Remove-Item -Recurse -Force \$StageDir }
+Expand-Archive -LiteralPath \$ZipPath -DestinationPath \$StageDir -Force
+
+\$exeHit = Get-ChildItem -Path \$StageDir -Filter "ZeroBound.exe" -Recurse | Select-Object -First 1
+if (-not \$exeHit) { throw "ZeroBound.exe not found in update archive" }
+\$sourceRoot = \$exeHit.Directory.FullName
+
+for (\$attempt = 0; \$attempt -lt 5; \$attempt++) {
+  try {
+    Copy-Item -Path (Join-Path \$sourceRoot "*") -Destination \$InstallDir -Recurse -Force
+    break
+  } catch {
+    if (\$attempt -eq 4) { throw }
+    Start-Sleep -Milliseconds 600
+  }
+}
+
+Start-Process -FilePath (Join-Path \$InstallDir "ZeroBound.exe") -WorkingDirectory \$InstallDir
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \$StageDir
+Remove-Item -Force -ErrorAction SilentlyContinue \$ZipPath
+Remove-Item -Force -ErrorAction SilentlyContinue \$MyInvocation.MyCommand.Path
+''';
+
+    scriptFile.writeAsStringSync(ps, flush: true);
+    await Process.start(
+      'powershell.exe',
+      <String>[
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        scriptFile.path,
+      ],
+      mode: ProcessStartMode.detached,
+    );
+
+    if (onBeforeExit != null) {
+      await onBeforeExit();
+    }
+    exit(0);
+  }
+
+  Future<void> _installAndroidApk(File apkFile) async {
+    final res = await _androidUpdaterChannel.invokeMethod<Map<Object?, Object?>>(
+      'installApk',
+      <String, Object>{'path': apkFile.path},
+    );
+    final needsPerm = (res?['needsPermission'] as bool?) ?? false;
+    if (needsPerm) {
+      _statusText = '请在系统设置中允许 ZeroBound 安装更新包，返回后再次点击立即升级';
+      _safeNotify();
+      return;
+    }
+    _statusText = '已拉起 Android 系统安装界面，请确认安装';
+    _safeNotify();
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}

@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,8 +14,8 @@ android {
         applicationId = "com.zerobound.client"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -26,11 +28,30 @@ android {
     }
 
     kotlinOptions {
-        jvmTarget = "17"
+        jvmTarget = JavaVersion.VERSION_17.toString()
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("ZB_ANDROID_KEYSTORE_PATH")
+        val ksPass = System.getenv("ZB_ANDROID_KEYSTORE_PASS")
+        val keyAliasEnv = System.getenv("ZB_ANDROID_KEY_ALIAS")
+        val keyPassEnv = System.getenv("ZB_ANDROID_KEY_PASS")
+        if (!ksPath.isNullOrBlank() && File(ksPath).exists() &&
+            !ksPass.isNullOrBlank() && !keyAliasEnv.isNullOrBlank() && !keyPassEnv.isNullOrBlank()
+        ) {
+            create("release") {
+                storeFile = File(ksPath)
+                storePassword = ksPass
+                keyAlias = keyAliasEnv
+                keyPassword = keyPassEnv
+            }
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

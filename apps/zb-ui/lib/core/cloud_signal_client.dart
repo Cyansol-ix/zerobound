@@ -16,6 +16,7 @@ import 'package:path/path.dart' as p;
 
 import 'ffi_bridge.dart';
 import 'p2p_ffi.dart';
+import 'viewer_prefs.dart';
 
 /// Built-in default ZeroBound cross-network signaling endpoint (zero R2, Workers + SQLite DO).
 const String kDefaultCloudSignalUrl = 'https://zb-signal.168211.xyz';
@@ -248,17 +249,7 @@ class CloudAccountStore {
   }
 
   static File _storeFile() {
-    final String baseDir;
-    if (Platform.isMacOS) {
-      final home = Platform.environment['HOME'] ?? '/tmp';
-      baseDir = p.join(home, 'Library', 'Application Support', 'ZeroBound');
-    } else if (Platform.isWindows) {
-      final appData = Platform.environment['APPDATA'] ?? p.dirname(Platform.resolvedExecutable);
-      baseDir = p.join(appData, 'ZeroBound');
-    } else {
-      final home = Platform.environment['HOME'] ?? '/tmp';
-      baseDir = p.join(home, '.config', 'zerobound');
-    }
+    final baseDir = ViewerPrefs.resolveAppDataDir() ?? '/tmp/zerobound';
     return File(p.join(baseDir, 'account.json'));
   }
 
@@ -415,6 +406,7 @@ class CloudSignalClient extends ChangeNotifier {
   final void Function(List<CloudAccountDevice> devices) onAccountDevicesUpdated;
 
   CloudAccountStore _account;
+  String _localDisplayName = Platform.localHostname;
   bool _connected = false;
   bool _connecting = false;
   String? _lastError;
@@ -446,12 +438,25 @@ class CloudSignalClient extends ChangeNotifier {
       !natType.contains('symmetric') && natType != 'unknown';
 
   CloudAccountStore get account => _account;
+  String get localDisplayName => _localDisplayName;
   bool get connected => _connected;
   bool get connecting => _connecting;
   String? get lastError => _lastError;
   String get stunCsv => _stunServers.join(',');
   List<CloudAccountDevice> get accountDevices => _accountDevices;
   P2pIdentity? get identity => _identity ??= P2pFfi.getIdentity();
+
+  void setLocalDisplayName(String name) {
+    final cleaned = name.trim();
+    if (cleaned.isNotEmpty) {
+      _localDisplayName = cleaned;
+    }
+  }
+
+  void reloadAccountFromDisk() {
+    _account = CloudAccountStore.loadSync();
+    notifyListeners();
+  }
 
   Future<void> startIfConfigured() async {
     if (Platform.environment['ZB_VIEWER_MODE'] == '1' || _disposed) return;
@@ -725,13 +730,14 @@ class CloudSignalClient extends ChangeNotifier {
   void _sendRegisterPayload(WebSocket ws) {
     final id = identity;
     final code = localCodeProvider();
+    final hostName = _localDisplayName.isNotEmpty ? _localDisplayName : Platform.localHostname;
     final effectiveCode = (code >= 100000000 && code <= 999999999)
         ? code
-        : (100000000 + (Platform.localHostname.hashCode.abs() % 900000000));
+        : (100000000 + (hostName.hashCode.abs() % 900000000));
     final osTag = Platform.isMacOS
         ? 'macOS'
         : (Platform.isWindows ? 'Windows' : (Platform.isAndroid ? 'Android' : 'Linux'));
-    final deviceId = id?.deviceId ?? 'dev-${Platform.localHostname}-$osTag';
+    final deviceId = id?.deviceId ?? 'dev-$hostName-$osTag';
     final lanIps = localLanIpsProvider();
 
     try {
@@ -739,7 +745,7 @@ class CloudSignalClient extends ChangeNotifier {
         'type': 'register',
         'deviceId': deviceId,
         'deviceCode9': effectiveCode,
-        'hostname': Platform.localHostname,
+        'hostname': hostName,
         'osTag': osTag,
         'ed25519PubHex': id?.ed25519PubHex ?? '',
         'x25519PubHex': id?.x25519PubHex ?? '',
@@ -805,7 +811,7 @@ class CloudSignalClient extends ChangeNotifier {
     if (rawList is! List<Object?>) return;
     final myDeviceId = identity?.deviceId ?? '';
     final myCode = localCodeProvider();
-    final myHostNorm = Platform.localHostname.trim().toLowerCase();
+    final myHostNorm = _localDisplayName.trim().toLowerCase();
     final myOsNorm = Platform.isMacOS
         ? 'macos'
         : (Platform.isWindows ? 'windows' : (Platform.isAndroid ? 'android' : 'linux'));

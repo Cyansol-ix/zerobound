@@ -3,10 +3,135 @@ import 'dart:io' show Directory, File, Platform, pid;
 
 import 'package:path/path.dart' as p;
 
+/// Lightweight record of a recently connected remote device for mobile/desktop quick reconnect.
+class RecentConnectionEntry {
+  const RecentConnectionEntry({
+    required this.targetKey,
+    required this.displayName,
+    required this.osTag,
+    required this.address,
+    this.port = 47990,
+    this.deviceCode9 = 0,
+    this.isCloudPeer = false,
+    this.cloudDeviceId,
+    required this.lastConnectedMs,
+  });
+
+  final String targetKey;
+  final String displayName;
+  final String osTag;
+  final String address;
+  final int port;
+  final int deviceCode9;
+  final bool isCloudPeer;
+  final String? cloudDeviceId;
+  final int lastConnectedMs;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'targetKey': targetKey,
+        'displayName': displayName,
+        'osTag': osTag,
+        'address': address,
+        'port': port,
+        'deviceCode9': deviceCode9,
+        'isCloudPeer': isCloudPeer,
+        'cloudDeviceId': cloudDeviceId,
+        'lastConnectedMs': lastConnectedMs,
+      };
+
+  static RecentConnectionEntry? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final key = (raw['targetKey'] as String?)?.trim() ?? '';
+    final name = (raw['displayName'] as String?)?.trim() ?? '';
+    if (key.isEmpty || name.isEmpty) return null;
+    return RecentConnectionEntry(
+      targetKey: key,
+      displayName: name,
+      osTag: (raw['osTag'] as String?) ?? 'Desktop',
+      address: (raw['address'] as String?) ?? '',
+      port: (raw['port'] as num?)?.toInt() ?? 47990,
+      deviceCode9: (raw['deviceCode9'] as num?)?.toInt() ?? 0,
+      isCloudPeer: (raw['isCloudPeer'] as bool?) ?? false,
+      cloudDeviceId: raw['cloudDeviceId'] as String?,
+      lastConnectedMs: (raw['lastConnectedMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 /// Persistent user display & viewer preferences saved locally across sessions and windows
 /// (macOS: `~/Library/Application Support/ZeroBound/viewer_prefs.json`,
-///  Windows: `%APPDATA%\ZeroBound\viewer_prefs.json`).
+///  Windows: `%APPDATA%\ZeroBound\viewer_prefs.json`,
+///  Android: `<app filesDir>/viewer_prefs.json`).
 class ViewerPrefs {
+  static String? _androidFilesDirOverride;
+
+  static void setAndroidFilesDir(String path) {
+    if (path.trim().isNotEmpty) {
+      _androidFilesDirOverride = path.trim();
+    }
+  }
+
+  static String? resolveAppDataDir() {
+    final env = Platform.environment;
+    if (Platform.isMacOS) {
+      final home = env['HOME'];
+      if (home != null && home.isNotEmpty) {
+        return p.join(home, 'Library', 'Application Support', 'ZeroBound');
+      }
+    } else if (Platform.isWindows) {
+      final appData = env['APPDATA'] ?? env['LOCALAPPDATA'];
+      if (appData != null && appData.isNotEmpty) {
+        return p.join(appData, 'ZeroBound');
+      }
+    } else if (Platform.isAndroid) {
+      if (_androidFilesDirOverride != null && _androidFilesDirOverride!.isNotEmpty) {
+        return _androidFilesDirOverride;
+      }
+      return '/data/user/0/com.zerobound.client/files';
+    } else {
+      final home = env['HOME'];
+      if (home != null && home.isNotEmpty) {
+        return p.join(home, '.config', 'zerobound');
+      }
+    }
+    return null;
+  }
+
+  static List<RecentConnectionEntry> loadRecentConnectionsSync() {
+    try {
+      final base = resolveAppDataDir();
+      if (base == null) return const <RecentConnectionEntry>[];
+      final file = File(p.join(base, 'recent_connections.json'));
+      if (!file.existsSync()) return const <RecentConnectionEntry>[];
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! List<Object?>) return const <RecentConnectionEntry>[];
+      return decoded
+          .map(RecentConnectionEntry.fromJson)
+          .whereType<RecentConnectionEntry>()
+          .take(12)
+          .toList();
+    } on Object {
+      return const <RecentConnectionEntry>[];
+    }
+  }
+
+  static void saveRecentConnectionsSync(List<RecentConnectionEntry> items) {
+    try {
+      final base = resolveAppDataDir();
+      if (base == null) return;
+      final dir = Directory(base);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      final file = File(p.join(base, 'recent_connections.json'));
+      final tmp = File('${file.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}');
+      tmp.writeAsStringSync(
+        jsonEncode(items.take(12).map((RecentConnectionEntry e) => e.toJson()).toList()),
+        flush: true,
+      );
+      tmp.renameSync(file.path);
+    } on Object {
+      // Non-fatal in read-only sandboxes.
+    }
+  }
   const ViewerPrefs({
     this.followHostResolution = true,
     this.width = 1920,
@@ -109,24 +234,7 @@ class ViewerPrefs {
 
   static File? _prefsFile() {
     try {
-      final env = Platform.environment;
-      String? baseDir;
-      if (Platform.isMacOS) {
-        final home = env['HOME'];
-        if (home != null && home.isNotEmpty) {
-          baseDir = p.join(home, 'Library', 'Application Support', 'ZeroBound');
-        }
-      } else if (Platform.isWindows) {
-        final appData = env['APPDATA'] ?? env['LOCALAPPDATA'];
-        if (appData != null && appData.isNotEmpty) {
-          baseDir = p.join(appData, 'ZeroBound');
-        }
-      } else {
-        final home = env['HOME'];
-        if (home != null && home.isNotEmpty) {
-          baseDir = p.join(home, '.config', 'zerobound');
-        }
-      }
+      final baseDir = resolveAppDataDir();
       if (baseDir == null || baseDir.isEmpty) return null;
       return File(p.join(baseDir, 'viewer_prefs.json'));
     } on Object {
@@ -142,7 +250,7 @@ class ViewerPrefs {
       if (decoded is Map<String, Object?>) {
         return fromJson(decoded);
       }
-      if (decoded is Map) {
+      if (decoded is Map<Object?, Object?>) {
         return fromJson(
           decoded.map<String, Object?>(
             (Object? k, Object? v) => MapEntry<String, Object?>(k.toString(), v),
