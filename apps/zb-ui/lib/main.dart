@@ -875,12 +875,22 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
                                   ),
                                 ),
                                 const Spacer(),
-                                UpgradeCircleButton(
-                                  updater: widget.updater,
-                                  onTap: _openUpdateModal,
-                                  size: 30,
+                                AnimatedBuilder(
+                                  animation: widget.updater,
+                                  builder: (BuildContext context, _) {
+                                    if (!widget.updater.hasUpdate) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 4),
+                                      child: UpgradeCircleButton(
+                                        updater: widget.updater,
+                                        onTap: _openUpdateModal,
+                                        size: 30,
+                                      ),
+                                    );
+                                  },
                                 ),
-                                const SizedBox(width: 4),
                                 IconButton(
                                   tooltip: '系统与画质设置',
                                   visualDensity: VisualDensity.compact,

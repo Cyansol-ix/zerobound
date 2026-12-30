@@ -216,7 +216,9 @@ class SessionController extends ChangeNotifier {
 
   void _loadPersistedPrefs() {
     final prefs = ViewerPrefs.loadSync();
-    _recentConnections = ViewerPrefs.loadRecentConnectionsSync();
+    _recentConnections = List<RecentConnectionEntry>.of(
+      ViewerPrefs.loadRecentConnectionsSync(),
+    );
     _followHostResolution = prefs.followHostResolution;
     _jpegQuality = prefs.quality;
     _fillViewport = prefs.fillViewport;
@@ -411,24 +413,30 @@ class SessionController extends ChangeNotifier {
     bool isCloudPeer = false,
     String? cloudDeviceId,
   }) {
-    final entry = RecentConnectionEntry(
-      targetKey: targetKey,
-      displayName: displayName,
-      osTag: osTag,
-      address: address,
-      port: port,
-      deviceCode9: deviceCode9,
-      isCloudPeer: isCloudPeer,
-      cloudDeviceId: cloudDeviceId,
-      lastConnectedMs: DateTime.now().millisecondsSinceEpoch,
-    );
-    _recentConnections.removeWhere((RecentConnectionEntry e) => e.targetKey == targetKey);
-    _recentConnections.insert(0, entry);
-    if (_recentConnections.length > 12) {
-      _recentConnections.removeRange(12, _recentConnections.length);
+    try {
+      final entry = RecentConnectionEntry(
+        targetKey: targetKey,
+        displayName: displayName,
+        osTag: osTag,
+        address: address,
+        port: port,
+        deviceCode9: deviceCode9,
+        isCloudPeer: isCloudPeer,
+        cloudDeviceId: cloudDeviceId,
+        lastConnectedMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      final updated = List<RecentConnectionEntry>.of(_recentConnections)
+        ..removeWhere((RecentConnectionEntry e) => e.targetKey == targetKey)
+        ..insert(0, entry);
+      if (updated.length > 12) {
+        updated.removeRange(12, updated.length);
+      }
+      _recentConnections = updated;
+      ViewerPrefs.saveRecentConnectionsSync(_recentConnections);
+      notifyListeners();
+    } on Object {
+      // Recording connection history must never block launching a remote session.
     }
-    ViewerPrefs.saveRecentConnectionsSync(_recentConnections);
-    notifyListeners();
   }
 
   Future<void> setAndroidOrientation(String mode) async {

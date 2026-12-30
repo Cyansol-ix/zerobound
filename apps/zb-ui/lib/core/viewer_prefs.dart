@@ -100,18 +100,18 @@ class ViewerPrefs {
   static List<RecentConnectionEntry> loadRecentConnectionsSync() {
     try {
       final base = resolveAppDataDir();
-      if (base == null) return const <RecentConnectionEntry>[];
+      if (base == null) return <RecentConnectionEntry>[];
       final file = File(p.join(base, 'recent_connections.json'));
-      if (!file.existsSync()) return const <RecentConnectionEntry>[];
+      if (!file.existsSync()) return <RecentConnectionEntry>[];
       final decoded = jsonDecode(file.readAsStringSync());
-      if (decoded is! List<Object?>) return const <RecentConnectionEntry>[];
+      if (decoded is! List<Object?>) return <RecentConnectionEntry>[];
       return decoded
           .map(RecentConnectionEntry.fromJson)
           .whereType<RecentConnectionEntry>()
           .take(12)
           .toList();
     } on Object {
-      return const <RecentConnectionEntry>[];
+      return <RecentConnectionEntry>[];
     }
   }
 

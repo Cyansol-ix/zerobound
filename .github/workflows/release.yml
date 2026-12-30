@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v0.1.0)"
+        description: "Release tag to create or update (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -73,21 +73,22 @@ jobs:
             TAG="${INPUT_TAG}"
           fi
           VERSION="${TAG#v}"
-          NOTES="$(cat <<EOF
-          ## ZeroBound V${VERSION}
+          NOTES="$(cat <<'EOF'
+          ## ZeroBound V__VERSION__
 
           ### 更新内容
-          - **全键盘 & 鼠标完整控制**：修复 Windows 中文输入法拦截字母键及 macOS 焦点吞键问题；修复 Windows/macOS 鼠标长按拖拽与 5 键组合按键状态。
-          - **在线升级体系（V0.1.0 起步）**：新增 PC 左下角与移动端内置在线检查与一键覆盖升级；支持 macOS 持久证书签名，升级不掉录屏与辅助功能权限。
-          - **全新 PC & 移动端 UI**：PC 账号管理与升级入口整合至左下角；新增 Android arm64-v8a 零拷贝硬解客户端与移动端三栏界面（我的设备 / 远程协助 / 我的）。
+          - **修复电脑端无法进入桌面 / 观看模式**：修复首次连接时因历史记录默认空列表为不可变 `const` 列表导致点击「进入桌面」与「观看」抛出 `UnsupportedError` 的问题。
+          - **修复 Android 端启动闪退**：补齐 `WAKE_LOCK` 权限、将 Wi-Fi 锁与 `Surface.setFrameRate` 延后至拉流时按需申请并增加异常兜底、修复深色模式启动主题。
+          - **升级入口按需展示**：PC 端左下角与移动端升级按钮仅在检测到新版本时显示，无新版本时保持界面简洁。
+          - **全键盘 & 鼠标 5 键拖拽控制**：修复 Win 中文输入法吞键与 Mac 焦点拦截，支持长按拖拽与完整键鼠状态。
 
           ### 安装包说明
-          - **Windows x64**：下载 \`ZeroBound-${VERSION}-Windows-x64.zip\` 解压运行 \`ZeroBound.exe\`
-          - **macOS Universal (Apple Silicon + Intel)**：下载 \`ZeroBound-${VERSION}-universal.dmg\` 拖入「应用程序」
-          - **Android (arm64-v8a, Android 10+)**：下载 \`ZeroBound-${VERSION}-arm64.apk\` 直接安装测试
+          - **Windows x64**：下载 `ZeroBound-__VERSION__-Windows-x64.zip` 解压运行 `ZeroBound.exe`
+          - **macOS Universal (Apple Silicon + Intel)**：下载 `ZeroBound-__VERSION__-universal.dmg` 拖入「应用程序」
+          - **Android (arm64-v8a, Android 10+)**：下载 `ZeroBound-__VERSION__-arm64.apk` 直接安装测试
           EOF
           )"
-          NOTES="$(printf '%s\n' "${NOTES}" | sed 's/^          //')"
+          NOTES="$(printf '%s\n' "${NOTES}" | sed "s/^          //; s/__VERSION__/${VERSION}/g")"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-final/* --clobber
