@@ -4882,7 +4882,8 @@ class AppDelegate: FlutterAppDelegate {
       if let appIcon = NSApp.applicationIconImage?.copy() as? NSImage {
         appIcon.size = NSSize(width: 18, height: 18)
         btn.image = appIcon
-      } else if let sym = NSImage(systemSymbolName: "display", accessibilityDescription: "ZeroBound") {
+      } else if #available(macOS 11.0, *),
+                let sym = NSImage(systemSymbolName: "display", accessibilityDescription: "ZeroBound") {
         sym.isTemplate = true
         btn.image = sym
       } else {

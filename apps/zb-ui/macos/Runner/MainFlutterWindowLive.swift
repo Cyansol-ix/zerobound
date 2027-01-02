@@ -124,12 +124,6 @@ private struct ZBWindowBoundsState: Codable {
     var fullScreen: Bool
 }
 
-/// C ABI layout matching `zb_ffi::imp::c_abi::ZbCKeyTransition`.
-private struct ZBCKeyTransition {
-    var hid: UInt8 = 0
-    var pressed: UInt8 = 0
-}
-
 /// Unified macOS -> Remote OS keyboard translator backed by Rust `crates/zb-input` via
 /// `libzb_ffi.dylib` (`zb_kbd_translator_*`), with a bit-identical Swift fallback when the
 /// dylib is absent in local Xcode development runs.
@@ -138,14 +132,14 @@ private final class ZBMacKeyboardTranslator {
     private typealias DestroyFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
     private typealias ConfigureFn = @convention(c) (UnsafeMutableRawPointer?, UInt8, UInt8) -> Int32
     private typealias ProcessKeyFn = @convention(c) (
-        UnsafeMutableRawPointer?, UInt16, UInt8, UInt8, UnsafeMutablePointer<ZBCKeyTransition>?, UInt32
+        UnsafeMutableRawPointer?, UInt16, UInt8, UInt8, UnsafeMutableRawPointer?, UInt32
     ) -> Int32
     private typealias ProcessFlagsFn = @convention(c) (
-        UnsafeMutableRawPointer?, UInt16, UInt64, UnsafeMutablePointer<ZBCKeyTransition>?, UInt32
+        UnsafeMutableRawPointer?, UInt16, UInt64, UnsafeMutableRawPointer?, UInt32
     ) -> Int32
     private typealias SyncCapsFn = @convention(c) (UnsafeMutableRawPointer?, UInt8) -> Int32
     private typealias ReleaseAllFn = @convention(c) (
-        UnsafeMutableRawPointer?, UnsafeMutablePointer<ZBCKeyTransition>?, UInt32
+        UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt32
     ) -> Int32
 
     private static let ffiLib: UnsafeMutableRawPointer? = {
@@ -230,12 +224,14 @@ private final class ZBMacKeyboardTranslator {
 
     func processMacKey(keyCode: UInt16, pressed: Bool, isRepeat: Bool) -> [(UInt8, Bool)] {
         if let h = rustHandle, let fn = processKeyFn {
-            var buf = Array(repeating: ZBCKeyTransition(), count: 12)
-            let n = buf.withUnsafeMutableBufferPointer { ptr in
-                fn(h, keyCode, pressed ? 1 : 0, isRepeat ? 1 : 0, ptr.baseAddress, UInt32(ptr.count))
+            let cap = 12
+            var raw = [UInt8](repeating: 0, count: cap * 2)
+            let n = raw.withUnsafeMutableBytes { ptr in
+                fn(h, keyCode, pressed ? 1 : 0, isRepeat ? 1 : 0, ptr.baseAddress, UInt32(cap))
             }
             if n > 0 {
-                return buf.prefix(Int(n)).map { ($0.hid, $0.pressed != 0) }
+                let count = min(Int(n), cap)
+                return (0..<count).map { (raw[$0 * 2], raw[$0 * 2 + 1] != 0) }
             }
             return []
         }
@@ -244,12 +240,14 @@ private final class ZBMacKeyboardTranslator {
 
     func processMacFlags(keyCode: UInt16, modifierFlags: UInt64) -> [(UInt8, Bool)] {
         if let h = rustHandle, let fn = processFlagsFn {
-            var buf = Array(repeating: ZBCKeyTransition(), count: 16)
-            let n = buf.withUnsafeMutableBufferPointer { ptr in
-                fn(h, keyCode, modifierFlags, ptr.baseAddress, UInt32(ptr.count))
+            let cap = 16
+            var raw = [UInt8](repeating: 0, count: cap * 2)
+            let n = raw.withUnsafeMutableBytes { ptr in
+                fn(h, keyCode, modifierFlags, ptr.baseAddress, UInt32(cap))
             }
             if n > 0 {
-                return buf.prefix(Int(n)).map { ($0.hid, $0.pressed != 0) }
+                let count = min(Int(n), cap)
+                return (0..<count).map { (raw[$0 * 2], raw[$0 * 2 + 1] != 0) }
             }
             return []
         }
@@ -258,12 +256,14 @@ private final class ZBMacKeyboardTranslator {
 
     func releaseAllHeld() -> [(UInt8, Bool)] {
         if let h = rustHandle, let fn = releaseAllFn {
-            var buf = Array(repeating: ZBCKeyTransition(), count: 48)
-            let n = buf.withUnsafeMutableBufferPointer { ptr in
-                fn(h, ptr.baseAddress, UInt32(ptr.count))
+            let cap = 48
+            var raw = [UInt8](repeating: 0, count: cap * 2)
+            let n = raw.withUnsafeMutableBytes { ptr in
+                fn(h, ptr.baseAddress, UInt32(cap))
             }
             if n > 0 {
-                return buf.prefix(Int(n)).map { ($0.hid, $0.pressed != 0) }
+                let count = min(Int(n), cap)
+                return (0..<count).map { (raw[$0 * 2], raw[$0 * 2 + 1] != 0) }
             }
             return []
         }

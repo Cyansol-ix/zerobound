@@ -672,7 +672,7 @@ mod win_scm {
                             None => true,
                         };
                         if need_respawn {
-                            child = None;
+                            drop(child.take());
                             child = spawn_system_agent_in_console_session(cur_sid);
                         }
                     }
