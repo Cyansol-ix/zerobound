@@ -62,6 +62,26 @@ final class ZBMetalVideoView: NSView {
         updateDrawableGeometry()
     }
 
+    /// Dynamically tunes `CAMetalLayer.displaySyncEnabled` for ProMotion (120Hz) and external
+    /// 144Hz/240Hz VRR panels: aligns with VSync when panel refresh >= targetFps, and unlocks
+    /// immediate presentation when low-latency VRR is enabled above the panel's ProMotion cap.
+    func configureHighRefresh(targetFps: Int, vrrLowLatency: Bool) {
+        let clampedFps = max(15, min(240, targetFps))
+        var panelMaxHz = 120
+        if #available(macOS 12.0, *) {
+            if let screenHz = window?.screen?.maximumFramesPerSecond, screenHz > 0 {
+                panelMaxHz = screenHz
+            } else if let mainHz = NSScreen.main?.maximumFramesPerSecond, mainHz > 0 {
+                panelMaxHz = mainHz
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.presentsWithTransaction = false
+        metalLayer.displaySyncEnabled = !(vrrLowLatency && clampedFps > panelMaxHz)
+        CATransaction.commit()
+    }
+
     /// Synchronizes `CAMetalLayer.drawableSize` with backing pixel dimensions for crisp HiDPI rendering.
     func updateDrawableGeometry() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0

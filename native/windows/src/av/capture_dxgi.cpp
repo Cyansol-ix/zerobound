@@ -390,6 +390,8 @@ struct ZbWinCaptureContext {
     uint32_t next_slot = 0;
     uint32_t dda_failures = 0;
     uint32_t consecutive_tdr_rebuilds = 0;
+    uint64_t total_accumulated_os_drops = 0;
+    uint64_t last_present_qpc = 0;
     bool raw_frame_locked = false;
     bool secure_desktop_gdi_active = false;
     uint64_t last_dda_recovery_probe_us = 0;
@@ -877,7 +879,13 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
 
         DXGI_OUTDUPL_FRAME_INFO frame_info{};
         ZbComPtr<IDXGIResource> desktop_res;
-        HRESULT hr = ctx->duplication->AcquireNextFrame(timeout_ms, &frame_info, desktop_res.Put());
+        // For ultra-high-refresh streaming (200-240 Hz), clamp active polling wait to <= 3 ms
+        // (preserving >= 50 ms power-saving timeouts requested during Idle0Fps).
+        uint32_t effective_timeout_ms = timeout_ms;
+        if (ctx->target_fps >= 200u && effective_timeout_ms > 3u && effective_timeout_ms < 50u) {
+            effective_timeout_ms = 3u;
+        }
+        HRESULT hr = ctx->duplication->AcquireNextFrame(effective_timeout_ms, &frame_info, desktop_res.Put());
         if (FAILED(hr)) {
             if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
                 hr == DXGI_ERROR_DEVICE_HUNG || ctx->IsDeviceLost()) {
@@ -915,6 +923,10 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
             ctx->raw_frame_locked = false;
             return ZB_WIN_ERR_TIMEOUT;
         }
+        if (frame_info.AccumulatedFrames > 1u) {
+            ctx->total_accumulated_os_drops += static_cast<uint64_t>(frame_info.AccumulatedFrames - 1u);
+        }
+        ctx->last_present_qpc = static_cast<uint64_t>(frame_info.LastPresentTime.QuadPart);
 
         bool dirty_overflow = false;
         if (frame_info.TotalMetadataBufferSize > 0) {

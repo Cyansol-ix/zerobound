@@ -1,7 +1,7 @@
 # TASK_GRAPH.md — ZeroBound（零界远程）任务依赖图、历史归档与 V0.1.4 修复波次
 
 > **状态图例**：`PENDING`（待执行）| `IN_PROGRESS`（执行中）| `IN_REVIEW`（审查中）| `DONE`（验收通过）| `BLOCKED`（失败/卡点暂停）  
-> **当前全局阶段**：**Milestone 0~4 历史开发基线已归档（已发布 `V0.1.3`）；当前进入 `V0.1.4` 实机回归、体验修复与核心特性补齐阶段**。  
+> **当前全局阶段**：**Milestone 0~4 历史开发基线与 `V0.1.4` 全部 4 个修复/特性波次（`V014-B1` ~ `V014-B4`）均已验收完成，发布 `V0.1.4` 版本**。  
 > **工作模式说明**：日常 `V0.1.x` Bugfix 与小版本维护遵循 [AGENTS.md](https://www.google.com/search?q=.%2FAGENTS.md) 第 5 节的“日常 Bugfix 模式”，按小批次推进，无需重跑历史 M0~M4 里程碑任务。
 
 ## 1. 当前活跃：`V0.1.4` 实机回归与特性补齐波次（Post-M4 Maintenance）
@@ -9,7 +9,7 @@
 > **背景说明**：历史 M1~M4 阶段中，部分跨平台原生任务（如 `M1-T5`、`M1-T6`、`M2-T6`）在无头环境下仅完成了文件存在性或单端语法检查，且 `4K@144Hz / 1080p@240Hz` 与被控端防窥模式尚未完成实机落地。以下 4 个小批次聚焦 `V0.1.3` 实机测试暴露的真实问题与核心特性补齐，**每批独立修改、过三端编译/CI 门禁并真机验收**。
 
 ### Batch 1（`V014-B1`）— Linux CI 修复与核心跨端体验 Bug（最高优先级）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **涉及模块**：`crates/zb-capture`, `crates/zb-codec`, `crates/zb-net`, `crates/zb-input`, `crates/zb-audio`, `native/windows`, `native/macos`
 - **修复清单**：
   1. **Linux CI 零警告修复**：清理 `crates/zb-capture/src/contract.rs:2` 的 `unused import: std::ffi::c_void`（经用户批准后按规程同步重算 `.contract-lock.sha256`），并排查全工作区跨平台 `#[cfg(...)]` 导入警告。
@@ -20,7 +20,7 @@
 - **验收标准**：Linux CI `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` + DHAT 零分配全绿；实机验证 Mac→Win 快捷键、120Hz 无规律卡顿、Win UAC 弹窗可见、麦克风双向可用。
 
 ### Batch 2（`V014-B2`）— Android 移动端专项修复与体验升级
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **涉及模块**：`native/android`, `apps/zb-ui`（含 Android Platform Channel / Kotlin 桥接）
 - **修复清单**：
   1. **Android 端控屏黑屏修复**：核查 `AMediaCodec` 硬解初始化、首帧 IDR 请求、前后台与 `SurfaceView` 生命周期重建逻辑。
@@ -31,7 +31,7 @@
 - **验收标准**：`flutter analyze` + Android `arm64-v8a` APK 真机编译安装通过；实机验证无黑屏、中文输入正常、底栏无双色块、设置项与 HUD 自定义正常。
 
 ### Batch 3（`V014-B3`）— 桌面端 UI 与交互细节优化
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **涉及模块**：`apps/zb-ui`, `crates/zb-net`（设备平台元数据）
 - **修复清单**：
   1. **设备平台图标映射 Bug**：修复 Android 设备（如 `Xiaomi 23116PN5BC`）错误显示 Windows 图标的问题。
@@ -41,7 +41,7 @@
 - **验收标准**：`flutter analyze` 通过；macOS 与 Windows 桌面客户端实机视觉核验无截断、无状态不同步。
 
 ### Batch 4（`V014-B4`）— 极限高刷实机落地与被控端防窥模式
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **涉及模块**：`crates/zb-capture`, `crates/zb-codec`, `crates/zb-daemon`, `drivers/windows-idd`, `native/windows`, `native/macos`, `apps/zb-ui`
 - **开发清单**：
   1. **极限高刷实机实现（`4K@144Hz` / `1080p@240Hz`）**：在 `V014-B1` 解决 120Hz 规律卡顿基础上，打通高分辨/超高帧率采集步调、硬编多 Slice 吞吐、微秒级 UDP Pacing 及控制端 VRR / ProMotion / `ALLOW_TEARING` 渲染提交，实机达标。
@@ -110,6 +110,7 @@ flowchart TD
     V014B1 --> V014B2["V014-B2: Android黑屏/IME/底栏/HUD"]
     V014B2 --> V014B3["V014-B3: 桌面端UI与交互细节优化"]
     V014B3 --> V014B4["V014-B4: 4K144/1080p240 & 被控端防窥模式"]
+    V014B4 --> V014["V0.1.4 发布（已完成）"]
 ```
 
 ## 4. 历史波次归档总览（M0 ~ M4，均已 `DONE`）

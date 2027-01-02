@@ -33,8 +33,8 @@ pub const GCC_HIGH_RTT_LTR_THRESHOLD_US: u64 = 25_000;
 pub const GCC_DECODE_FPS_HYSTERESIS_MS: u64 = 5_000;
 /// Default minimum encoder video bitrate floor (`1.0 Mbps`).
 pub const GCC_DEFAULT_MIN_BITRATE_BPS: u64 = 1_000_000;
-/// Default maximum encoder video bitrate ceiling (`120.0 Mbps`).
-pub const GCC_DEFAULT_MAX_BITRATE_BPS: u64 = 120_000_000;
+/// Default maximum encoder video bitrate ceiling (`150.0 Mbps`, providing wire headroom for `4K@144 @ 120 Mbps + FEC`).
+pub const GCC_DEFAULT_MAX_BITRATE_BPS: u64 = 150_000_000;
 /// Maximum FEC parity ratio permitted while actively congested (`15%`) to avoid self-amplification.
 pub const GCC_CONGESTED_MAX_FEC_RATIO: f64 = 0.15;
 
@@ -582,7 +582,9 @@ impl GccLiteController {
             return self.active_fps_cap;
         }
         let current = self.active_fps_cap.unwrap_or(self.base_fps_cap);
-        let next = if current > 90 {
+        let next = if current > 144 {
+            144
+        } else if current > 90 {
             90
         } else if current > 60 {
             60

@@ -53,7 +53,8 @@ class AndroidLiveClient(
     private val onMetrics: (fps: Double, bitrateKbps: Int, rttMs: Double, remoteW: Int, remoteH: Int) -> Unit,
     private val onAudioStatus: (Map<String, Any>) -> Unit,
     private val onDisconnected: (String?) -> Unit,
-    private val onIdrRequested: (String) -> Unit = {}
+    private val onIdrRequested: (String) -> Unit = {},
+    private val onPrivacyStatus: (mode: Int, style: Int, reason: Int) -> Unit = { _, _, _ -> }
 ) {
     companion object {
         private const val TAG = "ZB-AndroidLive"
@@ -235,6 +236,24 @@ class AndroidLiveClient(
             return
         }
         txQueue.offer(pkt)
+    }
+
+    /** Sends a lightweight 10-byte `0x05` keepalive frame to feed Host's 5s privacy watchdog. */
+    fun sendPing() {
+        if (!running.get()) return
+        val pkt = ByteArray(10)
+        pkt[0] = 0x05
+        txQueue.offer(pkt)
+    }
+
+    /** Sends `FRAME_TYPE_PRIVACY_CONFIG (0x09)` payload (style, UTF-8 caption, optional image). */
+    fun sendPrivacyConfig(payload: ByteArray) {
+        if (!running.get() || payload.isEmpty() || payload.size > (2 * 1024 * 1024 + 512)) return
+        val frame = ByteArray(10 + payload.size)
+        frame[0] = 0x09
+        ByteBuffer.wrap(frame, 0, 10).order(ByteOrder.LITTLE_ENDIAN).putInt(6, payload.size)
+        System.arraycopy(payload, 0, frame, 10, payload.size)
+        txQueue.offer(frame)
     }
 
     /**
@@ -550,6 +569,17 @@ class AndroidLiveClient(
                             val payload = ByteArray(frameLen)
                             din.readFully(payload)
                             handleAudioDownPayload(payload)
+                        }
+                        0x0A -> {
+                            val payload = ByteArray(frameLen)
+                            din.readFully(payload)
+                            if (payload.size >= 4) {
+                                onPrivacyStatus(
+                                    payload[0].toInt() and 0xFF,
+                                    payload[1].toInt() and 0xFF,
+                                    payload[3].toInt() and 0xFF
+                                )
+                            }
                         }
                         else -> {
                             // Safely skip clipboard/control/file frames without breaking framing.

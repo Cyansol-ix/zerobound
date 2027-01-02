@@ -1430,6 +1430,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastFocusedEpoch: UInt64 = 0
     private var lastKeyTarget: (pid: pid_t, wid: CGWindowID)? = nil
 
+    // V014-B4: Host Privacy Mode (DisplayOff / Screensaver) + 5000ms hard watchdog + SCK exclusion.
+    private let privacyManager = MacLivePrivacyManager()
+    private var privacyRevision: UInt16 = 0
+
     init(clientFd: Int32, onClosed: @escaping (MacLiveSession) -> Void) {
         self.fd = clientFd
         self.onClosed = onClosed
@@ -1520,11 +1524,24 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         startScreenCaptureStream()
         startClipboardMonitor()
 
-        // 4. Read 10B real-time input, dynamic config, 0x04 drag-drop files & 0x06 clipboard packets
+        // 4. Read 10B real-time input, dynamic config, 0x04 drag-drop files, 0x06 clipboard & 0x09 privacy config
         var pkt = [UInt8](repeating: 0, count: 10)
         var filePayloadBuf = [UInt8]()
         while !isSessionClosed() && readExact(&pkt, count: 10) {
-            if pkt[0] == 0x05 { continue } // Ping
+            if pkt[0] == 0x05 {
+                privacyManager.heartbeat()
+                continue
+            } // Ping + privacy watchdog keepalive
+            if pkt[0] == 0x09 {
+                let cfgLen = Int(UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt32.self) }))
+                if cfgLen <= 0 || cfgLen > (2 * 1024 * 1024 + 512) {
+                    break
+                }
+                var cfgBuf = [UInt8](repeating: 0, count: cfgLen)
+                guard readExact(&cfgBuf, count: cfgLen) else { break }
+                handleIncomingPrivacyConfig(Data(cfgBuf))
+                continue
+            }
             if pkt[0] == 0x08 {
                 let codecCh = pkt[1]
                 let audioLen = Int(UInt32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt32.self) }))
@@ -1581,6 +1598,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 continue
             }
             guard pkt[0] == 0x03 else { break }
+            privacyManager.heartbeat()
             let kind = pkt[1]
             let a = Int32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: Int32.self) })
             let b = Int32(littleEndian: pkt.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: Int32.self) })
@@ -1594,7 +1612,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     if nw != targetMaxWidth { targetMaxWidth = nw; changed = true }
                 }
                 if b >= 15 {
-                    let nf = min(max(Int(b), 15), 144)
+                    let nf = min(max(Int(b), 15), 240)
                     if nf != targetFps { targetFps = nf; changed = true }
                 }
                 streamLock.unlock()
@@ -1620,10 +1638,18 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     var changed = false
                     streamLock.lock()
                     if nw != targetMaxWidth { targetMaxWidth = nw; changed = true }
-                    if nf >= 15 && nf <= 144 && nf != targetFps { targetFps = nf; changed = true }
+                    if nf >= 15 && nf <= 240 && nf != targetFps { targetFps = nf; changed = true }
                     streamLock.unlock()
                     if changed { applyStreamConfiguration() }
                 }
+            } else if kind == 13 {
+                // SET_PRIVACY_MODE: a = mode | (style << 8) | (flags << 16)
+                let packed = UInt32(bitPattern: a)
+                let mode = UInt8(packed & 0xFF)
+                let style = UInt8((packed >> 8) & 0xFF)
+                let flags = UInt8((packed >> 16) & 0xFF)
+                let blockLocal = (flags & 0x01) != 0
+                handleSetPrivacyMode(mode: mode, style: style, blockLocalInput: blockLocal)
             } else if kind == 9 {
                 // SET_AUDIO_CONFIG: a = remoteAudioEnabled (0|1), b = micEnabled (0|1)
                 // Offload CoreAudio route probe & AVAudioEngine start off inputQueue so remote
@@ -1713,11 +1739,34 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func targetBitrateBps() -> Int {
-        // High-clarity LAN bitrates sized for 2K/4K @ 100-120fps High Profile text sharpness.
-        if qualityPct >= 90 { return 55_000_000 }
-        if qualityPct >= 80 { return 38_000_000 }
-        if qualityPct >= 65 { return 24_000_000 }
-        return 14_000_000
+        // High-clarity LAN bitrates scaled for 4K@144Hz (up to 115 Mbps) and 1080p@240Hz (up to 65 Mbps).
+        streamLock.lock()
+        let curW = targetMaxWidth
+        let curFps = targetFps
+        streamLock.unlock()
+        let base: Int
+        if curW >= 3840 && curFps >= 120 {
+            base = 105_000_000
+        } else if curW >= 3840 {
+            base = 65_000_000
+        } else if curFps >= 200 {
+            base = 60_000_000
+        } else if curFps >= 120 {
+            base = 48_000_000
+        } else {
+            base = 34_000_000
+        }
+        let scalePct: Int
+        if qualityPct >= 90 {
+            scalePct = 110
+        } else if qualityPct >= 80 {
+            scalePct = 90
+        } else if qualityPct >= 65 {
+            scalePct = 65
+        } else {
+            scalePct = 42
+        }
+        return min(max((base * scalePct) / 100, 8_000_000), 120_000_000)
     }
 
     private func targetVtQuality() -> Double {
@@ -1741,7 +1790,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if #available(macOS 14.0, *) {
             cfg.captureResolution = .best
         }
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(fps, 144))))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(fps, 240))))
         cfg.queueDepth = 6
         cfg.showsCursor = true
         if #available(macOS 13.0, *) {
@@ -4020,6 +4069,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.unlock()
 
         stopClipboardMonitor()
+        privacyManager.disable(reasonCode: 6, notify: false)
         releaseHeldInputs()
         cleanupActiveFileTransfer()
         audioLock.lock()
@@ -4059,12 +4109,667 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         onClosed(self)
     }
 
+    private func sendPrivacyStatusFrame(mode: UInt8, style: UInt8, restoreCode: UInt8) {
+        privacyRevision &+= 1
+        var payload = Data(count: 8)
+        payload[0] = mode
+        payload[1] = style
+        payload[2] = 0x08 // PRIVACY_FLAG_HOST_STATUS_REPORT
+        payload[3] = restoreCode
+        payload[4] = UInt8(5000 & 0xFF)
+        payload[5] = UInt8((5000 >> 8) & 0xFF)
+        payload[6] = UInt8(privacyRevision & 0xFF)
+        payload[7] = UInt8((privacyRevision >> 8) & 0xFF)
+        enqueueControlFrame(frameType: 0x0A, payload: payload)
+    }
+
+    private func handleSetPrivacyMode(mode: UInt8, style: UInt8, blockLocalInput: Bool) {
+        if mode == 0 {
+            privacyManager.disable(reasonCode: 1, notify: false)
+            refreshScreenCapturePrivacyExclusion()
+            sendPrivacyStatusFrame(mode: 0, style: style, restoreCode: 1)
+            return
+        }
+        privacyManager.apply(
+            mode: mode,
+            style: style,
+            blockLocalInput: blockLocalInput,
+            onAutoRestored: { [weak self] reasonCode in
+                guard let self = self, !self.isSessionClosed() else { return }
+                self.refreshScreenCapturePrivacyExclusion()
+                self.sendPrivacyStatusFrame(mode: 0, style: style, restoreCode: reasonCode)
+            }
+        ) { [weak self] activeMode in
+            guard let self = self, !self.isSessionClosed() else { return }
+            self.refreshScreenCapturePrivacyExclusion()
+            self.sendPrivacyStatusFrame(mode: activeMode, style: style, restoreCode: 0)
+        }
+    }
+
+    private func handleIncomingPrivacyConfig(_ data: Data) {
+        guard data.count >= 4 else { return }
+        let style = data[0]
+        let flags = data[1]
+        let blockLocal = (flags & 0x01) != 0
+        let captionLen = Int(UInt16(data[2]) | (UInt16(data[3]) << 8))
+        guard captionLen <= 128, 4 + captionLen <= data.count else { return }
+        let captionData = data.subdata(in: 4..<(4 + captionLen))
+        let caption = String(data: captionData, encoding: .utf8) ?? ""
+        let imgStart = 4 + captionLen
+        var stagedPath: String? = nil
+        if imgStart < data.count {
+            let imgData = data.subdata(in: imgStart..<data.count)
+            if let ext = Self.detectSafeImageExtension(imgData) {
+                let dstUrl = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("zb_privacy_screensaver.\(ext)")
+                let tmpUrl = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("zb_privacy_screensaver.\(ext).tmp")
+                do {
+                    try imgData.write(to: tmpUrl, options: .atomic)
+                    if FileManager.default.fileExists(atPath: dstUrl.path) {
+                        try? FileManager.default.removeItem(at: dstUrl)
+                    }
+                    try FileManager.default.moveItem(at: tmpUrl, to: dstUrl)
+                    stagedPath = dstUrl.path
+                } catch {
+                    try? FileManager.default.removeItem(at: tmpUrl)
+                }
+            }
+        }
+        privacyManager.updateVisualConfig(
+            style: style,
+            blockLocalInput: blockLocal,
+            caption: caption,
+            imagePath: stagedPath
+        ) { [weak self] in
+            self?.refreshScreenCapturePrivacyExclusion()
+        }
+    }
+
+    private static func detectSafeImageExtension(_ data: Data) -> String? {
+        guard data.count >= 12, data.count <= 2 * 1024 * 1024 else { return nil }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 {
+            return "png"
+        }
+        if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+            return "jpg"
+        }
+        if b[0] == 0x42 && b[1] == 0x4D {
+            return "bmp"
+        }
+        if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+           b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 {
+            return "webp"
+        }
+        return nil
+    }
+
+    /// Dynamically updates `SCStream` content filter so every ZeroBound privacy curtain NSWindow
+    /// is explicitly excluded from ScreenCaptureKit capture (preventing macOS 13-15 black overlays).
+    private func refreshScreenCapturePrivacyExclusion() {
+        streamLock.lock()
+        guard !closed, let sc = stream, let display = activeDisplay else {
+            streamLock.unlock()
+            return
+        }
+        streamLock.unlock()
+
+        let excludedIds = privacyManager.currentWindowNumbers()
+        if excludedIds.isEmpty {
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            sc.updateContentFilter(filter) { _ in }
+            return
+        }
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, _ in
+            guard let self = self, !self.isSessionClosed(), let content = content else { return }
+            let excludedWindows = content.windows.filter { excludedIds.contains($0.windowID) }
+            let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            sc.updateContentFilter(filter) { _ in }
+        }
+    }
+
     deinit {
+        privacyManager.disable(reasonCode: 6, notify: false)
         if hidConnect != 0 {
             IOServiceClose(hidConnect)
         }
         if fd >= 0 {
             Darwin.close(fd)
+        }
+    }
+}
+
+/// Self-contained macOS Host Privacy Mode & 5000ms Hard Watchdog manager for `MacLiveSession`.
+/// - Mode 1 (`DisplayOff`): dims physical brightness via DisplayServices + black curtain NSWindow.
+/// - Mode 2 (`Screensaver`): preserves brightness + renders preset theme or custom NSImage curtain.
+/// - Guarantees `<= 500ms` physical restoration on 5s heartbeat timeout, screen lock, `Ctrl+Opt+P`,
+///   `Cmd+Opt+Ctrl+Esc`, or session disconnect.
+private final class MacLivePrivacyManager {
+    private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private final class TapCallbackBox {
+        weak var manager: MacLivePrivacyManager?
+        init(_ manager: MacLivePrivacyManager) {
+            self.manager = manager
+        }
+    }
+
+    private let stateLock = NSLock()
+    private let watchdogQueue = DispatchQueue(label: "com.zerobound.mac.privacy.watchdog", qos: .userInteractive)
+    private var watchdogTimer: DispatchSourceTimer?
+    private var sessionGen: UInt64 = 0
+    private var activeMode: UInt8 = 0
+    private var activeStyle: UInt8 = 0
+    private var blockLocalInput: Bool = true
+    private var customCaption: String = ""
+    private var customImagePath: String? = nil
+    private var lastHeartbeatNs: UInt64 = 0
+    private var curtainWindows: [NSWindow] = []
+    private var windowIds: Set<CGWindowID> = []
+    private var savedBrightness: [(CGDirectDisplayID, Float)] = []
+    private var displayServicesHandle: UnsafeMutableRawPointer? = nil
+    private var lockObserver: NSObjectProtocol? = nil
+    private var resignObserver: NSObjectProtocol? = nil
+    private var eventTap: CFMachPort? = nil
+    private var tapSource: CFRunLoopSource? = nil
+    private var tapRunLoop: CFRunLoop? = nil
+    private var tapThread: Thread? = nil
+    private var tapExitSem: DispatchSemaphore? = nil
+    private var onAutoRestoredCallback: ((UInt8) -> Void)? = nil
+    private let selfPid: Int64 = Int64(getpid())
+
+    func heartbeat() {
+        stateLock.lock()
+        lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
+        stateLock.unlock()
+    }
+
+    func currentWindowNumbers() -> Set<CGWindowID> {
+        stateLock.lock()
+        let ids = windowIds
+        stateLock.unlock()
+        return ids
+    }
+
+    func updateVisualConfig(
+        style: UInt8,
+        blockLocalInput: Bool,
+        caption: String,
+        imagePath: String?,
+        onUpdated: @escaping () -> Void
+    ) {
+        stateLock.lock()
+        self.activeStyle = style
+        self.blockLocalInput = blockLocalInput
+        self.customCaption = caption
+        if let p = imagePath {
+            self.customImagePath = p
+        }
+        let mode = self.activeMode
+        if mode == 2 {
+            self.sessionGen &+= 1
+        }
+        let gen = self.sessionGen
+        stateLock.unlock()
+
+        if mode == 2 {
+            rebuildCurtainWindows(mode: 2, expectedGen: gen) {
+                onUpdated()
+            }
+        }
+    }
+
+    func apply(
+        mode: UInt8,
+        style: UInt8,
+        blockLocalInput: Bool,
+        onAutoRestored: @escaping (UInt8) -> Void,
+        completion: @escaping (UInt8) -> Void
+    ) {
+        guard mode == 1 || mode == 2 else {
+            disable(reasonCode: 1, notify: false)
+            completion(0)
+            return
+        }
+        stateLock.lock()
+        let prevMode = activeMode
+        sessionGen &+= 1
+        let gen = sessionGen
+        activeMode = mode
+        activeStyle = style
+        self.blockLocalInput = blockLocalInput
+        lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
+        onAutoRestoredCallback = onAutoRestored
+        stateLock.unlock()
+
+        if prevMode == 1 && mode == 2 {
+            restorePhysicalBrightness()
+        } else if mode == 1 && prevMode != 1 {
+            dimPhysicalBrightness()
+        }
+        installSystemObservers()
+        startEventTapIfNeeded()
+        armWatchdog()
+        rebuildCurtainWindows(mode: mode, expectedGen: gen) {
+            completion(mode)
+        }
+    }
+
+    func disable(reasonCode: UInt8, notify: Bool) {
+        stateLock.lock()
+        let wasActive = activeMode != 0
+        sessionGen &+= 1
+        activeMode = 0
+        let cb = notify ? onAutoRestoredCallback : nil
+        onAutoRestoredCallback = nil
+        let timer = watchdogTimer
+        watchdogTimer = nil
+        stateLock.unlock()
+
+        timer?.cancel()
+        stopEventTap()
+        removeSystemObservers()
+        restorePhysicalBrightness()
+        destroyCurtainWindows()
+
+        if wasActive, let cb = cb {
+            cb(reasonCode)
+        }
+    }
+
+    private func armWatchdog() {
+        stateLock.lock()
+        watchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let active = self.activeMode != 0
+            let lastNs = self.lastHeartbeatNs
+            self.stateLock.unlock()
+            guard active else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= lastNs && (nowNs - lastNs) >= 5_000_000_000 {
+                self.disable(reasonCode: 2, notify: true)
+            }
+        }
+        watchdogTimer = timer
+        stateLock.unlock()
+        timer.resume()
+    }
+
+    private func rebuildCurtainWindows(mode: UInt8, expectedGen: UInt64, completion: @escaping () -> Void) {
+        stateLock.lock()
+        let style = activeStyle
+        let caption = customCaption
+        let imgPath = customImagePath
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let stillValidBefore = (self.sessionGen == expectedGen && self.activeMode == mode && mode != 0)
+            self.stateLock.unlock()
+            guard stillValidBefore else { return }
+
+            self.destroyCurtainWindowsOnMain()
+
+            var customImg: NSImage? = nil
+            if mode == 2 && style == 3, let path = imgPath, !path.contains("..") {
+                customImg = NSImage(contentsOfFile: path)
+            }
+
+            var created: [NSWindow] = []
+            var ids: Set<CGWindowID> = []
+            for screen in NSScreen.screens {
+                let win = NSWindow(
+                    contentRect: screen.frame,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.isOpaque = true
+                win.hasShadow = false
+                win.isReleasedWhenClosed = false
+                win.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+                win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                win.sharingType = .none
+                win.ignoresMouseEvents = true
+
+                if mode == 2 {
+                    let bg: NSColor
+                    let defaultTitle: String
+                    if style == 1 {
+                        bg = NSColor(srgbRed: 0.059, green: 0.09, blue: 0.165, alpha: 1.0)
+                        defaultTitle = "系统正在执行远程维护，请勿关闭电源"
+                    } else if style == 2 {
+                        bg = NSColor(srgbRed: 0.047, green: 0.075, blue: 0.125, alpha: 1.0)
+                        defaultTitle = "专注隐私屏保已开启"
+                    } else {
+                        bg = NSColor(srgbRed: 0.04, green: 0.055, blue: 0.095, alpha: 1.0)
+                        defaultTitle = "ZeroBound 隐私防窥保护中"
+                    }
+                    win.backgroundColor = bg
+                    let bounds = NSRect(origin: .zero, size: screen.frame.size)
+                    let root = NSView(frame: bounds)
+                    root.wantsLayer = true
+                    root.layer?.backgroundColor = bg.cgColor
+
+                    if let img = customImg {
+                        let iv = NSImageView(frame: bounds)
+                        iv.image = img
+                        iv.imageScaling = .scaleProportionallyUpOrDown
+                        iv.autoresizingMask = [.width, .height]
+                        root.addSubview(iv)
+                    } else {
+                        let titleText = caption.isEmpty ? defaultTitle : caption
+                        let lbl = NSTextField(labelWithString: titleText)
+                        lbl.alignment = .center
+                        lbl.textColor = NSColor(srgbRed: 0.945, green: 0.961, blue: 0.976, alpha: 1.0)
+                        lbl.font = NSFont.systemFont(ofSize: 32, weight: .semibold)
+                        lbl.frame = NSRect(x: bounds.width * 0.1, y: bounds.height * 0.5 - 24, width: bounds.width * 0.8, height: 48)
+                        root.addSubview(lbl)
+                    }
+
+                    let hint = NSTextField(labelWithString: "按 Ctrl+Option+P 或 Cmd+Option+Ctrl+Esc 可立即退出防窥模式")
+                    hint.alignment = .center
+                    hint.textColor = NSColor(srgbRed: 0.58, green: 0.64, blue: 0.72, alpha: 0.9)
+                    hint.font = NSFont.systemFont(ofSize: 14, weight: .regular)
+                    hint.frame = NSRect(x: 0, y: 24, width: bounds.width, height: 24)
+                    root.addSubview(hint)
+                    win.contentView = root
+                } else {
+                    win.backgroundColor = .black
+                }
+
+                win.orderFrontRegardless()
+                created.append(win)
+                if win.windowNumber > 0 {
+                    ids.insert(CGWindowID(win.windowNumber))
+                }
+            }
+
+            self.stateLock.lock()
+            let stillValidAfter = (self.sessionGen == expectedGen && self.activeMode == mode && mode != 0)
+            if stillValidAfter {
+                self.curtainWindows = created
+                self.windowIds = ids
+            }
+            self.stateLock.unlock()
+
+            if !stillValidAfter {
+                for w in created {
+                    w.orderOut(nil)
+                    w.close()
+                }
+                return
+            }
+            completion()
+        }
+    }
+
+    private func destroyCurtainWindowsOnMain() {
+        stateLock.lock()
+        let old = curtainWindows
+        curtainWindows = []
+        windowIds = []
+        stateLock.unlock()
+        for w in old {
+            w.orderOut(nil)
+            w.close()
+        }
+    }
+
+    private func destroyCurtainWindows() {
+        if Thread.isMainThread {
+            destroyCurtainWindowsOnMain()
+            return
+        }
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { [weak self] in
+            self?.destroyCurtainWindowsOnMain()
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + .milliseconds(180))
+    }
+
+    private func dimPhysicalBrightness() {
+        stateLock.lock()
+        if displayServicesHandle == nil {
+            displayServicesHandle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY | RTLD_LOCAL)
+        }
+        guard let h = displayServicesHandle,
+              let gPtr = dlsym(h, "DisplayServicesGetBrightness"),
+              let sPtr = dlsym(h, "DisplayServicesSetBrightness") else {
+            stateLock.unlock()
+            return
+        }
+        let getFn = unsafeBitCast(gPtr, to: GetBrightnessFn.self)
+        let setFn = unsafeBitCast(sPtr, to: SetBrightnessFn.self)
+        savedBrightness.removeAll()
+        var count: UInt32 = 0
+        if CGGetOnlineDisplayList(0, nil, &count) == .success && count > 0 {
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            if CGGetOnlineDisplayList(count, &ids, &count) == .success {
+                for did in ids.prefix(Int(count)) {
+                    var orig: Float = 0
+                    if getFn(did, &orig) == 0 && setFn(did, 0.0) == 0 {
+                        savedBrightness.append((did, orig))
+                    }
+                }
+            }
+        }
+        stateLock.unlock()
+    }
+
+    private func restorePhysicalBrightness() {
+        stateLock.lock()
+        let saved = savedBrightness
+        savedBrightness.removeAll()
+        let h = displayServicesHandle
+        stateLock.unlock()
+        guard let handle = h, let sPtr = dlsym(handle, "DisplayServicesSetBrightness") else { return }
+        let setFn = unsafeBitCast(sPtr, to: SetBrightnessFn.self)
+        for (did, orig) in saved {
+            _ = setFn(did, orig)
+        }
+    }
+
+    private func installSystemObservers() {
+        stateLock.lock()
+        if lockObserver == nil {
+            lockObserver = DistributedNotificationCenter.default().addObserver(
+                forName: NSNotification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.disable(reasonCode: 5, notify: true)
+            }
+        }
+        if resignObserver == nil {
+            resignObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.disable(reasonCode: 5, notify: true)
+            }
+        }
+        stateLock.unlock()
+    }
+
+    private func removeSystemObservers() {
+        stateLock.lock()
+        let l = lockObserver
+        let r = resignObserver
+        lockObserver = nil
+        resignObserver = nil
+        stateLock.unlock()
+        if let l = l {
+            DistributedNotificationCenter.default().removeObserver(l)
+        }
+        if let r = r {
+            NSWorkspace.shared.notificationCenter.removeObserver(r)
+        }
+    }
+
+    private func startEventTapIfNeeded() {
+        stateLock.lock()
+        if tapThread != nil {
+            stateLock.unlock()
+            return
+        }
+        let sem = DispatchSemaphore(value: 0)
+        tapExitSem = sem
+        let thread = Thread { [weak self] in
+            guard let self = self else {
+                sem.signal()
+                return
+            }
+            self.runEventTapLoop(exitSem: sem)
+        }
+        thread.name = "zb-mac-privacy-tap"
+        tapThread = thread
+        stateLock.unlock()
+        thread.start()
+    }
+
+    private func runEventTapLoop(exitSem: DispatchSemaphore) {
+        let box = TapCallbackBox(self)
+        let retainedBox = Unmanaged.passRetained(box)
+        var createdTap: CFMachPort? = nil
+        var createdSource: CFRunLoopSource? = nil
+        var currentRl: CFRunLoop? = nil
+
+        defer {
+            if let tap = createdTap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                CFMachPortInvalidate(tap)
+            }
+            if let rl = currentRl, let src = createdSource {
+                CFRunLoopRemoveSource(rl, src, .commonModes)
+            }
+            stateLock.lock()
+            eventTap = nil
+            tapSource = nil
+            tapRunLoop = nil
+            tapThread = nil
+            if tapExitSem === exitSem {
+                tapExitSem = nil
+            }
+            stateLock.unlock()
+            retainedBox.release()
+            exitSem.signal()
+        }
+
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.leftMouseUp.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseUp.rawValue) |
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
+        let refcon = retainedBox.toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
+                let cbBox = Unmanaged<TapCallbackBox>.fromOpaque(userInfo).takeUnretainedValue()
+                guard let mgr = cbBox.manager else { return Unmanaged.passUnretained(event) }
+                return mgr.handleTapEvent(type: type, event: event)
+            },
+            userInfo: refcon
+        ) else {
+            return
+        }
+        createdTap = tap
+        guard let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            return
+        }
+        createdSource = src
+        let rl = CFRunLoopGetCurrent()
+        currentRl = rl
+        stateLock.lock()
+        eventTap = tap
+        tapSource = src
+        tapRunLoop = rl
+        stateLock.unlock()
+
+        CFRunLoopAddSource(rl, src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        while true {
+            stateLock.lock()
+            let stillActive = activeMode != 0
+            stateLock.unlock()
+            if !stillActive { break }
+            CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+    }
+
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            stateLock.lock()
+            let tap = eventTap
+            let active = activeMode != 0
+            stateLock.unlock()
+            if active, let tap = tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        let srcPid = event.getIntegerValueField(.eventSourceUnixProcessID)
+        if srcPid == selfPid {
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .keyDown {
+            let keycode = event.getIntegerValueField(.keyboardEventKeycode)
+            let flags = event.flags
+            let isCmdOptCtrlEsc = (keycode == 0x35) && flags.contains([.maskCommand, .maskAlternate, .maskControl])
+            let isCtrlOptP = (keycode == 0x23) && flags.contains([.maskControl, .maskAlternate])
+            if isCmdOptCtrlEsc || isCtrlOptP {
+                watchdogQueue.async { [weak self] in
+                    self?.disable(reasonCode: 4, notify: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }
+        }
+        stateLock.lock()
+        let shouldBlock = (activeMode != 0) && blockLocalInput
+        stateLock.unlock()
+        return shouldBlock ? nil : Unmanaged.passUnretained(event)
+    }
+
+    private func stopEventTap() {
+        stateLock.lock()
+        let tap = eventTap
+        let rl = tapRunLoop
+        let thread = tapThread
+        let sem = tapExitSem
+        stateLock.unlock()
+        if let tap = tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let rl = rl {
+            CFRunLoopStop(rl)
+        }
+        if let thread = thread, thread != Thread.current, let sem = sem {
+            _ = sem.wait(timeout: .now() + .milliseconds(150))
+        }
+    }
+
+    deinit {
+        disable(reasonCode: 6, notify: false)
+        if let h = displayServicesHandle {
+            dlclose(h)
         }
     }
 }

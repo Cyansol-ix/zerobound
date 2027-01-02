@@ -9,7 +9,9 @@ import 'package:flutter/services.dart';
 
 import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
+import '../../core/privacy_mode_prefs.dart';
 import '../../core/session_controller.dart';
+import 'privacy_screensaver_dialog.dart';
 
 class _DisplayTargetOption {
   const _DisplayTargetOption({
@@ -207,6 +209,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         _showTransientNotice(msg);
       }
     };
+    widget.controller.onPrivacyNotice = (String msg) {
+      if (mounted) {
+        _showTransientNotice(msg);
+      }
+    };
 
     _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
@@ -231,6 +238,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
       oldWidget.controller.onWinTopEdgeHover = null;
       oldWidget.controller.onWinCornerMenuRequested = null;
       oldWidget.controller.onAudioNotice = null;
+      oldWidget.controller.onPrivacyNotice = null;
 
       _lastIsFullscreen = widget.controller.isFullscreen;
       _lastAutoHide = widget.controller.autoHideTopBar;
@@ -251,6 +259,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         }
       };
       widget.controller.onAudioNotice = (String msg) {
+        if (mounted) {
+          _showTransientNotice(msg);
+        }
+      };
+      widget.controller.onPrivacyNotice = (String msg) {
         if (mounted) {
           _showTransientNotice(msg);
         }
@@ -378,6 +391,10 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ctrl.updateStreamConfig(cfg.copyWith(fps: 60));
       case 214:
         ctrl.updateStreamConfig(cfg.copyWith(fps: 30));
+      case 215:
+        ctrl.updateStreamConfig(cfg.copyWith(fps: 144));
+      case 216:
+        ctrl.updateStreamConfig(cfg.copyWith(fps: 240));
       case 301:
         ctrl.setFillViewport(false);
       case 302:
@@ -388,6 +405,16 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
         ctrl.setAutoHideTopBar(!ctrl.autoHideTopBar);
       case 312:
         ctrl.setShowStatsHud(!ctrl.showStatsHud);
+      case 313:
+        ctrl.setVrrLowLatencyEnabled(!ctrl.vrrLowLatencyEnabled);
+      case 800:
+        ctrl.setHostPrivacyMode(HostPrivacyMode.disabled);
+      case 801:
+        ctrl.setHostPrivacyMode(HostPrivacyMode.blankDisplay);
+      case 802:
+        ctrl.setHostPrivacyMode(HostPrivacyMode.screensaver);
+      case 803:
+        unawaited(showPrivacyScreensaverSettingsDialog(context, ctrl));
       case 401:
         _triggerUacSasPenetration();
       case 402:
@@ -414,6 +441,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
     widget.controller.onWinTopEdgeHover = null;
     widget.controller.onWinCornerMenuRequested = null;
     widget.controller.onAudioNotice = null;
+    widget.controller.onPrivacyNotice = null;
     widget.controller.setWinPopoverHole(open: false);
     _autoHideTimer?.cancel();
     _elapsedTimer?.cancel();
@@ -1414,6 +1442,19 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
                 onTap: () => _setControlCenterState(expanded: true, submenu: 'scale'),
               ),
               _buildUuMenuRow(
+                icon: ctrl.hostPrivacyMode.isActive
+                    ? Icons.visibility_off_rounded
+                    : Icons.privacy_tip_outlined,
+                label: switch (ctrl.hostPrivacyMode) {
+                  HostPrivacyMode.disabled => '被控端防窥模式',
+                  HostPrivacyMode.blankDisplay => '被控端防窥模式 (已熄屏)',
+                  HostPrivacyMode.screensaver => '被控端防窥模式 (屏保中)',
+                },
+                hasArrow: true,
+                active: _activeControlSubmenu == 'privacy',
+                onTap: () => _setControlCenterState(expanded: true, submenu: 'privacy'),
+              ),
+              _buildUuMenuRow(
                 icon: ctrl.remoteAudioEnabled
                     ? Icons.volume_up_outlined
                     : Icons.volume_off_outlined,
@@ -1563,12 +1604,31 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               onTap: () => ctrl.setJpegQuality(55),
             ),
             const Divider(height: 10, color: Color(0xFFC7DCFA)),
-            for (final fps in const <int>[120, 90, 60, 30])
+            for (final fps in const <int>[240, 144, 120, 90, 60, 30])
               _buildUuCheckRow(
-                label: '$fps 帧',
+                label: fps == 240
+                    ? '240 帧（极限高刷 · 1080p）'
+                    : (fps == 144 ? '144 帧（电竞高刷 · 支持 4K）' : '$fps 帧'),
                 checked: cfg.fps == fps,
                 onTap: () => ctrl.updateStreamConfig(cfg.copyWith(fps: fps)),
               ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            _buildUuCheckRow(
+              label: '极限预设：1080p @ 240Hz',
+              checked: !ctrl.followHostResolution && cfg.width == 1920 && cfg.fps == 240,
+              onTap: () => ctrl.updateStreamConfig(
+                cfg.copyWith(width: 1920, height: 1080, fps: 240, useVirtualMonitor: false),
+                followHost: false,
+              ),
+            ),
+            _buildUuCheckRow(
+              label: '极限预设：4K @ 144Hz',
+              checked: !ctrl.followHostResolution && cfg.width == 3840 && cfg.fps == 144,
+              onTap: () => ctrl.updateStreamConfig(
+                cfg.copyWith(width: 3840, height: 2160, fps: 144, useVirtualMonitor: false),
+                followHost: false,
+              ),
+            ),
           ] else if (submenu == 'scale') ...<Widget>[
             _buildUuCheckRow(
               label: '适应窗口（保持比例，无裁剪）',
@@ -1582,6 +1642,11 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             ),
             const Divider(height: 10, color: Color(0xFFC7DCFA)),
             _buildUuCheckRow(
+              label: 'VRR / 低延迟直出 (ProMotion / Tearing)',
+              checked: ctrl.vrrLowLatencyEnabled,
+              onTap: () => ctrl.setVrrLowLatencyEnabled(!ctrl.vrrLowLatencyEnabled),
+            ),
+            _buildUuCheckRow(
               label: '自动上移隐藏顶部栏',
               checked: ctrl.autoHideTopBar,
               onTap: () => ctrl.setAutoHideTopBar(!ctrl.autoHideTopBar),
@@ -1590,6 +1655,52 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               label: '显示右下角性能浮窗',
               checked: ctrl.showStatsHud,
               onTap: () => ctrl.setShowStatsHud(!ctrl.showStatsHud),
+            ),
+          ] else if (submenu == 'privacy') ...<Widget>[
+            _buildUuCheckRow(
+              label: '不启用',
+              checked: ctrl.hostPrivacyMode == HostPrivacyMode.disabled,
+              onTap: () {
+                ctrl.setHostPrivacyMode(HostPrivacyMode.disabled);
+                _setControlCenterState(expanded: false, submenu: null);
+              },
+            ),
+            _buildUuCheckRow(
+              label: '关闭显示屏（熄灭被控端物理屏）',
+              checked: ctrl.hostPrivacyMode == HostPrivacyMode.blankDisplay,
+              onTap: () {
+                ctrl.setHostPrivacyMode(HostPrivacyMode.blankDisplay);
+                _setControlCenterState(expanded: false, submenu: null);
+              },
+            ),
+            _buildUuCheckRow(
+              label: '隐私屏保（被控端全屏防窥遮罩）',
+              checked: ctrl.hostPrivacyMode == HostPrivacyMode.screensaver,
+              onTap: () {
+                ctrl.setHostPrivacyMode(HostPrivacyMode.screensaver);
+                _setControlCenterState(expanded: false, submenu: null);
+              },
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            _buildUuMenuRow(
+              icon: Icons.wallpaper_outlined,
+              label: '设置隐私屏保...',
+              onTap: () {
+                _setControlCenterState(expanded: false, submenu: null);
+                unawaited(showPrivacyScreensaverSettingsDialog(context, ctrl));
+              },
+            ),
+            const Divider(height: 10, color: Color(0xFFC7DCFA)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              child: Text(
+                '当前样式：${ctrl.privacyScreensaverConfig.preset.label} · 5s 心跳超时与 Ctrl+Alt+Del / Ctrl+Alt+P 看门狗实时保护',
+                style: const TextStyle(
+                  fontSize: 11,
+                  height: 1.35,
+                  color: Color(0xFF475569),
+                ),
+              ),
             ),
           ] else if (submenu == 'audio') ...<Widget>[
             _buildUuCheckRow(
@@ -1858,12 +1969,14 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
               const Icon(Icons.visibility_off, size: 15, color: Colors.amberAccent),
-              const Text(
-                '隐私屏已开启 · 5s 心跳看门狗武装中 · 紧急退出：本机连按 3 次 Ctrl+Alt+Del 或断连 <= 0.5s 恢复物理屏',
-                style: TextStyle(color: Colors.white, fontSize: 11.5),
+              Text(
+                widget.controller.hostPrivacyMode == HostPrivacyMode.screensaver
+                    ? '被控端隐私屏保已开启 · 5s 心跳看门狗武装中 · Ctrl+Alt+P / Ctrl+Alt+Del 或断连 <= 0.5s 恢复'
+                    : '被控端已关闭物理显示屏 · 5s 心跳看门狗武装中 · Ctrl+Alt+P / Ctrl+Alt+Del 或断连 <= 0.5s 恢复',
+                style: const TextStyle(color: Colors.white, fontSize: 11.5),
               ),
               InkWell(
-                onTap: widget.controller.togglePrivacyScreen,
+                onTap: () => widget.controller.setHostPrivacyMode(HostPrivacyMode.disabled),
                 child: const Text(
                   '立即关闭',
                   style: TextStyle(

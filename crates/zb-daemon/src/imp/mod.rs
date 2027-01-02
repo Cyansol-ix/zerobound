@@ -119,7 +119,20 @@ fn run_daemon_with_role(role: DaemonRole) -> Result<(), DaemonError> {
     let initial_pin = generate_pairing_pin();
 
     let desktop_bridge = Arc::new(HostDesktopBridge::new());
-    let privacy_watchdog = Arc::new(PrivacyScreenWatchdog::new(PrivacyWatchdogConfig::default()));
+    let privacy_watchdog = Arc::new(PrivacyScreenWatchdog::with_restore_callback(
+        PrivacyWatchdogConfig::default(),
+        |reason| {
+            tracing::warn!(
+                ?reason,
+                "privacy watchdog triggered forced physical display restoration"
+            );
+            live_host::force_disable_native_privacy_screen();
+        },
+    ));
+
+    // On startup, recover any leftover crash topology backup so a prior power-loss
+    // during DisplayOff privacy mode can never leave physical monitors blacked out.
+    live_host::recover_orphaned_display_backup_if_any();
 
     // Wire secure desktop transition hook so entering Winlogon/UAC always restores physical displays.
     let wd_for_bridge = Arc::clone(&privacy_watchdog);

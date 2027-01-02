@@ -431,12 +431,34 @@ void test_privacy_watchdog() {
         wd.disarm(true);
         std::printf("[PASS] Watchdog re-enable after auto-restore & Layer 2 input-block recovery verified\n");
     }
+
+    // 6. V014-B4: Ctrl+Alt+P escape chord + path traversal & extension guard for custom screensaver images.
+    {
+        EmergencyChordState p_chord{};
+        ZB_ASSERT(!p_chord.is_escape_chord(0xA2u, true), "Ctrl alone is not escape");
+        ZB_ASSERT(!p_chord.is_escape_chord(0xA4u, true), "Ctrl+Alt alone is not escape");
+        ZB_ASSERT(p_chord.is_escape_chord(0x50u, true), "Ctrl+Alt+P detected as emergency escape chord");
+        p_chord.reset();
+        ZB_ASSERT(!p_chord.is_escape_chord(0x50u, true), "Bare P is not escape");
+
+        ZB_ASSERT(is_safe_privacy_image_path("C:\\Users\\demo\\wall.png"), "Valid Windows PNG accepted");
+        ZB_ASSERT(is_safe_privacy_image_path("/tmp/zb_privacy_screensaver.jpg"), "Valid POSIX JPG accepted");
+        ZB_ASSERT(is_safe_privacy_image_path("/tmp/banner.WEBP"), "Case-insensitive WEBP accepted");
+        ZB_ASSERT(!is_safe_privacy_image_path(nullptr), "Null path rejected");
+        ZB_ASSERT(!is_safe_privacy_image_path(""), "Empty path rejected");
+        ZB_ASSERT(!is_safe_privacy_image_path("../secret.png"), "Relative .. traversal rejected");
+        ZB_ASSERT(!is_safe_privacy_image_path("C:\\dir\\..\\evil.png"), "Windows .. traversal rejected");
+        ZB_ASSERT(!is_safe_privacy_image_path("/tmp/payload.exe"), "Executable extension rejected");
+        ZB_ASSERT(!is_safe_privacy_image_path("/tmp/bad\nname.png"), "Control char rejected");
+        std::printf("[PASS] V014-B4 Ctrl+Alt+P escape chord & custom screensaver path sanitization verified\n");
+    }
 }
 
 } // namespace
 
 int main() {
     test_edid_mode(1920u, 1080u, 144u, ZB_IDD_FLAG_NONE, true, false);
+    test_edid_mode(1920u, 1080u, 240u, ZB_IDD_FLAG_NONE, false, false);
     test_edid_mode(
         3840u,
         2160u,

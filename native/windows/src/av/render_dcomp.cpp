@@ -535,8 +535,10 @@ struct ZbWinRendererContext {
     ZbComPtr<IDXGISwapChain3> swap_chain;
     HANDLE waitable_object = nullptr;
     UINT swap_chain_flags = 0;
+    UINT swap_chain_buffer_count = 3;
     DXGI_FORMAT swap_chain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
     bool tearing_supported = false;
+    bool using_hwnd_swapchain = false;
 
     ZbComPtr<IDCompositionDevice> dcomp_device;
     ZbComPtr<IDCompositionTarget> dcomp_target;
@@ -846,7 +848,10 @@ struct ZbWinRendererContext {
         sc_desc.Format = swap_chain_format;
         sc_desc.SampleDesc.Count = 1;
         sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sc_desc.BufferCount = 2;
+        // Triple buffering eliminates DWM stall at 144Hz/240Hz while SetMaximumFrameLatency(1)
+        // strictly enforces a <= 1 queued frame latency budget.
+        swap_chain_buffer_count = 3;
+        sc_desc.BufferCount = swap_chain_buffer_count;
         sc_desc.Scaling = DXGI_SCALING_STRETCH;
         sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -854,23 +859,41 @@ struct ZbWinRendererContext {
                            (tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
         sc_desc.Flags = swap_chain_flags;
 
+        // DXGI forbids DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING on CreateSwapChainForComposition.
+        // Prefer CreateSwapChainForHwnd when tearing/VRR is supported so 144Hz/240Hz VRR +
+        // DXGI_PRESENT_ALLOW_TEARING work natively, falling back cleanly to DirectComposition.
+        using_hwnd_swapchain = false;
         ZbComPtr<IDXGISwapChain1> sc1;
-        hr = dxgi_factory->CreateSwapChainForComposition(
-            device.Get(), &sc_desc, nullptr, sc1.Put());
-        if (FAILED(hr) && display_supports_hdr10) {
-            // Fall back to 8-bit SDR swapchain and engage HLSL GPU HDR10->SDR tone mapping.
-            display_supports_hdr10 = false;
-            swap_chain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            sc_desc.Format = swap_chain_format;
-            hr = dxgi_factory->CreateSwapChainForComposition(
-                device.Get(), &sc_desc, nullptr, sc1.Put());
+        hr = E_FAIL;
+        if (tearing_supported && hwnd != nullptr) {
+            hr = dxgi_factory->CreateSwapChainForHwnd(
+                device.Get(), hwnd, &sc_desc, nullptr, nullptr, sc1.Put());
+            if (FAILED(hr) && display_supports_hdr10) {
+                display_supports_hdr10 = false;
+                swap_chain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                sc_desc.Format = swap_chain_format;
+                hr = dxgi_factory->CreateSwapChainForHwnd(
+                    device.Get(), hwnd, &sc_desc, nullptr, nullptr, sc1.Put());
+            }
+            if (SUCCEEDED(hr)) {
+                using_hwnd_swapchain = true;
+                (void)dxgi_factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
         }
-        if (FAILED(hr) && tearing_supported) {
+        if (FAILED(hr)) {
             tearing_supported = false;
             swap_chain_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             sc_desc.Flags = swap_chain_flags;
             hr = dxgi_factory->CreateSwapChainForComposition(
                 device.Get(), &sc_desc, nullptr, sc1.Put());
+            if (FAILED(hr) && display_supports_hdr10) {
+                // Fall back to 8-bit SDR swapchain and engage HLSL GPU HDR10->SDR tone mapping.
+                display_supports_hdr10 = false;
+                swap_chain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                sc_desc.Format = swap_chain_format;
+                hr = dxgi_factory->CreateSwapChainForComposition(
+                    device.Get(), &sc_desc, nullptr, sc1.Put());
+            }
         }
         if (FAILED(hr)) {
             return hr;
@@ -894,30 +917,32 @@ struct ZbWinRendererContext {
         (void)swap_chain->SetMaximumFrameLatency(1);
         waitable_object = swap_chain->GetFrameLatencyWaitableObject();
 
-        // Bind SwapChain to bottom-most DirectComposition Visual (topmost=FALSE for HUD overlay).
-        hr = DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(dcomp_device.Put()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-        hr = dcomp_device->CreateTargetForHwnd(hwnd, FALSE, dcomp_target.Put());
-        if (FAILED(hr)) {
-            return hr;
-        }
-        hr = dcomp_device->CreateVisual(video_visual.Put());
-        if (FAILED(hr)) {
-            return hr;
-        }
-        hr = video_visual->SetContent(swap_chain.Get());
-        if (FAILED(hr)) {
-            return hr;
-        }
-        hr = dcomp_target->SetRoot(video_visual.Get());
-        if (FAILED(hr)) {
-            return hr;
-        }
-        hr = dcomp_device->Commit();
-        if (FAILED(hr)) {
-            return hr;
+        // Bind SwapChain to bottom-most DirectComposition Visual when using composition swapchain.
+        if (!using_hwnd_swapchain) {
+            hr = DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(dcomp_device.Put()));
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = dcomp_device->CreateTargetForHwnd(hwnd, FALSE, dcomp_target.Put());
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = dcomp_device->CreateVisual(video_visual.Put());
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = video_visual->SetContent(swap_chain.Get());
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = dcomp_target->SetRoot(video_visual.Get());
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = dcomp_device->Commit();
+            if (FAILED(hr)) {
+                return hr;
+            }
         }
 
         (void)InitShaders();
@@ -1403,7 +1428,8 @@ ZbWinStatus zb_win_renderer_decode_and_present(
     }
 
     if (ctx->waitable_object != nullptr) {
-        (void)WaitForSingleObjectEx(ctx->waitable_object, 16, TRUE);
+        const DWORD wait_ms = (allow_tearing && ctx->tearing_supported) ? 4u : 16u;
+        (void)WaitForSingleObjectEx(ctx->waitable_object, wait_ms, TRUE);
     }
 
     ctx->RenderSlotToBackbuffer(slot_idx);
@@ -1442,7 +1468,7 @@ ZbWinStatus zb_win_renderer_resize(void* handle, uint32_t width, uint32_t height
 
     ctx->ReleaseBackbuffer();
     HRESULT hr = ctx->swap_chain->ResizeBuffers(
-        2,
+        ctx->swap_chain_buffer_count,
         width,
         height,
         ctx->swap_chain_format,

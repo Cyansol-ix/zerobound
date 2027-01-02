@@ -2100,7 +2100,13 @@ struct ZbWinEncoderContext {
         return S_OK;
     }
 
-    void PopulateNvEncConfig(const ZbWinEncoderConfig& cfg, bool async_mode) noexcept {
+    bool nv_split_encode_active = false;
+
+    void PopulateNvEncConfig(
+        const ZbWinEncoderConfig& cfg,
+        bool async_mode,
+        bool try_split_encode = false
+    ) noexcept {
         std::memset(&nv_init, 0, sizeof(nv_init));
         std::memset(&nv_cfg, 0, sizeof(nv_cfg));
 
@@ -2128,6 +2134,8 @@ struct ZbWinEncoderContext {
         const uint32_t fps = std::max(1u, cfg.fps);
         const uint32_t avg_bps = std::max(500u, cfg.bitrate_kbps) * 1000u;
         const uint32_t max_bps = std::max(cfg.bitrate_kbps, cfg.max_bitrate_kbps) * 1000u;
+        const bool is_4k_high_refresh = (cfg.width >= 3840u || cfg.height >= 2160u) && fps >= 120u;
+        const bool is_ultra_fps = fps >= 200u;
 
         nv_cfg.rcParams.version = NvEncStructVersion(1);
         nv_cfg.rcParams.rateControlMode =
@@ -2141,7 +2149,8 @@ struct ZbWinEncoderContext {
         nv_cfg.rcParams.zeroReorderDelay = 1;
         nv_cfg.rcParams.lowDelayKeyFrameScale = 1;
 
-        const uint32_t slices = std::max<uint32_t>(1u, cfg.slice_count ? cfg.slice_count : 4u);
+        const uint32_t default_slices = (cfg.width >= 3840u || cfg.height >= 2160u) ? 8u : 4u;
+        const uint32_t slices = std::max<uint32_t>(1u, cfg.slice_count ? cfg.slice_count : default_slices);
         const uint32_t ir_cnt = std::max<uint32_t>(1u, cfg.intra_refresh_frames ? cfg.intra_refresh_frames : 10u);
         const uint32_t ir_period = fps * 2u;
         const uint32_t chroma = (cfg.pixel_format == zb::win::av::kPixFmtYuv444) ? 3u : 1u;
@@ -2149,6 +2158,8 @@ struct ZbWinEncoderContext {
 
         if (cfg.codec == ZB_WIN_CODEC_H264) {
             auto& h = nv_cfg.encodeCodecConfig.h264Config;
+            // NVENC H.264 levels: 52 = L5.2 (1080p@240), 62 = L6.2 (4K@144).
+            h.level = is_4k_high_refresh ? 62u : (is_ultra_fps ? 52u : 0u);
             h.idrPeriod = kNvEncInfiniteGopLength;
             h.repeatSPSPPS = 1;
             h.enableFillerDataInsertion = 0;
@@ -2172,10 +2183,18 @@ struct ZbWinEncoderContext {
             a.pixelBitDepthMinus8 = bit_depth_m8;
             a.inputPixelBitDepthMinus8 = bit_depth_m8;
             a.maxNumRefFramesInDPB = cfg.enable_ltr ? 3u : 1u;
-            a.numTileColumns = 2;
-            a.numTileRows = std::max(1u, slices / 2u);
+            a.numTileColumns = (cfg.width >= 3840u) ? 4u : 2u;
+            a.numTileRows = std::max(1u, slices / a.numTileColumns);
         } else {
             auto& hevc = nv_cfg.encodeCodecConfig.hevcConfig;
+            // NVENC HEVC levels = level * 30: 156 = L5.2 (1080p@240), 180 = L6.0 (4K@144), tier 1 = High.
+            if (is_4k_high_refresh) {
+                hevc.level = 180u;
+                hevc.tier = 1u;
+            } else if (is_ultra_fps) {
+                hevc.level = 156u;
+                hevc.tier = 1u;
+            }
             hevc.idrPeriod = kNvEncInfiniteGopLength;
             hevc.repeatSPSPPS = 1;
             hevc.enableFillerDataInsertion = 0;
@@ -2201,6 +2220,9 @@ struct ZbWinEncoderContext {
         nv_init.frameRateNum = fps;
         nv_init.frameRateDen = 1;
         nv_init.enablePTD = 1;
+        nv_init.reportSliceOffsets = (slices > 1u && cfg.codec != ZB_WIN_CODEC_AV1) ? 1u : 0u;
+        // Ada Lovelace+ dual-NVENC split-frame encoding for 4K@144Hz (NV_ENC_SPLIT_ENCODE_FORCED_2SLICE = 2).
+        nv_init.splitEncodeMode = (try_split_encode && is_4k_high_refresh) ? 2u : 0u;
         nv_init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         nv_init.bufferFormat = MapZbFormatToNvEnc(cfg.pixel_format);
         nv_init.encodeConfig = &nv_cfg;
@@ -2253,11 +2275,23 @@ struct ZbWinEncoderContext {
             return false;
         }
 
-        PopulateNvEncConfig(cfg, true);
-        NVENCSTATUS st = nv_fn.nvEncInitializeEncoder(nv_encoder, &nv_init);
+        nv_split_encode_active = false;
+        const bool probe_split = (cfg.width >= 3840u || cfg.height >= 2160u) && cfg.fps >= 120u;
+        NVENCSTATUS st = NV_ENC_ERR_GENERIC;
+        if (probe_split) {
+            PopulateNvEncConfig(cfg, true, true);
+            st = nv_fn.nvEncInitializeEncoder(nv_encoder, &nv_init);
+            if (st == NV_ENC_SUCCESS) {
+                nv_split_encode_active = true;
+            }
+        }
+        if (st != NV_ENC_SUCCESS) {
+            PopulateNvEncConfig(cfg, true, false);
+            st = nv_fn.nvEncInitializeEncoder(nv_encoder, &nv_init);
+        }
         if (st != NV_ENC_SUCCESS) {
             // Fallback to synchronous completion if async event init is rejected by environment
-            PopulateNvEncConfig(cfg, false);
+            PopulateNvEncConfig(cfg, false, false);
             st = nv_fn.nvEncInitializeEncoder(nv_encoder, &nv_init);
             if (st != NV_ENC_SUCCESS) {
                 ShutdownNvEnc();
@@ -2279,7 +2313,7 @@ struct ZbWinEncoderContext {
 
         NV_ENC_CREATE_BITSTREAM_BUFFER bs{};
         bs.version = NvEncStructVersion(1);
-        bs.size = 2u * 1024u * 1024u;
+        bs.size = (cfg.width >= 3840u || cfg.height >= 2160u) ? (4u * 1024u * 1024u) : (2u * 1024u * 1024u);
         if (nv_fn.nvEncCreateBitstreamBuffer(nv_encoder, &bs) != NV_ENC_SUCCESS ||
             bs.bitstreamBuffer == nullptr) {
             ShutdownNvEnc();
@@ -2431,11 +2465,19 @@ struct ZbWinEncoderContext {
         vpl_param.mfx.GopPicSize = 0xFFFFu;  // Infinite GOP, no periodic IDR bursts
         vpl_param.mfx.GopRefDist = 1;        // Strictly 0 B-frames (IPPP...)
         vpl_param.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
-        vpl_param.mfx.TargetKbps = static_cast<uint16_t>(std::min<uint32_t>(cfg.bitrate_kbps, 65000u));
-        vpl_param.mfx.MaxKbps =
-            static_cast<uint16_t>(std::min<uint32_t>(std::max(cfg.bitrate_kbps, cfg.max_bitrate_kbps), 65000u));
-        vpl_param.mfx.BufferSizeInKB =
-            static_cast<uint16_t>(std::max<uint32_t>(8u, (cfg.bitrate_kbps / 8u) / fps));
+        const uint32_t max_req_kbps = std::max(cfg.bitrate_kbps, cfg.max_bitrate_kbps);
+        // Scale via BRCParamMultiplier when target/max exceeds u16 (65 Mbps) so 4K@144 (85-120 Mbps)
+        // never gets truncated at 65 Mbps on Intel Arc/Xe VDEnc.
+        const uint16_t brc_mult =
+            (max_req_kbps > 65000u) ? static_cast<uint16_t>((max_req_kbps + 64999u) / 65000u) : 1u;
+        vpl_param.mfx.BRCParamMultiplier = brc_mult;
+        vpl_param.mfx.TargetKbps = static_cast<uint16_t>(
+            std::min<uint32_t>(std::max<uint32_t>(1u, cfg.bitrate_kbps / brc_mult), 65000u));
+        vpl_param.mfx.MaxKbps = static_cast<uint16_t>(
+            std::min<uint32_t>(std::max<uint32_t>(1u, max_req_kbps / brc_mult), 65000u));
+        const uint32_t raw_buf_kb = std::max<uint32_t>(8u, (cfg.bitrate_kbps / 8u) / fps);
+        vpl_param.mfx.BufferSizeInKB = static_cast<uint16_t>(
+            std::min<uint32_t>(std::max<uint32_t>(1u, raw_buf_kb / brc_mult), 65000u));
         vpl_param.mfx.InitialDelayInKB = vpl_param.mfx.BufferSizeInKB;
         vpl_param.mfx.NumSlice = slices;
         vpl_param.mfx.NumRefFrame = cfg.enable_ltr ? 2u : 1u;
@@ -2572,7 +2614,7 @@ struct ZbWinEncoderContext {
             }
         }
 
-        vpl_bitstream_cap = 2u * 1024u * 1024u;
+        vpl_bitstream_cap = (cfg.width >= 3840u || cfg.height >= 2160u) ? (4u * 1024u * 1024u) : (2u * 1024u * 1024u);
         vpl_bitstream_mem = new (std::nothrow) uint8_t[vpl_bitstream_cap];
         if (vpl_bitstream_mem == nullptr) {
             ShutdownIntelVpl();
@@ -3449,7 +3491,7 @@ ZbWinStatus zb_win_encoder_set_bitrate(void* handle, uint32_t bitrate_kbps, uint
 
     if (ctx->backend == ZB_WIN_BACKEND_NVENC && ctx->nv_encoder != nullptr &&
         ctx->nv_fn.nvEncReconfigureEncoder != nullptr) {
-        ctx->PopulateNvEncConfig(ctx->config, ctx->nv_async_enabled);
+        ctx->PopulateNvEncConfig(ctx->config, ctx->nv_async_enabled, ctx->nv_split_encode_active);
         NV_ENC_RECONFIGURE_PARAMS rec{};
         rec.version = NvEncStructVersion(1);
         rec.reInitEncodeParams = ctx->nv_init;
@@ -3520,7 +3562,7 @@ ZbWinStatus zb_win_encoder_reconfigure(void* handle, const ZbWinEncoderConfig* c
 
     if (ctx->backend == ZB_WIN_BACKEND_NVENC && !full_hot_reset_needed &&
         ctx->nv_fn.nvEncReconfigureEncoder != nullptr) {
-        ctx->PopulateNvEncConfig(*config, ctx->nv_async_enabled);
+        ctx->PopulateNvEncConfig(*config, ctx->nv_async_enabled, ctx->nv_split_encode_active);
         NV_ENC_RECONFIGURE_PARAMS rec{};
         rec.version = NvEncStructVersion(1);
         rec.reInitEncodeParams = ctx->nv_init;

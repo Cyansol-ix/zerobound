@@ -6,6 +6,9 @@ use crate::contract::PacketPacer;
 
 /// Minimum inter-packet pacing spacing in microseconds per §5.2 (`8 us`).
 pub const DEFAULT_MIN_PACE_INTERVAL_US: u64 = 8;
+/// Tighter inter-packet pacing floor (`4 us`) for ultra-high-refresh streams (`4K@144` / `1080p@240`)
+/// so large multi-slice frames finish well inside `35% * T_frame` (`4166 us` / `6944 us`).
+pub const HIGH_REFRESH_MIN_PACE_INTERVAL_US: u64 = 4;
 /// Default pacing gain numerator (`125 / 100 = 1.25x` estimated bottleneck bandwidth).
 pub const DEFAULT_PACING_GAIN_NUM: u64 = 125;
 /// Default pacing gain denominator.
@@ -55,6 +58,15 @@ impl MicrosecondPacer {
             paced_packets_total: 0,
             bypassed_urgent_total: 0,
         }
+    }
+
+    /// Creates a high-refresh pacer tuned for `4K@144Hz` / `1080p@240Hz` bursts (`4 us` floor).
+    pub const fn for_high_refresh(estimated_bps: u64) -> Self {
+        Self::new(estimated_bps).with_params(
+            DEFAULT_PACING_GAIN_NUM,
+            DEFAULT_PACING_GAIN_DEN,
+            HIGH_REFRESH_MIN_PACE_INTERVAL_US,
+        )
     }
 
     /// Configures a custom pacing gain fraction (`num / den`) and minimum spacing floor.
@@ -129,7 +141,16 @@ impl MicrosecondPacer {
             bw_interval_us
         };
 
-        bounded.max(self.min_interval_us)
+        let effective_min_us = if self.frame_interval_us > 0
+            && self.frame_interval_us <= 7_000
+            && self.estimated_bps >= 60_000_000
+        {
+            self.min_interval_us.min(HIGH_REFRESH_MIN_PACE_INTERVAL_US)
+        } else {
+            self.min_interval_us
+        };
+
+        bounded.max(effective_min_us)
     }
 
     /// Schedules an outgoing packet on `channel` at `now_us`, returning the exact transmission

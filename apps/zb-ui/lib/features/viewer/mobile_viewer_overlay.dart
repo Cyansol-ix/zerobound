@@ -8,8 +8,10 @@ import 'package:flutter/services.dart';
 
 import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
+import '../../core/privacy_mode_prefs.dart';
 import '../../core/session_controller.dart';
 import '../hud_editor/hud_editor_page.dart';
+import 'privacy_screensaver_dialog.dart';
 
 enum _AndroidDrawerPage { main, display, security, peripherals }
 
@@ -112,6 +114,9 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
     widget.controller.onAudioNotice = (String msg) {
       if (mounted) _showNotice(msg);
     };
+    widget.controller.onPrivacyNotice = (String msg) {
+      if (mounted) _showNotice(msg);
+    };
     if (Platform.isAndroid) {
       widget.controller.setAndroidImeCallback(
         onCommitText: _onNativeImeCommitText,
@@ -166,9 +171,25 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
   }
 
   @override
+  void didUpdateWidget(covariant MobileViewerOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.onAudioNotice = null;
+      oldWidget.controller.onPrivacyNotice = null;
+      widget.controller.onAudioNotice = (String msg) {
+        if (mounted) _showNotice(msg);
+      };
+      widget.controller.onPrivacyNotice = (String msg) {
+        if (mounted) _showNotice(msg);
+      };
+    }
+  }
+
+  @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.onAudioNotice = null;
+    widget.controller.onPrivacyNotice = null;
     if (Platform.isAndroid) {
       widget.controller.setAndroidImeCallback();
       unawaited(widget.controller.hideAndroidNativeIme());
@@ -1808,7 +1829,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
         Wrap(
           spacing: 8,
           runSpacing: 8,
-          children: <int>[30, 60, 90, 120]
+          children: <int>[30, 60, 90, 120, 144, 240]
               .map(
                 (int fps) => _DrawerChoiceChip(
                   label: '$fps FPS',
@@ -1866,6 +1887,26 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
             ],
           ),
         ),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          decoration: BoxDecoration(
+            color: const Color(0x21FFFFFF),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: <Widget>[
+              const Expanded(
+                child: Text('VRR / 低延迟直出', style: TextStyle(color: Colors.white, fontSize: 13.5)),
+              ),
+              Switch.adaptive(
+                value: ctrl.vrrLowLatencyEnabled,
+                activeTrackColor: const Color(0xFF2577FF),
+                onChanged: (bool v) => ctrl.setVrrLowLatencyEnabled(v),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -1899,16 +1940,47 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
               ),
               const Divider(height: 1, color: Color(0x1AFFFFFF)),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                child: Row(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const Expanded(
-                      child: Text('防窥隐私屏', style: TextStyle(color: Colors.white, fontSize: 13.5)),
+                    const Text(
+                      '被控端防窥模式',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                    Switch.adaptive(
-                      value: ctrl.privacyScreenEnabled,
-                      activeTrackColor: const Color(0xFF2577FF),
-                      onChanged: (_) => ctrl.togglePrivacyScreen(),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: <Widget>[
+                        _DrawerChoiceChip(
+                          label: '不启用',
+                          selected: ctrl.hostPrivacyMode == HostPrivacyMode.disabled,
+                          onTap: () => ctrl.setHostPrivacyMode(HostPrivacyMode.disabled),
+                        ),
+                        _DrawerChoiceChip(
+                          label: '关闭显示屏',
+                          selected: ctrl.hostPrivacyMode == HostPrivacyMode.blankDisplay,
+                          onTap: () => ctrl.setHostPrivacyMode(HostPrivacyMode.blankDisplay),
+                        ),
+                        _DrawerChoiceChip(
+                          label: '隐私屏保',
+                          selected: ctrl.hostPrivacyMode == HostPrivacyMode.screensaver,
+                          onTap: () => ctrl.setHostPrivacyMode(HostPrivacyMode.screensaver),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    _DrawerActionButton(
+                      icon: Icons.wallpaper_outlined,
+                      label: '设置隐私屏保（${ctrl.privacyScreensaverConfig.preset.label}）',
+                      onTap: () {
+                        unawaited(showPrivacyScreensaverSettingsDialog(context, ctrl));
+                      },
                     ),
                   ],
                 ),

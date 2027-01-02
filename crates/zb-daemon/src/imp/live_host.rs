@@ -24,6 +24,11 @@ const FRAME_TYPE_PING: u8 = 0x05;
 const FRAME_TYPE_CLIPBOARD: u8 = 0x06;
 const FRAME_TYPE_AUDIO_DOWN: u8 = 0x07;
 const FRAME_TYPE_AUDIO_UP: u8 = 0x08;
+const FRAME_TYPE_PRIVACY_CONFIG: u8 = 0x09;
+const FRAME_TYPE_PRIVACY_STATUS: u8 = 0x0A;
+
+const MAX_PRIVACY_CONFIG_BYTES: usize = zb_proto::MAX_PRIVACY_SCREENSAVER_IMAGE_BYTES + 512;
+const MAX_PRIVACY_CAPTION_BYTES: usize = 128;
 
 const AUDIO_CODEC_PCM16: u8 = 1;
 const AUDIO_CODEC_ZB_LOWDELAY: u8 = 2;
@@ -312,6 +317,75 @@ const INPUT_REQUEST_IDR: u8 = 7;
 const INPUT_SET_SUPER_SCREEN: u8 = 8;
 const INPUT_SET_AUDIO_CONFIG: u8 = 9;
 const INPUT_SEND_SAS: u8 = 11;
+const INPUT_SET_PRIVACY_MODE: u8 = 13;
+
+/// Forces immediate native privacy screen teardown (safe to invoke from watchdog or shutdown).
+pub fn force_disable_native_privacy_screen() {
+    platform::privacy_disable();
+}
+
+/// Best-effort startup check recovering any orphaned physical-display topology backup left
+/// behind by an abrupt power loss during `DisplayOff` privacy mode.
+pub fn recover_orphaned_display_backup_if_any() {
+    platform::privacy_recover_crash_backup();
+}
+
+/// Persisted custom screensaver settings received from the remote controller for the session.
+#[derive(Debug, Clone, Default)]
+struct LivePrivacyConfigState {
+    style: zb_proto::PrivacyScreensaverStyle,
+    block_local_input: bool,
+    caption: String,
+    image_path: Option<String>,
+}
+
+fn encode_privacy_status_bytes(
+    mode: zb_proto::PrivacyMode,
+    style: zb_proto::PrivacyScreensaverStyle,
+    restore_code: zb_proto::PrivacyRestoreCode,
+    revision: u16,
+) -> Vec<u8> {
+    let frame = zb_proto::PrivacyCtrlFrame::status_report(mode, style, restore_code, revision);
+    let mut out = vec![0u8; zb_proto::PRIVACY_CTRL_FRAME_BYTES];
+    let _ = frame.encode(&mut out);
+    out
+}
+
+/// Parses a `FRAME_TYPE_PRIVACY_CONFIG (0x09)` payload:
+/// `[style_id: u8][flags: u8][caption_len: u16 LE][caption_utf8][optional image_bytes]`.
+/// Validates image magic bytes & `<= 2 MiB` size cap and writes custom images to a fixed safe
+/// filename under `std::env::temp_dir()` (zero path traversal possible).
+pub(crate) fn parse_and_stage_privacy_config(
+    payload: &[u8],
+) -> Option<(zb_proto::PrivacyScreensaverStyle, bool, String, Option<String>)> {
+    if payload.len() < 4 || payload.len() > MAX_PRIVACY_CONFIG_BYTES {
+        return None;
+    }
+    let style = zb_proto::PrivacyScreensaverStyle::from_u8(payload[0])?;
+    let block_local_input = (payload[1] & zb_proto::PRIVACY_FLAG_BLOCK_LOCAL_INPUT) != 0;
+    let caption_len = usize::from(u16::from_le_bytes([payload[2], payload[3]]));
+    if caption_len > MAX_PRIVACY_CAPTION_BYTES || 4 + caption_len > payload.len() {
+        return None;
+    }
+    let raw_caption = std::str::from_utf8(&payload[4..4 + caption_len]).ok()?;
+    let caption: String = raw_caption
+        .chars()
+        .filter(|&c| !c.is_control() || c == ' ')
+        .take(64)
+        .collect();
+    let img_bytes = &payload[4 + caption_len..];
+    let image_path = if !img_bytes.is_empty() {
+        let ext = zb_proto::validate_privacy_image_magic(img_bytes)?;
+        let dst_path = std::env::temp_dir().join(format!("zb_privacy_screensaver.{ext}"));
+        let tmp_path = std::env::temp_dir().join(format!("zb_privacy_screensaver.{ext}.tmp"));
+        std::fs::write(&tmp_path, img_bytes).ok()?;
+        std::fs::rename(&tmp_path, &dst_path).ok()?;
+        Some(dst_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    Some((style, block_local_input, caption, image_path))
+}
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -450,6 +524,48 @@ async fn handle_live_client(
     }
     let _release_guard = HeldInputReleaseGuard;
 
+    let (privacy_status_tx, mut privacy_status_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let privacy_rev = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let privacy_cfg_state = Arc::new(std::sync::Mutex::new(LivePrivacyConfigState {
+        style: zb_proto::PrivacyScreensaverStyle::ObsidianShield,
+        block_local_input: true,
+        caption: String::new(),
+        image_path: None,
+    }));
+    let status_tx_for_wd = privacy_status_tx.clone();
+    let rev_for_wd = Arc::clone(&privacy_rev);
+    let session_privacy_watchdog = Arc::new(
+        crate::imp::standby_loop::PrivacyScreenWatchdog::with_restore_callback(
+            crate::contract::PrivacyWatchdogConfig::default(),
+            move |reason| {
+                platform::privacy_disable();
+                let rev = rev_for_wd
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                let bytes = encode_privacy_status_bytes(
+                    zb_proto::PrivacyMode::Off,
+                    zb_proto::PrivacyScreensaverStyle::ObsidianShield,
+                    reason.to_wire_code(),
+                    rev,
+                );
+                let _ = status_tx_for_wd.try_send(bytes);
+            },
+        ),
+    );
+    struct PrivacySessionGuard(Arc<crate::imp::standby_loop::PrivacyScreenWatchdog>);
+    impl Drop for PrivacySessionGuard {
+        fn drop(&mut self) {
+            if self.0.is_privacy_active() {
+                let _ = self.0.force_restore(
+                    crate::imp::standby_loop::PrivacyRestoreReason::NormalSessionEnd,
+                );
+            } else {
+                platform::privacy_disable();
+            }
+        }
+    }
+    let _privacy_guard = PrivacySessionGuard(Arc::clone(&session_privacy_watchdog));
+
     let (mut reader, mut writer) = stream.into_split();
 
     let target_max_width = Arc::new(std::sync::atomic::AtomicU32::new(scr_w));
@@ -468,6 +584,10 @@ async fn handle_live_client(
     let cfg_idr = Arc::clone(&force_idr);
     let cfg_audio = Arc::clone(&remote_audio_enabled);
     let cfg_mic = Arc::clone(&mic_enabled);
+    let wd_for_in = Arc::clone(&session_privacy_watchdog);
+    let cfg_privacy_for_in = Arc::clone(&privacy_cfg_state);
+    let rev_for_in = Arc::clone(&privacy_rev);
+    let status_tx_for_in = privacy_status_tx.clone();
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pull_stop = Arc::clone(&stop_flag);
     let pull_in_progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -505,6 +625,10 @@ async fn handle_live_client(
                     let kind = hdr[1];
                     let a = i32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
                     let b = i32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]);
+                    if wd_for_in.is_privacy_active() {
+                        wd_for_in.on_heartbeat(crate::imp::standby_loop::monotonic_now_ms());
+                        platform::privacy_heartbeat();
+                    }
                     if kind == INPUT_SET_CONFIG {
                         if a >= 640 {
                             let nw = a.clamp(640, 3840) as u32;
@@ -513,7 +637,7 @@ async fn handle_live_client(
                         }
                         if b >= 15 {
                             cfg_fps.store(
-                                b.clamp(15, 144) as u32,
+                                b.clamp(15, 240) as u32,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
                         }
@@ -537,13 +661,74 @@ async fn handle_live_client(
                         } else {
                             let nw = a.clamp(1280, 3840) as u32;
                             let nh = ((b as u32) >> 16).clamp(720, 2160);
-                            let nfps = ((b as u32) & 0xFFFF).clamp(15, 144);
+                            let nfps = ((b as u32) & 0xFFFF).clamp(15, 240);
                             cfg_w.store(nw, std::sync::atomic::Ordering::Relaxed);
                             cfg_h.store(nh, std::sync::atomic::Ordering::Relaxed);
                             cfg_fps.store(nfps, std::sync::atomic::Ordering::Relaxed);
                             cfg_super.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         cfg_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if kind == INPUT_SET_PRIVACY_MODE {
+                        if let Some((mode, style, flags)) =
+                            zb_proto::PrivacyCtrlFrame::unpack_compact_u32(a as u32)
+                        {
+                            let block_local =
+                                (flags & zb_proto::PRIVACY_FLAG_BLOCK_LOCAL_INPUT) != 0;
+                            let (img_path, caption) = {
+                                let mut st = cfg_privacy_for_in
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st.style = style;
+                                st.block_local_input = block_local;
+                                (st.image_path.clone(), st.caption.clone())
+                            };
+                            let wd_clone = Arc::clone(&wd_for_in);
+                            let status_tx = status_tx_for_in.clone();
+                            let rev_gen = Arc::clone(&rev_for_in);
+                            tokio::task::spawn_blocking(move || {
+                                let now_ms = crate::imp::standby_loop::monotonic_now_ms();
+                                if mode.is_active() {
+                                    let applied = platform::privacy_apply(
+                                        mode,
+                                        style,
+                                        block_local,
+                                        img_path.as_deref(),
+                                        &caption,
+                                    );
+                                    if applied {
+                                        wd_clone.activate_mode(mode, style, now_ms);
+                                    } else {
+                                        wd_clone.deactivate();
+                                    }
+                                    let effective = if applied {
+                                        mode
+                                    } else {
+                                        zb_proto::PrivacyMode::Off
+                                    };
+                                    let rev = rev_gen
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                        .wrapping_add(1);
+                                    let _ = status_tx.try_send(encode_privacy_status_bytes(
+                                        effective,
+                                        style,
+                                        zb_proto::PrivacyRestoreCode::None,
+                                        rev,
+                                    ));
+                                } else {
+                                    wd_clone.deactivate();
+                                    platform::privacy_disable();
+                                    let rev = rev_gen
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                        .wrapping_add(1);
+                                    let _ = status_tx.try_send(encode_privacy_status_bytes(
+                                        zb_proto::PrivacyMode::Off,
+                                        style,
+                                        zb_proto::PrivacyRestoreCode::ManualDisable,
+                                        rev,
+                                    ));
+                                }
+                            });
+                        }
                     } else if kind == INPUT_SET_AUDIO_CONFIG {
                         let want_audio = a != 0;
                         let want_mic = b != 0;
@@ -576,8 +761,13 @@ async fn handle_live_client(
                             let _ = status_tx.try_send(status_pkt);
                         });
                     } else if kind == INPUT_SEND_SAS {
-                        // Remote Ctrl+Alt+Del (SendSAS) penetration: execute on blocking pool
-                        // so input_task never stalls; delegates to Session 0 zb-service pipe if needed.
+                        // Remote Ctrl+Alt+Del (SendSAS) penetration: revoke privacy first per
+                        // AGENTS.md §4.5 so local screen is never left blacked out on Winlogon.
+                        if wd_for_in.is_privacy_active() {
+                            let _ = wd_for_in.force_restore(
+                                crate::imp::standby_loop::PrivacyRestoreReason::EmergencyCtrlAltDel,
+                            );
+                        }
                         tokio::task::spawn_blocking(platform::trigger_send_sas);
                     } else {
                         let (cur_w, cur_h) = platform::screen_dimensions();
@@ -728,8 +918,52 @@ async fn handle_live_client(
                         }
                     }
                 }
+                FRAME_TYPE_PRIVACY_CONFIG => {
+                    let payload_len =
+                        u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+                    if payload_len == 0 || payload_len > MAX_PRIVACY_CONFIG_BYTES {
+                        break;
+                    }
+                    let mut cfg_buf = vec![0u8; payload_len];
+                    if reader.read_exact(&mut cfg_buf).await.is_err() {
+                        break;
+                    }
+                    let wd_clone = Arc::clone(&wd_for_in);
+                    let cfg_state = Arc::clone(&cfg_privacy_for_in);
+                    tokio::task::spawn_blocking(move || {
+                        if let Some((style, block_local, caption, new_img_path)) =
+                            parse_and_stage_privacy_config(&cfg_buf)
+                        {
+                            let final_img = {
+                                let mut st = cfg_state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.style = style;
+                                st.block_local_input = block_local;
+                                st.caption = caption.clone();
+                                if let Some(p) = new_img_path {
+                                    st.image_path = Some(p);
+                                }
+                                st.image_path.clone()
+                            };
+                            if wd_clone.active_mode() == zb_proto::PrivacyMode::Screensaver {
+                                let _ = platform::privacy_apply(
+                                    zb_proto::PrivacyMode::Screensaver,
+                                    style,
+                                    block_local,
+                                    final_img.as_deref(),
+                                    &caption,
+                                );
+                                wd_clone.on_heartbeat(crate::imp::standby_loop::monotonic_now_ms());
+                                platform::privacy_heartbeat();
+                            }
+                        }
+                    });
+                }
                 FRAME_TYPE_PING => {
-                    // Keepalive ping from client
+                    // Keepalive ping from client feeds the 5000ms privacy watchdog!
+                    if wd_for_in.is_privacy_active() {
+                        wd_for_in.on_heartbeat(crate::imp::standby_loop::monotonic_now_ms());
+                        platform::privacy_heartbeat();
+                    }
                 }
                 _ => break,
             }
@@ -782,7 +1016,7 @@ async fn handle_live_client(
                 .name(format!("zb-live-cap-{idx}"))
                 .spawn(move || {
                     while !cap_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+                        let fps = cap_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 240);
                         let interval_us = 1_000_000u64 / u64::from(fps);
                         let now_us = session_start.elapsed().as_micros() as u64;
                         let slot_us = tick_clock.try_update(
@@ -910,7 +1144,14 @@ async fn handle_live_client(
         if input_task.is_finished() {
             break;
         }
+        // Poll 5000ms privacy watchdog & native emergency-escape state on every cycle.
+        let _ = session_privacy_watchdog.tick(crate::imp::standby_loop::monotonic_now_ms());
+        if session_privacy_watchdog.is_privacy_active() && !platform::privacy_is_active() {
+            let _ = session_privacy_watchdog
+                .force_restore(crate::imp::standby_loop::PrivacyRestoreReason::EmergencyHotkey);
+        }
         enum OutPacket {
+            PrivacyStatus(Vec<u8>),
             AudioDown(Vec<u8>),
             ControlAck(Vec<u8>),
             Clipboard(Vec<u8>),
@@ -918,6 +1159,7 @@ async fn handle_live_client(
         }
         let next_out = tokio::select! {
             biased;
+            Some(priv_bytes) = privacy_status_rx.recv() => Some(OutPacket::PrivacyStatus(priv_bytes)),
             Some(audio_bytes) = audio_down_rx.recv() => Some(OutPacket::AudioDown(audio_bytes)),
             Some(ack_bytes) = ack_rx.recv() => Some(OutPacket::ControlAck(ack_bytes)),
             Some(clip_bytes) = clip_rx.recv() => Some(OutPacket::Clipboard(clip_bytes)),
@@ -928,6 +1170,7 @@ async fn handle_live_client(
             break;
         };
         let (ftype, bytes) = match out_pkt {
+            OutPacket::PrivacyStatus(priv_bytes) => (FRAME_TYPE_PRIVACY_STATUS, priv_bytes),
             OutPacket::AudioDown(audio_bytes) => (FRAME_TYPE_AUDIO_DOWN, audio_bytes),
             OutPacket::ControlAck(ack_bytes) => (FRAME_TYPE_FILE, ack_bytes),
             OutPacket::Clipboard(clip_bytes) => (FRAME_TYPE_CLIPBOARD, clip_bytes),
@@ -2231,6 +2474,26 @@ mod platform {
     }
 
     pub fn trigger_send_sas() {}
+
+    pub fn privacy_apply(
+        _mode: zb_proto::PrivacyMode,
+        _style: zb_proto::PrivacyScreensaverStyle,
+        _block_local_input: bool,
+        _image_path: Option<&str>,
+        _caption: &str,
+    ) -> bool {
+        false
+    }
+
+    pub fn privacy_disable() {}
+
+    pub fn privacy_heartbeat() {}
+
+    pub fn privacy_is_active() -> bool {
+        false
+    }
+
+    pub fn privacy_recover_crash_backup() {}
 }
 
 #[cfg(target_os = "windows")]
@@ -3618,16 +3881,31 @@ mod platform {
     type EncPaceUsFn = unsafe extern "C" fn(i64);
     type EncDestroyFn = unsafe extern "C" fn(*mut c_void);
 
-    fn quality_to_bitrate_bps(q: u32) -> u32 {
-        if q >= 90 {
-            55_000_000
-        } else if q >= 80 {
-            38_000_000
-        } else if q >= 65 {
-            24_000_000
+    fn quality_to_bitrate_bps(q: u32, w: u32, h: u32, fps: u32) -> u32 {
+        let is_4k = w >= 3840 || h >= 2160;
+        let is_ultra_fps = fps >= 200;
+        let is_high_fps = fps >= 120;
+        let base = if is_4k && is_high_fps {
+            110_000_000u32
+        } else if is_4k {
+            68_000_000u32
+        } else if is_ultra_fps {
+            65_000_000u32
+        } else if is_high_fps {
+            50_000_000u32
         } else {
-            14_000_000
-        }
+            32_000_000u32
+        };
+        let scale_pct = if q >= 90 {
+            110u64
+        } else if q >= 80 {
+            90u64
+        } else if q >= 65 {
+            65u64
+        } else {
+            42u64
+        };
+        ((u64::from(base) * scale_pct) / 100).clamp(8_000_000, 120_000_000) as u32
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3680,9 +3958,9 @@ mod platform {
 
         let init_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
         let init_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
-        let init_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+        let init_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 240);
         let init_q = target_q.load(std::sync::atomic::Ordering::Relaxed);
-        let init_br = quality_to_bitrate_bps(init_q);
+        let init_br = quality_to_bitrate_bps(init_q, init_w, init_h, init_fps);
         let init_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: Valid function pointer from zb_live_h264.dll.
         let initial_enc = unsafe { create_ex_fn(init_w, init_h, init_fps, init_br, i32::from(init_super)) };
@@ -3753,9 +4031,12 @@ mod platform {
                     let frame_start = Instant::now();
                     let want_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
                     let want_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
-                    let want_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 144);
+                    let want_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 240);
                     let want_br = quality_to_bitrate_bps(
                         target_q.load(std::sync::atomic::Ordering::Relaxed),
+                        want_w,
+                        want_h,
+                        want_fps,
                     );
                     let want_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -3803,7 +4084,7 @@ mod platform {
                         force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     let need_idr = force_idr.swap(false, std::sync::atomic::Ordering::Relaxed);
-                    let timeout_ms = (1000 / cur_fps).clamp(4, 33);
+                    let timeout_ms = (1000 / cur_fps).clamp(2, 33);
                     // SAFETY: `enc` is non-null and `out_buf` has `out_buf.len()` writable bytes.
                     let n = unsafe {
                         step_fn(
@@ -3946,6 +4227,109 @@ mod platform {
             }
         }
     }
+
+    type PrivacyApplyFn =
+        unsafe extern "C" fn(u8, u8, u8, *const u8, *const u8) -> i32;
+    type PrivacyDisableFn = unsafe extern "C" fn() -> i32;
+    type PrivacyHeartbeatFn = unsafe extern "C" fn();
+    type PrivacyIsActiveFn = unsafe extern "C" fn() -> i32;
+    type PrivacyRecoverBackupFn = unsafe extern "C" fn() -> i32;
+
+    pub fn privacy_apply(
+        mode: zb_proto::PrivacyMode,
+        style: zb_proto::PrivacyScreensaverStyle,
+        block_local_input: bool,
+        image_path: Option<&str>,
+        caption: &str,
+    ) -> bool {
+        let Some(hmod) = load_live_h264_module() else {
+            return false;
+        };
+        let img_c = image_path
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let cap_c = std::ffi::CString::new(caption).ok();
+        // SAFETY: Valid dynamic symbol lookup and null-terminated UTF-8 pointers into zb_live_h264.dll.
+        unsafe {
+            let p_fn = GetProcAddress(hmod, c"zb_win_live_privacy_apply".as_ptr().cast::<u8>());
+            if p_fn.is_null() {
+                return false;
+            }
+            let f = std::mem::transmute::<*const c_void, PrivacyApplyFn>(p_fn);
+            let img_ptr = img_c
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<u8>());
+            let cap_ptr = cap_c
+                .as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr().cast::<u8>());
+            f(
+                mode as u8,
+                style as u8,
+                u8::from(block_local_input),
+                img_ptr,
+                cap_ptr,
+            ) == 0
+        }
+    }
+
+    pub fn privacy_disable() {
+        let Some(hmod) = load_live_h264_module() else {
+            return;
+        };
+        // SAFETY: Valid dynamic symbol lookup into zb_live_h264.dll.
+        unsafe {
+            let p_fn = GetProcAddress(hmod, c"zb_win_live_privacy_disable".as_ptr().cast::<u8>());
+            if !p_fn.is_null() {
+                let f = std::mem::transmute::<*const c_void, PrivacyDisableFn>(p_fn);
+                let _ = f();
+            }
+        }
+    }
+
+    pub fn privacy_heartbeat() {
+        let Some(hmod) = load_live_h264_module() else {
+            return;
+        };
+        // SAFETY: Valid dynamic symbol lookup into zb_live_h264.dll.
+        unsafe {
+            let p_fn =
+                GetProcAddress(hmod, c"zb_win_live_privacy_heartbeat".as_ptr().cast::<u8>());
+            if !p_fn.is_null() {
+                let f = std::mem::transmute::<*const c_void, PrivacyHeartbeatFn>(p_fn);
+                f();
+            }
+        }
+    }
+
+    pub fn privacy_is_active() -> bool {
+        let Some(hmod) = load_live_h264_module() else {
+            return false;
+        };
+        // SAFETY: Valid dynamic symbol lookup into zb_live_h264.dll.
+        unsafe {
+            let p_fn =
+                GetProcAddress(hmod, c"zb_win_live_privacy_is_active".as_ptr().cast::<u8>());
+            if p_fn.is_null() {
+                return false;
+            }
+            let f = std::mem::transmute::<*const c_void, PrivacyIsActiveFn>(p_fn);
+            f() != 0
+        }
+    }
+
+    pub fn privacy_recover_crash_backup() {
+        let Some(hmod) = load_live_h264_module() else {
+            return;
+        };
+        // SAFETY: Valid dynamic symbol lookup into zb_live_h264.dll.
+        unsafe {
+            let p_fn =
+                GetProcAddress(hmod, c"zb_win_live_privacy_recover_backup".as_ptr().cast::<u8>());
+            if !p_fn.is_null() {
+                let f = std::mem::transmute::<*const c_void, PrivacyRecoverBackupFn>(p_fn);
+                let _ = f();
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -4025,6 +4409,26 @@ mod platform {
     }
 
     pub fn trigger_send_sas() {}
+
+    pub fn privacy_apply(
+        _mode: zb_proto::PrivacyMode,
+        _style: zb_proto::PrivacyScreensaverStyle,
+        _block_local_input: bool,
+        _image_path: Option<&str>,
+        _caption: &str,
+    ) -> bool {
+        false
+    }
+
+    pub fn privacy_disable() {}
+
+    pub fn privacy_heartbeat() {}
+
+    pub fn privacy_is_active() -> bool {
+        false
+    }
+
+    pub fn privacy_recover_crash_backup() {}
 }
 
 #[cfg(test)]

@@ -264,9 +264,10 @@ impl WanAvCoordinator {
 
     /// Adaptive WAN resolution/FPS step-down ladder per technical spec Section 5.2.3:
     /// 1. `< 32 Mbps`: `4K@144 -> 4K@60`
-    /// 2. `< 18 Mbps`: `4K@60 -> 1440p@60` or `1080p@120+ -> 1080p@60`
-    /// 3. `< 8 Mbps`: `1080p@60 -> 720p@60`
-    /// 4. `< 3 Mbps`: drop to `30 fps` (preserve interactive cursor & control channel)
+    /// 2. `< 28 Mbps`: `1080p@240 -> 1080p@144`; `< 22 Mbps`: `1080p@144+ -> 1080p@120`
+    /// 3. `< 18 Mbps`: `4K@60 -> 1440p@60` or `1080p@120+ -> 1080p@60`
+    /// 4. `< 8 Mbps`: `1080p@60 -> 720p@60`
+    /// 5. `< 3 Mbps`: drop to `30 fps` (preserve interactive cursor & control channel)
     pub const fn recommend_adaptive_ladder(
         width: u32,
         height: u32,
@@ -277,6 +278,12 @@ impl WanAvCoordinator {
 
         if available_uplink_kbps < 32_000 && (w > 2560 || h > 1440) && f > 60 {
             f = 60;
+        }
+        if available_uplink_kbps < 28_000 && w <= 2560 && h <= 1440 && f > 144 {
+            f = 144;
+        }
+        if available_uplink_kbps < 22_000 && w <= 2560 && h <= 1440 && f > 120 {
+            f = 120;
         }
         if available_uplink_kbps < 18_000 {
             if w > 2560 || h > 1440 {

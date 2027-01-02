@@ -680,3 +680,89 @@ fn wol_magic_burst_sends_exact_3_packets_over_udp_and_rejects_illegal_macs() {
         .unwrap();
     assert!(listener.recv_from(&mut rx_buf).is_err());
 }
+
+#[test]
+fn v014_b4_host_privacy_modes_and_5s_cad_hotkey_watchdog_sla() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zb_daemon::{
+        DesktopKind, PRIVACY_FORCE_RESTORE_MAX_MS, PRIVACY_HEARTBEAT_TIMEOUT_MS,
+        PrivacyRestoreReason, PrivacyWatchdogConfig,
+    };
+    use zb_proto::{PrivacyMode, PrivacyRestoreCode, PrivacyScreensaverStyle};
+
+    let restore_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&restore_hits);
+    let wd = PrivacyScreenWatchdog::with_restore_callback(
+        PrivacyWatchdogConfig::default(),
+        move |_reason| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+
+    // 1. Activate DisplayOff -> feed heartbeats -> stays active -> 5000ms silence forces restore <= 500ms.
+    wd.activate_mode(
+        PrivacyMode::DisplayOff,
+        PrivacyScreensaverStyle::ObsidianShield,
+        1_000,
+    );
+    assert!(wd.is_privacy_active());
+    assert_eq!(wd.active_mode(), PrivacyMode::DisplayOff);
+    wd.on_heartbeat(4_000);
+    assert_eq!(wd.tick(8_999), None);
+    assert!(wd.is_privacy_active());
+
+    let reason = wd.tick(4_000 + PRIVACY_HEARTBEAT_TIMEOUT_MS);
+    assert_eq!(reason, Some(PrivacyRestoreReason::HeartbeatTimeout));
+    assert!(!wd.is_privacy_active());
+    assert_eq!(wd.active_mode(), PrivacyMode::Off);
+    assert_eq!(
+        reason.unwrap().to_wire_code(),
+        PrivacyRestoreCode::HeartbeatTimeout
+    );
+    assert!(wd.last_restore_latency_us() <= PRIVACY_FORCE_RESTORE_MAX_MS * 1_000);
+    assert_eq!(restore_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Activate Screensaver with CustomImage -> emergency local hotkey forces restore <= 500ms.
+    wd.activate_mode(
+        PrivacyMode::Screensaver,
+        PrivacyScreensaverStyle::CustomImage,
+        20_000,
+    );
+    assert_eq!(wd.active_mode(), PrivacyMode::Screensaver);
+    assert_eq!(wd.active_style(), PrivacyScreensaverStyle::CustomImage);
+    assert!(wd.on_emergency_hotkey());
+    assert!(!wd.is_privacy_active());
+    assert_eq!(wd.last_restore_reason(), Some(PrivacyRestoreReason::EmergencyHotkey));
+    assert!(wd.last_restore_latency_us() <= PRIVACY_FORCE_RESTORE_MAX_MS * 1_000);
+    assert_eq!(restore_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Activate Screensaver -> 3x Ctrl+Alt+Del forces restore <= 500ms.
+    wd.activate_mode(
+        PrivacyMode::Screensaver,
+        PrivacyScreensaverStyle::SystemMaintenance,
+        30_000,
+    );
+    assert!(!wd.on_cad_pressed(30_100));
+    assert!(!wd.on_cad_pressed(30_300));
+    assert!(wd.on_cad_pressed(30_500));
+    assert!(!wd.is_privacy_active());
+    assert_eq!(
+        wd.last_restore_reason(),
+        Some(PrivacyRestoreReason::EmergencyCtrlAltDel)
+    );
+    assert_eq!(restore_hits.load(Ordering::SeqCst), 3);
+
+    // 4. Activate DisplayOff -> UAC / Winlogon secure desktop switch forces restore <= 500ms.
+    wd.activate_mode(
+        PrivacyMode::DisplayOff,
+        PrivacyScreensaverStyle::ObsidianShield,
+        40_000,
+    );
+    assert!(wd.on_secure_desktop_transition(DesktopKind::UacSecure));
+    assert!(!wd.is_privacy_active());
+    assert_eq!(
+        wd.last_restore_reason(),
+        Some(PrivacyRestoreReason::SecureDesktopSwitch)
+    );
+    assert_eq!(restore_hits.load(Ordering::SeqCst), 4);
+}

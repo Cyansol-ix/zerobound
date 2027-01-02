@@ -501,6 +501,45 @@ pub unsafe extern "C" fn zb_p2p_start_session_json(config_json: *const c_char) -
     }
 }
 
+/// Sets Host Privacy Mode (`0=Off`, `1=DisplayOff`, `2=Screensaver`) and screensaver style
+/// (`0=ObsidianShield`, `1=SystemMaintenance`, `2=FocusWave`, `3=CustomImage`) on `session_id`.
+///
+/// # Safety
+/// `handle` must point to a live `ZbFfiRuntimeHandle` created by `zb_ffi_runtime_create`.
+#[no_mangle]
+pub unsafe extern "C" fn zb_ffi_set_privacy_mode(
+    handle: *mut ZbFfiRuntimeHandle,
+    session_id: u64,
+    mode: u8,
+    style: u8,
+    block_local_input: u8,
+) -> i32 {
+    if handle.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let Some(parsed_mode) = zb_proto::PrivacyMode::from_u8(mode) else {
+        return ZB_FFI_ERR_INVALID_ARG;
+    };
+    let Some(parsed_style) = zb_proto::PrivacyScreensaverStyle::from_u8(style) else {
+        return ZB_FFI_ERR_INVALID_ARG;
+    };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` is non-null and guaranteed live by caller contract.
+        let h = unsafe { &*handle };
+        match h.runtime.set_privacy_mode(
+            session_id,
+            parsed_mode,
+            parsed_style,
+            block_local_input != 0,
+        ) {
+            Ok(_) => ZB_FFI_OK,
+            Err(FfiError::SessionNotFound(_)) => ZB_FFI_ERR_SESSION_NOT_FOUND,
+            Err(_) => ZB_FFI_ERR_INVALID_ARG,
+        }
+    }));
+    res.unwrap_or(ZB_FFI_ERR_PANIC)
+}
+
 /// Polls the live status JSON of an active P2P session (`state`, `linkBadge`, `rttMs`,
 /// `peerAddr`, `localTunnelPort`, `relayBridgePort`, `needRelay`, `upgradedToP2p`, `error`).
 #[no_mangle]

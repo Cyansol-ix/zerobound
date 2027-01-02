@@ -20,8 +20,8 @@ use zb_net::{
     StandbyHeartbeatFrame, StandbySignalClient,
 };
 use zb_proto::{
-    ArenaSlabPool, DEFAULT_MEDIA_UDP_PORT, DeviceId, MAX_MEDIA_UDP_PORT, PathState, ProtoError,
-    SIGNAL_HEARTBEAT_INTERVAL_SEC,
+    ArenaSlabPool, DEFAULT_MEDIA_UDP_PORT, DeviceId, MAX_MEDIA_UDP_PORT, PathState, PrivacyMode,
+    PrivacyRestoreCode, PrivacyScreensaverStyle, ProtoError, SIGNAL_HEARTBEAT_INTERVAL_SEC,
 };
 
 /// Delay after returning to standby before dropping and returning the 6.0 MiB `ArenaSlabPool`
@@ -37,8 +37,24 @@ pub enum PrivacyRestoreReason {
     NormalSessionEnd,
     HeartbeatTimeout,
     EmergencyCtrlAltDel,
+    EmergencyHotkey,
     AgentCrashDetected,
     SecureDesktopSwitch,
+}
+
+impl PrivacyRestoreReason {
+    /// Maps the daemon restore reason to the compact wire [`PrivacyRestoreCode`].
+    #[inline]
+    pub const fn to_wire_code(self) -> PrivacyRestoreCode {
+        match self {
+            Self::NormalSessionEnd => PrivacyRestoreCode::SessionDisconnect,
+            Self::HeartbeatTimeout => PrivacyRestoreCode::HeartbeatTimeout,
+            Self::EmergencyCtrlAltDel => PrivacyRestoreCode::EmergencyCtrlAltDel,
+            Self::EmergencyHotkey => PrivacyRestoreCode::EmergencyHotkey,
+            Self::AgentCrashDetected => PrivacyRestoreCode::SessionDisconnect,
+            Self::SecureDesktopSwitch => PrivacyRestoreCode::SecureDesktopSwitch,
+        }
+    }
 }
 
 /// Callback invoked synchronously when `PrivacyScreenWatchdog` forces physical display restoration.
@@ -52,11 +68,13 @@ pub fn monotonic_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Hardware-safety watchdog enforcing the `5000 ms` heartbeat timeout and `3x Ctrl+Alt+Del`
-/// emergency escape hatch for physical privacy screen mode (`<= 500 ms` force-restore SLA).
+/// Hardware-safety watchdog enforcing the `5000 ms` heartbeat timeout and `3x Ctrl+Alt+Del` /
+/// emergency local hotkey escape hatch for physical privacy mode (`<= 500 ms` force-restore SLA).
 pub struct PrivacyScreenWatchdog {
     config: PrivacyWatchdogConfig,
     privacy_active: AtomicBool,
+    active_mode: AtomicU8,
+    active_style: AtomicU8,
     last_heartbeat_ms: AtomicU64,
     cad_press_count: AtomicU8,
     cad_first_press_ms: AtomicU64,
@@ -78,6 +96,8 @@ impl PrivacyScreenWatchdog {
         Self {
             config,
             privacy_active: AtomicBool::new(false),
+            active_mode: AtomicU8::new(PrivacyMode::Off as u8),
+            active_style: AtomicU8::new(PrivacyScreensaverStyle::ObsidianShield as u8),
             last_heartbeat_ms: AtomicU64::new(0),
             cad_press_count: AtomicU8::new(0),
             cad_first_press_ms: AtomicU64::new(0),
@@ -111,8 +131,29 @@ impl PrivacyScreenWatchdog {
         self.config
     }
 
-    /// Activates privacy screen mode and arms the `heartbeat_timeout_ms` watchdog.
+    /// Activates privacy screen mode (`DisplayOff`) and arms the `heartbeat_timeout_ms` watchdog.
     pub fn activate(&self, now_ms: u64) {
+        self.activate_mode(
+            PrivacyMode::DisplayOff,
+            PrivacyScreensaverStyle::ObsidianShield,
+            now_ms,
+        );
+    }
+
+    /// Activates a specific [`PrivacyMode`] + [`PrivacyScreensaverStyle`] and arms the 5s watchdog.
+    /// Passing `PrivacyMode::Off` cleanly deactivates privacy mode.
+    pub fn activate_mode(
+        &self,
+        mode: PrivacyMode,
+        style: PrivacyScreensaverStyle,
+        now_ms: u64,
+    ) {
+        if !mode.is_active() {
+            self.deactivate();
+            return;
+        }
+        self.active_mode.store(mode as u8, Ordering::Release);
+        self.active_style.store(style as u8, Ordering::Release);
         self.last_heartbeat_ms.store(now_ms, Ordering::Release);
         self.cad_press_count.store(0, Ordering::Release);
         self.cad_first_press_ms.store(0, Ordering::Release);
@@ -122,11 +163,30 @@ impl PrivacyScreenWatchdog {
     /// Cleanly deactivates privacy screen mode without recording an emergency fault.
     pub fn deactivate(&self) {
         self.privacy_active.store(false, Ordering::Release);
+        self.active_mode
+            .store(PrivacyMode::Off as u8, Ordering::Release);
         self.cad_press_count.store(0, Ordering::Release);
         self.cad_first_press_ms.store(0, Ordering::Release);
     }
 
-    /// Returns `true` while physical displays are blanked in privacy mode.
+    /// Returns the active [`PrivacyMode`] (`Off` / `DisplayOff` / `Screensaver`).
+    #[inline]
+    pub fn active_mode(&self) -> PrivacyMode {
+        if !self.is_privacy_active() {
+            return PrivacyMode::Off;
+        }
+        PrivacyMode::from_u8(self.active_mode.load(Ordering::Acquire))
+            .unwrap_or(PrivacyMode::Off)
+    }
+
+    /// Returns the active [`PrivacyScreensaverStyle`].
+    #[inline]
+    pub fn active_style(&self) -> PrivacyScreensaverStyle {
+        PrivacyScreensaverStyle::from_u8(self.active_style.load(Ordering::Acquire))
+            .unwrap_or(PrivacyScreensaverStyle::ObsidianShield)
+    }
+
+    /// Returns `true` while physical displays are blanked or covered in privacy mode.
     #[inline]
     pub fn is_privacy_active(&self) -> bool {
         self.privacy_active.load(Ordering::Acquire)
@@ -137,6 +197,16 @@ impl PrivacyScreenWatchdog {
         if self.is_privacy_active() {
             self.last_heartbeat_ms.store(now_ms, Ordering::Release);
         }
+    }
+
+    /// Immediately exits privacy mode upon receiving the local emergency escape hotkey
+    /// (`Ctrl+Shift+Alt+Esc` / `Ctrl+Alt+P` on Windows; `Cmd+Opt+Ctrl+Esc` / `Ctrl+Opt+P` on macOS).
+    pub fn on_emergency_hotkey(&self) -> bool {
+        if !self.is_privacy_active() {
+            return false;
+        }
+        self.force_restore(PrivacyRestoreReason::EmergencyHotkey);
+        true
     }
 
     /// Records a local physical `Ctrl+Alt+Del` press. Once `cad_emergency_exit_count` (default 3)
@@ -192,6 +262,8 @@ impl PrivacyScreenWatchdog {
     pub fn force_restore(&self, reason: PrivacyRestoreReason) -> Duration {
         let start = Instant::now();
         let was_active = self.privacy_active.swap(false, Ordering::AcqRel);
+        self.active_mode
+            .store(PrivacyMode::Off as u8, Ordering::Release);
         self.cad_press_count.store(0, Ordering::Release);
         self.cad_first_press_ms.store(0, Ordering::Release);
 

@@ -429,6 +429,18 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                     },
                     onIdrRequested = { reason ->
                         notifyNativeIdrRequested(reason)
+                    },
+                    onPrivacyStatus = { mode, style, reason ->
+                        mainHandler.post {
+                            liveVideoChannel?.invokeMethod(
+                                "onPrivacyStatus",
+                                mapOf(
+                                    "mode" to mode,
+                                    "style" to style,
+                                    "reason" to reason
+                                )
+                            )
+                        }
                     }
                 )
                 liveClient = client
@@ -499,6 +511,30 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 val a = (call.argument<Number>("a"))?.toInt() ?: 0
                 val b = (call.argument<Number>("b"))?.toInt() ?: 0
                 liveClient?.sendInput(kind, a, b)
+                result.success(null)
+            }
+
+            "sendPing" -> {
+                liveClient?.sendPing()
+                result.success(null)
+            }
+
+            "sendPrivacyConfig" -> {
+                val payload = call.argument<ByteArray>("payload")
+                if (payload != null && payload.isNotEmpty()) {
+                    liveClient?.sendPrivacyConfig(payload)
+                }
+                result.success(null)
+            }
+
+            "configureHighRefresh" -> {
+                val fps = (call.argument<Number>("targetFps"))?.toFloat() ?: targetStreamFps
+                targetStreamFps = fps.coerceIn(30.0f, 240.0f)
+                currentSurface?.let { s ->
+                    if (s.isValid) {
+                        applySurfaceFrameRateHint(s, targetStreamFps)
+                    }
+                }
                 result.success(null)
             }
 

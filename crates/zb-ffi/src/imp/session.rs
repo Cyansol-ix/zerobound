@@ -47,11 +47,14 @@ use zb_net::{
     TELEMETRY_MSG_CLOCK_SYNC_REQ, TELEMETRY_MSG_CLOCK_SYNC_RESP,
 };
 use zb_proto::{
-    parse_cursor_update, parse_outer_header, parse_telemetry_packet, parse_video_header,
-    slot_payload_slice, write_outer_header, write_telemetry_packet, ArenaSlabPool, ChannelId,
-    ColorSpace, EncodingProfileMode, FrameTimestamp, NetPathType, OuterFlags, OuterHeader,
-    OwnedSpscConsumer, OwnedSpscProducer, PacketSlot, PathProfile, PixelFormat, SpscRingBuffer,
-    VideoCodecType, DEFAULT_MEDIA_UDP_PORT, MAX_MEDIA_UDP_PORT, RELAY_SILENT_UPGRADE_INTERVAL_SEC,
+    parse_control_header, parse_cursor_update, parse_outer_header, parse_telemetry_packet,
+    parse_video_header, slot_payload_slice, write_control_header, write_outer_header,
+    write_telemetry_packet, ArenaSlabPool, ChannelId, ColorSpace, ControlFrameType,
+    ControlStreamHeader, EncodingProfileMode, FrameTimestamp, NetPathType, OuterFlags, OuterHeader,
+    OwnedSpscConsumer, OwnedSpscProducer, PacketSlot, PathProfile, PixelFormat, PrivacyCtrlFrame,
+    PrivacyMode, PrivacyRestoreCode, PrivacyScreensaverStyle, SpscRingBuffer, VideoCodecType,
+    DEFAULT_MEDIA_UDP_PORT, MAX_MEDIA_UDP_PORT, PRIVACY_CTRL_FRAME_BYTES,
+    PRIVACY_FLAG_HEARTBEAT_KEEPALIVE, RELAY_SILENT_UPGRADE_INTERVAL_SEC,
 };
 
 use crate::contract::{
@@ -391,6 +394,14 @@ struct ClientSessionEntry {
     metrics: Arc<SessionMetricsAtomics>,
     input_sent_total: Arc<AtomicU64>,
     audio_uplink_sent_total: Arc<AtomicU64>,
+    privacy_mode: AtomicU8,
+    privacy_style: AtomicU8,
+    privacy_block_local_input: AtomicBool,
+    privacy_revision: AtomicU16,
+    privacy_last_restore_code: AtomicU8,
+    privacy_pending_tx: AtomicBool,
+    privacy_notify: Arc<Notify>,
+    privacy_frames_sent: Arc<AtomicU64>,
     release_all_sent: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     io_task: RwLock<Option<JoinHandle<()>>>,
@@ -675,6 +686,50 @@ impl ZbClientRuntime {
         Ok(session.audio_uplink_sent_total.load(Ordering::Acquire))
     }
 
+    /// Sets the remote Host Privacy Mode (`Off` / `DisplayOff` / `Screensaver`) and visual
+    /// screensaver style on `session_id`, queuing an encrypted `0x04` (`PrivacyScreenCtrl`)
+    /// command frame and arming the `1500 ms` watchdog keepalive cadence when active.
+    pub fn set_privacy_mode(
+        &self,
+        session_id: u64,
+        mode: PrivacyMode,
+        style: PrivacyScreensaverStyle,
+        block_local_input: bool,
+    ) -> Result<u16, FfiError> {
+        let session = self.get_session(session_id)?;
+        session.privacy_mode.store(mode as u8, Ordering::Release);
+        session.privacy_style.store(style as u8, Ordering::Release);
+        session
+            .privacy_block_local_input
+            .store(block_local_input, Ordering::Release);
+        if mode.is_active() {
+            session
+                .privacy_last_restore_code
+                .store(PrivacyRestoreCode::None as u8, Ordering::Release);
+        }
+        let rev = session.privacy_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        session.privacy_pending_tx.store(true, Ordering::Release);
+        session.privacy_notify.notify_one();
+        Ok(rev)
+    }
+
+    /// Returns `(mode, style, last_restore_code, frames_sent)` for the session's Host Privacy Mode.
+    pub fn get_privacy_state(
+        &self,
+        session_id: u64,
+    ) -> Result<(PrivacyMode, PrivacyScreensaverStyle, PrivacyRestoreCode, u64), FfiError> {
+        let session = self.get_session(session_id)?;
+        let mode = PrivacyMode::from_u8(session.privacy_mode.load(Ordering::Acquire))
+            .unwrap_or(PrivacyMode::Off);
+        let style = PrivacyScreensaverStyle::from_u8(session.privacy_style.load(Ordering::Acquire))
+            .unwrap_or(PrivacyScreensaverStyle::ObsidianShield);
+        let reason =
+            PrivacyRestoreCode::from_u8(session.privacy_last_restore_code.load(Ordering::Acquire))
+                .unwrap_or(PrivacyRestoreCode::None);
+        let sent = session.privacy_frames_sent.load(Ordering::Acquire);
+        Ok((mode, style, reason, sent))
+    }
+
     /// Helper to attach a surface given a raw `usize` address (used by FRB v2).
     pub fn attach_native_surface_addr(
         &self,
@@ -835,6 +890,14 @@ impl ZbClientRuntime {
             metrics: Arc::clone(&metrics),
             input_sent_total: Arc::clone(&input_sent_total),
             audio_uplink_sent_total: Arc::clone(&audio_uplink_sent_total),
+            privacy_mode: AtomicU8::new(PrivacyMode::Off as u8),
+            privacy_style: AtomicU8::new(PrivacyScreensaverStyle::ObsidianShield as u8),
+            privacy_block_local_input: AtomicBool::new(true),
+            privacy_revision: AtomicU16::new(0),
+            privacy_last_restore_code: AtomicU8::new(PrivacyRestoreCode::None as u8),
+            privacy_pending_tx: AtomicBool::new(false),
+            privacy_notify: Arc::new(Notify::new()),
+            privacy_frames_sent: Arc::new(AtomicU64::new(0)),
             release_all_sent: Arc::clone(&release_all_sent),
             shutdown_tx,
             io_task: RwLock::new(None),
@@ -1010,6 +1073,9 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
 
     let input_notify = ctx.input_consumer.notifier();
     let mic_notify = ctx.mic_consumer.notifier();
+    let privacy_notify = Arc::clone(&ctx.entry.privacy_notify);
+    let mut ctrl_stream_seq = 0u32;
+    let mut last_privacy_keepalive_ms = 0u64;
     let mut telemetry_interval =
         tokio::time::interval(Duration::from_millis(TELEMETRY_TICK_INTERVAL_MS));
     telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1024,6 +1090,10 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
         if ctx.input_consumer.has_pending() {
             flush_pending_input_batches(&mut ctx, &mut tx_pool, session_start).await;
             continue;
+        }
+        if ctx.entry.privacy_pending_tx.swap(false, Ordering::AcqRel) {
+            send_privacy_control_frame(&mut ctx, &mut tx_pool, &mut ctrl_stream_seq, false).await;
+            last_privacy_keepalive_ms = session_start.elapsed().as_millis() as u64;
         }
         if ctx.mic_consumer.has_pending() {
             flush_pending_mic_uplink(&mut ctx, &mut tx_pool, session_start).await;
@@ -1042,6 +1112,14 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
             // Priority 1: `0x03` Realtime input (highest network priority, urgent bypass).
             _ = input_notify.notified() => {
                 flush_pending_input_batches(&mut ctx, &mut tx_pool, session_start).await;
+            }
+
+            // Priority 1.2: `0x04` Host Privacy Mode state changes (immediate control dispatch).
+            _ = privacy_notify.notified() => {
+                if ctx.entry.privacy_pending_tx.swap(false, Ordering::AcqRel) {
+                    send_privacy_control_frame(&mut ctx, &mut tx_pool, &mut ctrl_stream_seq, false).await;
+                    last_privacy_keepalive_ms = session_start.elapsed().as_millis() as u64;
+                }
             }
 
             // Priority 1.5: `0x02` Client -> Host microphone voice uplink (zero-alloc AEAD TX).
@@ -1091,8 +1169,10 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
                                         &mut clock_sync,
                                     );
                                 }
-                                ChannelId::ReliableControl
-                                | ChannelId::Handshake
+                                ChannelId::ReliableControl => {
+                                    handle_inbound_reliable_control(&ctx, valid_payload);
+                                }
+                                ChannelId::Handshake
                                 | ChannelId::PunchProbe => {}
                             }
                         }
@@ -1124,6 +1204,19 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
                         },
                     )
                     .await;
+
+                // Keep Host's 5000ms privacy watchdog alive every 1500ms while privacy mode is active.
+                let active_priv =
+                    PrivacyMode::from_u8(ctx.entry.privacy_mode.load(Ordering::Acquire))
+                        .unwrap_or(PrivacyMode::Off);
+                let elapsed_ms = session_start.elapsed().as_millis() as u64;
+                if active_priv.is_active()
+                    && elapsed_ms.saturating_sub(last_privacy_keepalive_ms) >= 1_500
+                {
+                    send_privacy_control_frame(&mut ctx, &mut tx_pool, &mut ctrl_stream_seq, true)
+                        .await;
+                    last_privacy_keepalive_ms = elapsed_ms;
+                }
 
                 // Check Relay -> P2P silent background upgrade eligibility (30s interval).
                 let current_path = ctx.entry.current_net_path();
@@ -1186,6 +1279,75 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
     .await;
 
     ctx.entry.release_all_sent.store(true, Ordering::Release);
+}
+
+async fn send_privacy_control_frame(
+    ctx: &mut SessionIoTaskContext,
+    tx_pool: &mut ArenaSlabPool,
+    ctrl_stream_seq: &mut u32,
+    is_keepalive: bool,
+) {
+    let mode = PrivacyMode::from_u8(ctx.entry.privacy_mode.load(Ordering::Acquire))
+        .unwrap_or(PrivacyMode::Off);
+    let style = PrivacyScreensaverStyle::from_u8(ctx.entry.privacy_style.load(Ordering::Acquire))
+        .unwrap_or(PrivacyScreensaverStyle::ObsidianShield);
+    let block_local = ctx.entry.privacy_block_local_input.load(Ordering::Acquire);
+    let rev = ctx.entry.privacy_revision.load(Ordering::Acquire);
+    let mut frame = PrivacyCtrlFrame::command(mode, style, block_local, rev);
+    if is_keepalive {
+        frame.flags |= PRIVACY_FLAG_HEARTBEAT_KEEPALIVE;
+    }
+    *ctrl_stream_seq = ctrl_stream_seq.wrapping_add(1);
+    let seq = *ctrl_stream_seq;
+    let hdr = ControlStreamHeader {
+        conv_seq: seq,
+        unacked_sn: 0,
+        stream_id: 0,
+        wnd: 64,
+        payload_len: PRIVACY_CTRL_FRAME_BYTES as u16,
+        arq_cmd: 0,
+        frame_type: ControlFrameType::PrivacyScreenCtrl as u8,
+    };
+    let peer = ctx.crypto_session.active_peer_addr();
+    let res = ctx
+        .mux
+        .send_encrypted_from_pool(
+            tx_pool,
+            &mut ctx.crypto_session,
+            ChannelId::ReliableControl,
+            false,
+            peer,
+            |dst| {
+                let hdr_len = write_control_header(&hdr, dst).map_err(MuxError::Proto)?;
+                let body_len = frame
+                    .encode(&mut dst[hdr_len..])
+                    .map_err(MuxError::Proto)?;
+                Ok(hdr_len + body_len)
+            },
+        )
+        .await;
+    if res.is_ok() {
+        ctx.entry.privacy_frames_sent.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn handle_inbound_reliable_control(ctx: &SessionIoTaskContext, payload: &[u8]) {
+    let Ok((hdr, body)) = parse_control_header(payload) else {
+        return;
+    };
+    if hdr.frame_type == ControlFrameType::PrivacyScreenCtrl as u8 {
+        if let Ok(frame) = PrivacyCtrlFrame::decode(body) {
+            ctx.entry
+                .privacy_mode
+                .store(frame.mode as u8, Ordering::Release);
+            ctx.entry
+                .privacy_style
+                .store(frame.style as u8, Ordering::Release);
+            ctx.entry
+                .privacy_last_restore_code
+                .store(frame.restore_code as u8, Ordering::Release);
+        }
+    }
 }
 
 async fn flush_pending_mic_uplink(

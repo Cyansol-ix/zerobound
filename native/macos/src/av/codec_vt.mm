@@ -467,6 +467,37 @@ ZbMacStatus ensure_decoder_session(ZbVtDecoderState* st, bool params_changed) {
         const size_t sizes[3] = {st->vps.size(), st->sps.size(), st->pps.size()};
         fmt_status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             kCFAllocatorDefault, 3, ptrs, sizes, 4, nullptr, &new_fmt);
+    } else if (st->codec == kCodecAv1) {
+        if (st->width == 0 || st->height == 0) {
+            return ZB_MAC_ERR_INVALID_ARG;
+        }
+        if (st->session != nullptr && !params_changed) {
+            return ZB_MAC_OK;
+        }
+        NSDictionary* av1_ext = nil;
+        if (!st->sps.empty()) {
+            // st->sps holds the raw AV1 Sequence Header OBU used to construct av1C.
+            std::vector<uint8_t> av1c;
+            av1c.reserve(4 + st->sps.size());
+            av1c.push_back(0x81); // marker=1, version=1
+            av1c.push_back(0x0C); // seq_profile=0 (Main), seq_level_idx_0=12 (5.0)
+            av1c.push_back(0x0C); // tier=0, high_bitdepth=0, monochrome=0, subsampling=4:2:0
+            av1c.push_back(0x00);
+            av1c.insert(av1c.end(), st->sps.begin(), st->sps.end());
+            NSData* av1c_data = [NSData dataWithBytes:av1c.data() length:av1c.size()];
+            av1_ext = @{
+                (__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : @{
+                    @"av1C" : av1c_data,
+                },
+            };
+        }
+        fmt_status = CMVideoFormatDescriptionCreate(
+            kCFAllocatorDefault,
+            kCMVideoCodecType_AV1,
+            static_cast<int32_t>(st->width),
+            static_cast<int32_t>(st->height),
+            (__bridge CFDictionaryRef)av1_ext,
+            &new_fmt);
     } else {
         return ZB_MAC_ERR_UNSUPPORTED;
     }
@@ -813,10 +844,7 @@ ZbMacStatus zb_mac_vt_decoder_create(uint8_t codec, uint32_t width, uint32_t hei
     } else if (codec == kCodecH264) {
         cm_codec = kCMVideoCodecType_H264;
     } else if (codec == kCodecAv1) {
-        if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
-            return ZB_MAC_ERR_DECODER_UNAVAILABLE;
-        }
-        return ZB_MAC_ERR_UNSUPPORTED;
+        cm_codec = kCMVideoCodecType_AV1;
     } else {
         return ZB_MAC_ERR_INVALID_ARG;
     }
@@ -856,58 +884,71 @@ ZbMacStatus zb_mac_vt_decoder_decode(
     st->avcc_buf.clear();
     bool params_changed = false;
 
-    size_t sc_pos = 0;
-    size_t nal_pos = 0;
-    if (!find_next_start_code(au_data, au_len, 0, &sc_pos, &nal_pos)) {
-        return ZB_MAC_ERR_INVALID_ARG;
-    }
+    if (st->codec == kCodecAv1) {
+        // AV1 streams arrive as OBU sequences (not Annex-B start-code NALUs).
+        // Detect leading Sequence Header OBU (obu_type == 1) to refresh av1C when present.
+        if (au_len >= 2) {
+            const uint8_t obu_type = (au_data[0] >> 3) & 0x0Fu;
+            if (obu_type == 1u) {
+                const size_t seq_cap = std::min<size_t>(au_len, 64u);
+                params_changed |= update_param_set(st->sps, au_data, seq_cap);
+            }
+        }
+        st->avcc_buf.assign(au_data, au_data + au_len);
+    } else {
+        size_t sc_pos = 0;
+        size_t nal_pos = 0;
+        if (!find_next_start_code(au_data, au_len, 0, &sc_pos, &nal_pos)) {
+            return ZB_MAC_ERR_INVALID_ARG;
+        }
 
-    while (nal_pos < au_len) {
-        size_t next_sc = au_len;
-        size_t next_nal = au_len;
-        const bool has_next = find_next_start_code(au_data, au_len, nal_pos, &next_sc, &next_nal);
-        size_t nal_end = has_next ? next_sc : au_len;
-        while (nal_end > nal_pos && au_data[nal_end - 1] == 0x00) {
-            // Trim trailing emulation/padding zero bytes before next start code.
-            if (has_next) {
-                --nal_end;
-            } else {
+        while (nal_pos < au_len) {
+            size_t next_sc = au_len;
+            size_t next_nal = au_len;
+            const bool has_next = find_next_start_code(au_data, au_len, nal_pos, &next_sc, &next_nal);
+            size_t nal_end = has_next ? next_sc : au_len;
+            while (nal_end > nal_pos && au_data[nal_end - 1] == 0x00) {
+                // Trim trailing emulation/padding zero bytes before next start code.
+                if (has_next) {
+                    --nal_end;
+                } else {
+                    break;
+                }
+            }
+            const size_t nal_len = nal_end - nal_pos;
+            const uint8_t* nal_ptr = au_data + nal_pos;
+
+            if (nal_len > 0) {
+                if (st->codec == kCodecH264) {
+                    const uint8_t nal_type = nal_ptr[0] & 0x1F;
+                    if (nal_type == 7) {
+                        params_changed |= update_param_set(st->sps, nal_ptr, nal_len);
+                    } else if (nal_type == 8) {
+                        params_changed |= update_param_set(st->pps, nal_ptr, nal_len);
+                    } else if (nal_type != 9) {
+                        append_be32(st->avcc_buf, static_cast<uint32_t>(nal_len));
+                        st->avcc_buf.insert(st->avcc_buf.end(), nal_ptr, nal_ptr + nal_len);
+                    }
+                } else if (st->codec == kCodecHevc) {
+                    const uint8_t nal_type = (nal_ptr[0] >> 1) & 0x3F;
+                    if (nal_type == 32) {
+                        params_changed |= update_param_set(st->vps, nal_ptr, nal_len);
+                    } else if (nal_type == 33) {
+                        params_changed |= update_param_set(st->sps, nal_ptr, nal_len);
+                    } else if (nal_type == 34) {
+                        params_changed |= update_param_set(st->pps, nal_ptr, nal_len);
+                    } else if (nal_type != 35) {
+                        append_be32(st->avcc_buf, static_cast<uint32_t>(nal_len));
+                        st->avcc_buf.insert(st->avcc_buf.end(), nal_ptr, nal_ptr + nal_len);
+                    }
+                }
+            }
+
+            if (!has_next) {
                 break;
             }
+            nal_pos = next_nal;
         }
-        const size_t nal_len = nal_end - nal_pos;
-        const uint8_t* nal_ptr = au_data + nal_pos;
-
-        if (nal_len > 0) {
-            if (st->codec == kCodecH264) {
-                const uint8_t nal_type = nal_ptr[0] & 0x1F;
-                if (nal_type == 7) {
-                    params_changed |= update_param_set(st->sps, nal_ptr, nal_len);
-                } else if (nal_type == 8) {
-                    params_changed |= update_param_set(st->pps, nal_ptr, nal_len);
-                } else if (nal_type != 9) {
-                    append_be32(st->avcc_buf, static_cast<uint32_t>(nal_len));
-                    st->avcc_buf.insert(st->avcc_buf.end(), nal_ptr, nal_ptr + nal_len);
-                }
-            } else if (st->codec == kCodecHevc) {
-                const uint8_t nal_type = (nal_ptr[0] >> 1) & 0x3F;
-                if (nal_type == 32) {
-                    params_changed |= update_param_set(st->vps, nal_ptr, nal_len);
-                } else if (nal_type == 33) {
-                    params_changed |= update_param_set(st->sps, nal_ptr, nal_len);
-                } else if (nal_type == 34) {
-                    params_changed |= update_param_set(st->pps, nal_ptr, nal_len);
-                } else if (nal_type != 35) {
-                    append_be32(st->avcc_buf, static_cast<uint32_t>(nal_len));
-                    st->avcc_buf.insert(st->avcc_buf.end(), nal_ptr, nal_ptr + nal_len);
-                }
-            }
-        }
-
-        if (!has_next) {
-            break;
-        }
-        nal_pos = next_nal;
     }
 
     @autoreleasepool {

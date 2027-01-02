@@ -284,6 +284,24 @@ pub fn disconnect_host(session_id: u64) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Enables or disables Host Privacy Mode (`0=Off`, `1=DisplayOff`, `2=Screensaver`) and
+/// screensaver style (`0=ObsidianShield`, `1=SystemMaintenance`, `2=FocusWave`, `3=CustomImage`).
+#[frb(sync)]
+pub fn set_privacy_mode(
+    session_id: u64,
+    mode: u8,
+    style: u8,
+    block_local_input: bool,
+) -> Result<u16, String> {
+    let parsed_mode = zb_proto::PrivacyMode::from_u8(mode)
+        .ok_or_else(|| format!("invalid privacy mode: {mode}"))?;
+    let parsed_style = zb_proto::PrivacyScreensaverStyle::from_u8(style)
+        .ok_or_else(|| format!("invalid privacy screensaver style: {style}"))?;
+    global_runtime()
+        .set_privacy_mode(session_id, parsed_mode, parsed_style, block_local_input)
+        .map_err(|e| e.to_string())
+}
+
 /// Enables or disables Client -> Host `0x02` microphone uplink on `session_id`.
 #[frb(sync)]
 pub fn set_mic_enabled(session_id: u64, enabled: bool) -> Result<(), String> {

@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import UniformTypeIdentifiers
 
 /// Main macOS window hosting a two-layer zero-copy view hierarchy:
 /// 1. Bottom layer: `ZBMetalVideoView` (`CAMetalLayer` bound directly to `zb-ffi` / Metal renderer).
@@ -97,6 +98,36 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         case "resizeSurface":
             videoView.updateDrawableGeometry()
             result(nil)
+
+        case "configureHighRefresh":
+            let targetFps = (args["targetFps"] as? NSNumber)?.intValue ?? 120
+            let vrrLowLatency = (args["vrrLowLatency"] as? Bool) ?? true
+            videoView.configureHighRefresh(targetFps: targetFps, vrrLowLatency: vrrLowLatency)
+            result(nil)
+
+        case "pickPrivacyImage":
+            DispatchQueue.main.async {
+                let panel = NSOpenPanel()
+                panel.title = "选择隐私屏保图片"
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.allowsMultipleSelection = false
+                if #available(macOS 11.0, *) {
+                    var types: [UTType] = [.png, .jpeg, .bmp]
+                    if let webp = UTType("org.webmproject.webp") {
+                        types.append(webp)
+                    }
+                    panel.allowedContentTypes = types
+                } else {
+                    panel.allowedFileTypes = ["png", "jpg", "jpeg", "bmp", "webp"]
+                }
+                let resp = panel.runModal()
+                if resp == .OK, let url = panel.url {
+                    result(url.path)
+                } else {
+                    result(nil)
+                }
+            }
 
         case "setRelativePointerLock":
             let enabled = (args["enabled"] as? Bool) ?? false

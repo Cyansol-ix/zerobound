@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io' show File, Platform;
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
@@ -183,6 +184,42 @@ typedef _WinBoolToggleNative = ffi.Int32 Function(ffi.Int32);
 typedef _WinBoolToggleDart = int Function(int);
 typedef _WinTrayConfigNative = ffi.Void Function(ffi.Int32, ffi.Int32);
 typedef _WinTrayConfigDart = void Function(int, int);
+typedef _SetMenuExtrasNative = ffi.Void Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Int32,
+  ffi.Int32,
+);
+typedef _SetMenuExtrasDart = void Function(
+  ffi.Pointer<ffi.Void>,
+  int,
+  int,
+);
+typedef _SendPingNative = ffi.Int32 Function(ffi.Pointer<ffi.Void>);
+typedef _SendPingDart = int Function(ffi.Pointer<ffi.Void>);
+typedef _SendPrivacyConfigNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Uint32,
+);
+typedef _SendPrivacyConfigDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Uint8>,
+  int,
+);
+typedef _PollPrivacyStatusNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+);
+typedef _PollPrivacyStatusDart = int Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+  ffi.Pointer<ffi.Int32>,
+);
+typedef _PickImageFileNative = ffi.Int32 Function(ffi.Pointer<ffi.Uint8>, ffi.Uint32);
+typedef _PickImageFileDart = int Function(ffi.Pointer<ffi.Uint8>, int);
 
 typedef _MallocNative = ffi.Pointer<ffi.Void> Function(ffi.Size);
 typedef _MallocDart = ffi.Pointer<ffi.Void> Function(int);
@@ -248,8 +285,13 @@ class WinNativeViewer {
     _SetViewOnlyDart? setViewOnlyFn,
     _SetAudioConfigDart? setAudioConfigFn,
     _PollAudioStatusDart? pollAudioStatusFn,
+    _SetMenuExtrasDart? setMenuExtrasFn,
+    _SendPingDart? sendPingFn,
+    _SendPrivacyConfigDart? sendPrivacyConfigFn,
+    _PollPrivacyStatusDart? pollPrivacyStatusFn,
     required _PollUiEventsDart pollUiEventsFn,
     required _DestroyDart destroyFn,
+    required _MallocDart mallocFn,
     required _FreeDart freeFn,
     required ffi.Pointer<ffi.Void> handle,
     required ffi.Pointer<ffi.Uint32> scratchU32,
@@ -273,8 +315,13 @@ class WinNativeViewer {
         _setViewOnlyFn = setViewOnlyFn,
         _setAudioConfigFn = setAudioConfigFn,
         _pollAudioStatusFn = pollAudioStatusFn,
+        _setMenuExtrasFn = setMenuExtrasFn,
+        _sendPingFn = sendPingFn,
+        _sendPrivacyConfigFn = sendPrivacyConfigFn,
+        _pollPrivacyStatusFn = pollPrivacyStatusFn,
         _pollUiEventsFn = pollUiEventsFn,
         _destroyFn = destroyFn,
+        _mallocFn = mallocFn,
         _freeFn = freeFn,
         _handle = handle,
         _scratchU32 = scratchU32,
@@ -299,8 +346,13 @@ class WinNativeViewer {
   final _SetViewOnlyDart? _setViewOnlyFn;
   final _SetAudioConfigDart? _setAudioConfigFn;
   final _PollAudioStatusDart? _pollAudioStatusFn;
+  final _SetMenuExtrasDart? _setMenuExtrasFn;
+  final _SendPingDart? _sendPingFn;
+  final _SendPrivacyConfigDart? _sendPrivacyConfigFn;
+  final _PollPrivacyStatusDart? _pollPrivacyStatusFn;
   final _PollUiEventsDart _pollUiEventsFn;
   final _DestroyDart _destroyFn;
+  final _MallocDart _mallocFn;
   final _FreeDart _freeFn;
 
   ffi.Pointer<ffi.Void> _handle;
@@ -551,6 +603,41 @@ class WinNativeViewer {
         return null;
       }
 
+      _SetMenuExtrasDart? setMenuExtrasFn;
+      try {
+        setMenuExtrasFn = lib.lookupFunction<_SetMenuExtrasNative, _SetMenuExtrasDart>(
+          'zb_win_viewer_set_menu_extras',
+        );
+      } on Object {
+        setMenuExtrasFn = null;
+      }
+      _SendPingDart? sendPingFn;
+      try {
+        sendPingFn = lib.lookupFunction<_SendPingNative, _SendPingDart>(
+          'zb_win_viewer_send_ping',
+        );
+      } on Object {
+        sendPingFn = null;
+      }
+      _SendPrivacyConfigDart? sendPrivacyConfigFn;
+      try {
+        sendPrivacyConfigFn =
+            lib.lookupFunction<_SendPrivacyConfigNative, _SendPrivacyConfigDart>(
+          'zb_win_viewer_send_privacy_config',
+        );
+      } on Object {
+        sendPrivacyConfigFn = null;
+      }
+      _PollPrivacyStatusDart? pollPrivacyStatusFn;
+      try {
+        pollPrivacyStatusFn =
+            lib.lookupFunction<_PollPrivacyStatusNative, _PollPrivacyStatusDart>(
+          'zb_win_viewer_poll_privacy_status',
+        );
+      } on Object {
+        pollPrivacyStatusFn = null;
+      }
+
       return WinNativeViewer._(
         showFn: showFn,
         sendInputFn: sendInputFn,
@@ -569,8 +656,13 @@ class WinNativeViewer {
         setViewOnlyFn: setViewOnlyFn,
         setAudioConfigFn: setAudioConfigFn,
         pollAudioStatusFn: pollAudioStatusFn,
+        setMenuExtrasFn: setMenuExtrasFn,
+        sendPingFn: sendPingFn,
+        sendPrivacyConfigFn: sendPrivacyConfigFn,
+        pollPrivacyStatusFn: pollPrivacyStatusFn,
         pollUiEventsFn: pollUiEventsFn,
         destroyFn: destroyFn,
+        mallocFn: mallocFn,
         freeFn: freeFn,
         handle: handle,
         scratchU32: scratchU32,
@@ -772,6 +864,78 @@ class WinNativeViewer {
       final raw = utf8.decode(_transferBuf.asTypedList(n), allowMalformed: true);
       final decoded = jsonDecode(raw);
       return decoded is Map<String, Object?> ? decoded : null;
+    } on Object {
+      return null;
+    }
+  }
+
+  void setMenuExtras({required bool vrrLowLatency, required int privacyMode}) {
+    final fn = _setMenuExtrasFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return;
+    fn(_handle, vrrLowLatency ? 1 : 0, privacyMode.clamp(0, 2));
+  }
+
+  void sendPing() {
+    final fn = _sendPingFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return;
+    fn(_handle);
+  }
+
+  bool sendPrivacyConfig(Uint8List payload) {
+    final fn = _sendPrivacyConfigFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null || payload.isEmpty) {
+      return false;
+    }
+    final ptr = _mallocFn(payload.length).cast<ffi.Uint8>();
+    if (ptr == ffi.nullptr) return false;
+    try {
+      ptr.asTypedList(payload.length).setAll(0, payload);
+      return fn(_handle, ptr, payload.length) != 0;
+    } finally {
+      _freeFn(ptr.cast());
+    }
+  }
+
+  ({int mode, int style, int reason})? pollPrivacyStatus() {
+    final fn = _pollPrivacyStatusFn;
+    if (_disposed || _handle == ffi.nullptr || fn == null) return null;
+    final hasUpdate = fn(
+      _handle,
+      _scratchI32,
+      _scratchI32 + 1,
+      _scratchI32 + 2,
+    );
+    if (hasUpdate == 0) return null;
+    return (
+      mode: _scratchI32[0],
+      style: _scratchI32[1],
+      reason: _scratchI32[2],
+    );
+  }
+
+  static String? pickImageFile() {
+    if (!Platform.isWindows) return null;
+    try {
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final dllPath = p.join(exeDir, 'zb_live_h264.dll');
+      if (!File(dllPath).existsSync()) return null;
+      final lib = _windowLib ?? ffi.DynamicLibrary.open(dllPath);
+      _windowLib = lib;
+      final fn = lib.lookupFunction<_PickImageFileNative, _PickImageFileDart>(
+        'zb_win_pick_image_file',
+      );
+      final crt = ffi.DynamicLibrary.open('ucrtbase.dll');
+      final mallocFn = crt.lookupFunction<_MallocNative, _MallocDart>('malloc');
+      final freeFn = crt.lookupFunction<_FreeNative, _FreeDart>('free');
+      final buf = mallocFn(2048).cast<ffi.Uint8>();
+      if (buf == ffi.nullptr) return null;
+      try {
+        final n = fn(buf, 2048);
+        if (n <= 0) return null;
+        return utf8.decode(buf.asTypedList(n), allowMalformed: true).trim();
+      } finally {
+        freeFn(buf.cast());
+      }
     } on Object {
       return null;
     }

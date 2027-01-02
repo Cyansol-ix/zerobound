@@ -2036,3 +2036,68 @@ fn v014_120hz_gcc_lite_cruise_stability_zero_fps_guard_and_time_normalized_gradi
         "60Hz ({g60}) and 120Hz ({g120}) OWD gradients must match ~2000us/100ms"
     );
 }
+
+#[test]
+fn v014_b4_high_refresh_4k144_1080p240_pacer_and_gcc_stepdown() {
+    // 1. 4K@144Hz @ 120 Mbps (frame interval 6_944 us, 180 packets) stays within 35% * T_frame (~2430 us).
+    let mut pacer_4k = MicrosecondPacer::for_high_refresh(120_000_000);
+    pacer_4k.begin_frame(6_944, 180);
+    let mut last_ts = 0u64;
+    let (_, allocs_4k) = count_allocs(|| {
+        for _ in 0..180 {
+            last_ts = pacer_4k.schedule_packet(ChannelId::VideoStream, 1300, 0);
+        }
+    });
+    assert_eq!(allocs_4k, 0, "4K@144 MicrosecondPacer hot path must be zero-alloc");
+    assert!(
+        last_ts <= (6_944 * 35) / 100,
+        "4K@144 180-packet burst exceeded 35% frame pacing budget: {last_ts} us"
+    );
+
+    // 2. 1080p@240Hz @ 65 Mbps (frame interval 4_166 us, 120 packets) stays within 35% * T_frame (~1458 us).
+    let mut pacer_240 = MicrosecondPacer::for_high_refresh(65_000_000);
+    pacer_240.begin_frame(4_166, 120);
+    let mut last_240 = 0u64;
+    for _ in 0..120 {
+        last_240 = pacer_240.schedule_packet(ChannelId::VideoStream, 1200, 0);
+    }
+    assert!(
+        last_240 <= (4_166 * 35) / 100,
+        "1080p@240 120-packet burst exceeded 35% frame pacing budget: {last_240} us"
+    );
+    // 0x03 urgent input always bypasses video backlog at t = 0.
+    assert_eq!(pacer_240.schedule_packet(ChannelId::RealtimeInput, 48, 100), 100);
+
+    // 3. GCC-lite 240Hz decode overload steps down 240 -> 144 -> 90 -> 60 cleanly with 5s hysteresis
+    //    and supports 150 Mbps ceiling for 4K@144 + FEC wire headroom.
+    assert_eq!(zb_net::GCC_DEFAULT_MAX_BITRATE_BPS, 150_000_000);
+    let mut gcc = GccLiteController::new(GccLiteConfig {
+        initial_bitrate_bps: 120_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: zb_net::GCC_DEFAULT_MAX_BITRATE_BPS,
+        profile: PathProfile::Lan { fec_ratio_pct: 5 },
+        is_wired_lan: true,
+        base_fps_cap: 240,
+    });
+    let mk_dec_overload = |now_ms: u64, frame_interval_us: u32, decode_p95_us: u32| CongestionSample {
+        now_ms,
+        owd_us: Some(500),
+        owd_gradient_us: 0,
+        rtt_us: 1_000,
+        rx_bitrate_bps: 115_000_000,
+        loss_rate_permille: 0,
+        burst_loss_x100: 100,
+        decode_p95_us,
+        frame_interval_us,
+        data_shards: 16,
+        is_key_or_ltr_frame: false,
+        in_migration_protection: false,
+    };
+    let d1 = gcc.on_telemetry(&mk_dec_overload(1_000, 4_166, 3_600));
+    assert_eq!(d1.bottleneck, BottleneckKind::DecodeOverload);
+    assert_eq!(d1.recommended_fps_cap, Some(144));
+    let d2 = gcc.on_telemetry(&mk_dec_overload(6_500, 6_944, 6_000));
+    assert_eq!(d2.recommended_fps_cap, Some(90));
+    let d3 = gcc.on_telemetry(&mk_dec_overload(12_000, 11_111, 9_500));
+    assert_eq!(d3.recommended_fps_cap, Some(60));
+}

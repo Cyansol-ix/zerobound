@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -114,9 +115,109 @@ public:
 
     ZbMacStatus set_enabled(bool enabled) noexcept {
         if (enabled) {
-            return enable();
+            return enable_ex(1u, 0u, desired_block_local_input_.load(std::memory_order_acquire), nullptr, nullptr);
         }
         return disable();
+    }
+
+    ZbMacStatus enable_ex(
+        uint8_t mode,
+        uint8_t style_id,
+        bool block_local_input,
+        const char* image_path_utf8,
+        const char* caption_utf8
+    ) noexcept {
+        if (mode == 0u) {
+            return disable();
+        }
+        if (mode > 2u || style_id > 3u) {
+            return ZB_MAC_ERR_INVALID_ARG;
+        }
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        desired_block_local_input_.store(block_local_input, std::memory_order_release);
+
+        {
+            std::lock_guard<std::mutex> vlock(visual_mutex_);
+            active_style_ = style_id;
+            custom_caption_ = (caption_utf8 != nullptr) ? std::string(caption_utf8) : std::string();
+            custom_image_path_ = (image_path_utf8 != nullptr) ? std::string(image_path_utf8) : std::string();
+        }
+
+        if (active_.load(std::memory_order_acquire)) {
+            const uint8_t prev_mode = active_mode_.load(std::memory_order_acquire);
+            active_mode_.store(mode, std::memory_order_release);
+            block_local_input_.store(block_local_input, std::memory_order_release);
+            if (prev_mode == 1u && mode == 2u) {
+                restore_physical_brightness();
+            } else if (prev_mode == 2u && mode == 1u) {
+                dim_physical_brightness();
+            }
+            create_curtain_windows(session_gen_.load(std::memory_order_acquire), mode);
+            heartbeat();
+            return ZB_MAC_OK;
+        }
+
+        // Safely join any finished previous watchdog thread before spawning a new thread.
+        if (watchdog_thread_.joinable()) {
+            if (watchdog_thread_.get_id() != std::this_thread::get_id()) {
+                watchdog_thread_.join();
+            } else {
+                watchdog_thread_.detach();
+            }
+        }
+
+        const uint64_t gen = session_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        active_mode_.store(mode, std::memory_order_release);
+        block_local_input_.store(block_local_input, std::memory_order_release);
+
+        // 1. Layer 1: Deploy ScreenCaptureKit-invisible full-screen NSWindows
+        // (sharingType = NSWindowSharingNone) on all physical displays.
+        // DisplayOff (mode=1) also dims brightness to 0.0; Screensaver (mode=2) keeps screen lit.
+        create_curtain_windows(gen, mode);
+        if (mode == 1u) {
+            dim_physical_brightness();
+        }
+
+        // 2. Register screen-lock observer (com.apple.screenIsLocked) for instant physical escape.
+        register_lock_observers();
+
+        // 3. Layer 2: Start local physical input tap with Cmd+Opt+Ctrl+Esc & Ctrl+Opt+P escape chords.
+        start_event_tap_thread();
+
+        // 4. Arm independent high-priority POSIX/QoS 5000 ms hard watchdog thread.
+        stop_watchdog_.store(false, std::memory_order_release);
+        emergency_exit_.store(false, std::memory_order_release);
+        teardown_executed_.store(false, std::memory_order_release);
+        last_heartbeat_ms_.store(mac_monotonic_now_ms(), std::memory_order_release);
+        active_.store(true, std::memory_order_release);
+
+        try {
+            watchdog_thread_ = std::thread([this]() noexcept { run_watchdog_loop(); });
+        } catch (...) {
+            active_.store(false, std::memory_order_release);
+            teardown_layers_once(gen);
+            return ZB_MAC_ERR_INTERNAL;
+        }
+
+        return ZB_MAC_OK;
+    }
+
+    uint32_t copy_window_numbers(uint32_t* out_ids, uint32_t cap) noexcept {
+        if (out_ids == nullptr || cap == 0u) {
+            return 0u;
+        }
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        uint32_t count = 0u;
+        for (CFTypeRef ref : curtain_windows_) {
+            if (count >= cap) {
+                break;
+            }
+            NSWindow* w = (__bridge NSWindow*)ref;
+            if (w != nil) {
+                out_ids[count++] = static_cast<uint32_t>(w.windowNumber);
+            }
+        }
+        return count;
     }
 
     void heartbeat() noexcept {
@@ -150,63 +251,6 @@ private:
 
     ~MacPrivacyController() noexcept {
         (void)disable();
-    }
-
-    ZbMacStatus enable() noexcept {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-        if (active_.load(std::memory_order_acquire)) {
-            heartbeat();
-            return ZB_MAC_OK;
-        }
-
-        // Safely join any finished previous watchdog thread (e.g., after an automatic
-        // heartbeat timeout or screen-lock restore) before spawning a new thread;
-        // avoids std::terminate() when assigning to a joinable std::thread.
-        if (watchdog_thread_.joinable()) {
-            if (watchdog_thread_.get_id() != std::this_thread::get_id()) {
-                watchdog_thread_.join();
-            } else {
-                watchdog_thread_.detach();
-            }
-        }
-
-        // Advance session generation so any delayed async window-destroy block from
-        // a prior teardown cannot clobber the newly created curtain windows.
-        const uint64_t gen = session_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-
-        // Restore configured local input blocking preference for this session.
-        block_local_input_.store(
-            desired_block_local_input_.load(std::memory_order_acquire),
-            std::memory_order_release
-        );
-
-        // 1. Layer 1: Deploy ScreenCaptureKit-invisible full-screen black NSWindows
-        // (sharingType = NSWindowSharingNone) on all physical displays + optional brightness dim.
-        create_curtain_windows(gen);
-        dim_physical_brightness();
-
-        // 2. Register screen-lock observer (com.apple.screenIsLocked) for instant physical escape.
-        register_lock_observers();
-
-        // 3. Layer 2: Start local physical input tap with Cmd+Opt+Ctrl+Esc escape chord.
-        start_event_tap_thread();
-
-        // 4. Arm independent high-priority POSIX/QoS 5000 ms hard watchdog thread.
-        stop_watchdog_.store(false, std::memory_order_release);
-        emergency_exit_.store(false, std::memory_order_release);
-        teardown_executed_.store(false, std::memory_order_release);
-        last_heartbeat_ms_.store(mac_monotonic_now_ms(), std::memory_order_release);
-        active_.store(true, std::memory_order_release);
-
-        try {
-            watchdog_thread_ = std::thread([this]() noexcept { run_watchdog_loop(); });
-        } catch (...) {
-            active_.store(false, std::memory_order_release);
-            teardown_layers_once(gen);
-            return ZB_MAC_ERR_INTERNAL;
-        }
-
-        return ZB_MAC_OK;
     }
 
     ZbMacStatus disable() noexcept {
@@ -265,7 +309,17 @@ private:
         }
     }
 
-    void create_curtain_windows(uint64_t target_gen) noexcept {
+    void create_curtain_windows(uint64_t target_gen, uint8_t mode) noexcept {
+        uint8_t style_copy = 0u;
+        std::string img_path_copy;
+        std::string caption_copy;
+        {
+            std::lock_guard<std::mutex> vlock(visual_mutex_);
+            style_copy = active_style_;
+            img_path_copy = custom_image_path_;
+            caption_copy = custom_caption_;
+        }
+
         run_on_main_bounded(kMacPrivacyMainQueueWaitMs, ^{
             std::lock_guard<std::mutex> lock(windows_mutex_);
             if (session_gen_.load(std::memory_order_acquire) != target_gen) {
@@ -278,11 +332,19 @@ private:
             }
             curtain_windows_.clear();
 
+            NSImage* custom_img = nil;
+            if (mode == 2u && style_copy == 3u && !img_path_copy.empty()) {
+                NSString* ns_path = [NSString stringWithUTF8String:img_path_copy.c_str()];
+                if (ns_path != nil && ![ns_path containsString:@".."]) {
+                    custom_img = [[NSImage alloc] initWithContentsOfFile:ns_path];
+                }
+            }
+
             NSArray<NSScreen*>* screens = [NSScreen screens];
             for (NSScreen* screen in screens) {
                 NSNumber* screen_num = screen.deviceDescription[@"NSScreenNumber"];
                 const uint32_t did = screen_num != nil ? screen_num.unsignedIntValue : 0u;
-                // Do not black out ZeroBound's own virtual display; only physical displays.
+                // Do not cover ZeroBound's own virtual display; only physical displays.
                 if (did != 0u && zb_mac_virtual_display_is_owned(did)) {
                     continue;
                 }
@@ -295,7 +357,6 @@ private:
                 if (win == nil) {
                     continue;
                 }
-                win.backgroundColor = [NSColor blackColor];
                 win.opaque = YES;
                 win.hasShadow = NO;
                 win.releasedWhenClosed = NO;
@@ -305,9 +366,60 @@ private:
                     NSWindowCollectionBehaviorFullScreenAuxiliary |
                     NSWindowCollectionBehaviorStationary |
                     NSWindowCollectionBehaviorIgnoresCycle;
-                // Critical: invisible to ScreenCaptureKit / CGWindowList capture, pure black locally.
+                // Critical: invisible to ScreenCaptureKit / CGWindowList capture.
                 win.sharingType = NSWindowSharingNone;
                 win.ignoresMouseEvents = YES;
+
+                if (mode == 2u) {
+                    NSColor* bg = [NSColor colorWithSRGBRed:0.04 green:0.055 blue:0.095 alpha:1.0];
+                    NSString* default_title = @"ZeroBound 隐私防窥保护中";
+                    if (style_copy == 1u) {
+                        bg = [NSColor colorWithSRGBRed:0.059 green:0.09 blue:0.165 alpha:1.0];
+                        default_title = @"系统正在执行远程维护，请勿关闭电源";
+                    } else if (style_copy == 2u) {
+                        bg = [NSColor colorWithSRGBRed:0.047 green:0.075 blue:0.125 alpha:1.0];
+                        default_title = @"专注隐私屏保已开启";
+                    }
+                    win.backgroundColor = bg;
+
+                    NSRect bounds = NSMakeRect(0, 0, screen.frame.size.width, screen.frame.size.height);
+                    NSView* root = [[NSView alloc] initWithFrame:bounds];
+                    root.wantsLayer = YES;
+                    root.layer.backgroundColor = bg.CGColor;
+
+                    if (custom_img != nil) {
+                        NSImageView* iv = [[NSImageView alloc] initWithFrame:bounds];
+                        iv.image = custom_img;
+                        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+                        iv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                        [root addSubview:iv];
+                    } else {
+                        NSString* title = default_title;
+                        if (!caption_copy.empty()) {
+                            NSString* cstr = [NSString stringWithUTF8String:caption_copy.c_str()];
+                            if (cstr != nil && cstr.length > 0) {
+                                title = cstr;
+                            }
+                        }
+                        NSTextField* label = [NSTextField labelWithString:title];
+                        label.alignment = NSTextAlignmentCenter;
+                        label.textColor = [NSColor colorWithSRGBRed:0.945 green:0.961 blue:0.976 alpha:1.0];
+                        label.font = [NSFont systemFontOfSize:32.0 weight:NSFontWeightSemibold];
+                        label.frame = NSMakeRect(bounds.size.width * 0.1, bounds.size.height * 0.5 - 24.0, bounds.size.width * 0.8, 48.0);
+                        [root addSubview:label];
+                    }
+
+                    NSTextField* hint = [NSTextField labelWithString:@"按 Ctrl+Option+P 或 Cmd+Option+Ctrl+Esc 可立即退出防窥模式"];
+                    hint.alignment = NSTextAlignmentCenter;
+                    hint.textColor = [NSColor colorWithSRGBRed:0.58 green:0.64 blue:0.72 alpha:0.9];
+                    hint.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightRegular];
+                    hint.frame = NSMakeRect(0, 24.0, bounds.size.width, 24.0);
+                    [root addSubview:hint];
+                    win.contentView = root;
+                } else {
+                    win.backgroundColor = [NSColor blackColor];
+                }
+
                 [win orderFrontRegardless];
                 curtain_windows_.push_back(CFBridgingRetain(win));
             }
@@ -449,13 +561,18 @@ private:
             return event;
         }
 
-        // Emergency local escape chord: Cmd + Opt + Ctrl + Esc (CGKeyCode 0x35).
+        // Emergency local escape chords:
+        // - Cmd + Opt + Ctrl + Esc (CGKeyCode 0x35)
+        // - Ctrl + Opt + P (CGKeyCode 0x23)
         if (type == kCGEventKeyDown) {
             const int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
             const CGEventFlags flags = CGEventGetFlags(event);
             constexpr CGEventFlags kEscapeMods =
                 kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
-            if (keycode == 0x35 && (flags & kEscapeMods) == kEscapeMods) {
+            constexpr CGEventFlags kCtrlOptMods =
+                kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
+            if ((keycode == 0x35 && (flags & kEscapeMods) == kEscapeMods) ||
+                (keycode == 0x23 && (flags & kCtrlOptMods) == kCtrlOptMods)) {
                 self->trigger_emergency_exit();
                 return event;
             }
@@ -598,6 +715,7 @@ private:
         destroy_curtain_windows(target_gen);
 
         active_.store(false, std::memory_order_release);
+        active_mode_.store(0u, std::memory_order_release);
     }
 
     int64_t self_pid_ = 0;
@@ -609,8 +727,13 @@ private:
     std::mutex observer_mutex_;
     std::mutex tap_mutex_;
     std::mutex tap_cf_mutex_;
+    std::mutex visual_mutex_;
 
     std::atomic<bool> active_{false};
+    std::atomic<uint8_t> active_mode_{0u};
+    uint8_t active_style_ = 0u;
+    std::string custom_image_path_;
+    std::string custom_caption_;
     std::atomic<bool> stop_watchdog_{false};
     std::atomic<bool> emergency_exit_{false};
     std::atomic<bool> teardown_executed_{true};
@@ -644,6 +767,36 @@ ZbMacStatus zb_mac_privacy_set_enabled(bool enabled) {
 #else
     (void)enabled;
     return ZB_MAC_ERR_UNSUPPORTED;
+#endif
+}
+
+ZbMacStatus zb_mac_privacy_enable_ex(
+    uint8_t mode,
+    uint8_t style_id,
+    bool block_local_input,
+    const char* image_path_utf8,
+    const char* caption_utf8
+) {
+#ifdef __APPLE__
+    return zb::mac_sys::MacPrivacyController::instance().enable_ex(
+        mode, style_id, block_local_input, image_path_utf8, caption_utf8);
+#else
+    (void)mode;
+    (void)style_id;
+    (void)block_local_input;
+    (void)image_path_utf8;
+    (void)caption_utf8;
+    return ZB_MAC_ERR_UNSUPPORTED;
+#endif
+}
+
+uint32_t zb_mac_privacy_copy_window_numbers(uint32_t* out_ids, uint32_t cap) {
+#ifdef __APPLE__
+    return zb::mac_sys::MacPrivacyController::instance().copy_window_numbers(out_ids, cap);
+#else
+    (void)out_ids;
+    (void)cap;
+    return 0u;
 #endif
 }
 

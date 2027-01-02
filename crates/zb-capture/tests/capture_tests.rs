@@ -293,3 +293,30 @@ fn platform_capturer_rejects_unlinked_backend_cleanly_without_cpu_fallback() {
         Err(MediaError::Timeout)
     ));
 }
+
+#[test]
+fn v014_b4_high_refresh_240hz_timeout_and_zero_drift_10k_frames() {
+    use zb_capture::CaptureFramePacer;
+
+    // 1. 240Hz capture acquire timeout must stay below one 4.16ms frame period (<= 3 ms).
+    let ctrl = ZeroFpsController::new(0);
+    assert!(
+        ctrl.recommended_acquire_timeout(240) <= Duration::from_millis(3),
+        "240Hz acquire timeout must be <= 3 ms"
+    );
+    assert!(
+        ctrl.recommended_acquire_timeout(200) <= Duration::from_millis(3),
+        "200Hz acquire timeout must be <= 3 ms"
+    );
+    assert_eq!(ctrl.recommended_acquire_timeout(144), Duration::from_millis(8));
+    assert_eq!(ctrl.recommended_acquire_timeout(60), Duration::from_millis(20));
+
+    // 2. 10,000-frame zero-drift Bresenham pacing for 4K@144Hz and 1080p@240Hz.
+    let mut pacer_144 = CaptureFramePacer::for_4k_144hz();
+    let total_ns_144: u64 = (0..14_400).map(|_| pacer_144.step_exact_interval_ns()).sum();
+    assert_eq!(total_ns_144, 100_000_000_000, "14,400 frames at 144Hz == exact 100.000000000 s");
+
+    let mut pacer_240 = CaptureFramePacer::for_1080p_240hz();
+    let total_ns_240: u64 = (0..24_000).map(|_| pacer_240.step_exact_interval_ns()).sum();
+    assert_eq!(total_ns_240, 100_000_000_000, "24,000 frames at 240Hz == exact 100.000000000 s");
+}

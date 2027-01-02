@@ -28,11 +28,14 @@ use zb_input::{
     InputWatchdogPolicy, MigrationInputFreezeBuffer,
 };
 use zb_net::{
+    CongestionController, CongestionSample, GccLiteConfig, GccLiteController, MicrosecondPacer,
     NetworkPathEvent, STANDBY_HEARTBEAT_FRAME_BYTES, StandbyHeartbeatFrame,
 };
 use zb_proto::{
-    ArenaSlabPool, DeviceCode9, DeviceId, IpcMsgType, NetPathType, PathProfile, PathState,
-    SIGNAL_HEARTBEAT_INTERVAL_SEC, WIN_SVC_PIPE_NAME, ZbIpcHeader, parse_ipc_frame,
+    ArenaSlabPool, ChannelId, DeviceCode9, DeviceId, IpcMsgType, NetPathType,
+    PRIVACY_CTRL_FRAME_BYTES, PathProfile, PathState, PrivacyCtrlFrame, PrivacyMode,
+    PrivacyScreensaverStyle, SIGNAL_HEARTBEAT_INTERVAL_SEC, WIN_SVC_PIPE_NAME, ZbIpcHeader,
+    parse_ipc_frame,
 };
 
 const STEADY_STATE_ROUNDS: u64 = 1_000;
@@ -266,6 +269,13 @@ fn ga_dhat_steady_state_zero_leak_and_standby_zero_alloc_gate() {
     // ========================================================================
     let mut ping_wire = [0u8; STANDBY_HEARTBEAT_FRAME_BYTES];
     let mut pong_wire = [0u8; STANDBY_HEARTBEAT_FRAME_BYTES];
+    let mut privacy_wire = [0u8; PRIVACY_CTRL_FRAME_BYTES];
+    let mut hr_pacer = MicrosecondPacer::for_high_refresh(120_000_000);
+    let mut hr_gcc = GccLiteController::new(GccLiteConfig {
+        initial_bitrate_bps: 110_000_000,
+        base_fps_cap: 240,
+        ..GccLiteConfig::default()
+    });
     let mut input_wd = InputWatchdog::new(InputWatchdogPolicy::default(), 0);
     let mut freeze = MigrationInputFreezeBuffer::new();
 
@@ -345,6 +355,38 @@ fn ga_dhat_steady_state_zero_leak_and_standby_zero_alloc_gate() {
             .expect("zero-alloc flush");
         freeze.begin_freeze_with_watchdog(&mut input_wd, PathState::PathMigrating, now_ms + 50);
         let _ = freeze.tick(now_ms + 650, &mut input_wd, &injector);
+
+        // 5. V014-B4: PrivacyCtrlFrame + High-Refresh MicrosecondPacer + GccLiteController (0 alloc)
+        let pcmd = PrivacyCtrlFrame::command(
+            PrivacyMode::Screensaver,
+            PrivacyScreensaverStyle::CustomImage,
+            true,
+            (iter as u16).wrapping_add(1),
+        );
+        let n = pcmd.encode(&mut privacy_wire).expect("zero-alloc privacy encode");
+        assert_eq!(n, PRIVACY_CTRL_FRAME_BYTES);
+        let pdec = PrivacyCtrlFrame::decode(&privacy_wire).expect("zero-alloc privacy decode");
+        assert_eq!(pdec.mode, PrivacyMode::Screensaver);
+
+        hr_pacer.begin_frame(4_166, 96);
+        let _ = hr_pacer.schedule_packet(ChannelId::VideoStream, 1300, iter * 4_166);
+        let _ = hr_pacer.schedule_packet(ChannelId::RealtimeInput, 48, iter * 4_166);
+        hr_pacer.end_frame();
+        let sample = CongestionSample {
+            now_ms: (iter + 1) * 50,
+            owd_us: Some(1_200),
+            owd_gradient_us: 10,
+            rtt_us: 2_400,
+            rx_bitrate_bps: 105_000_000,
+            loss_rate_permille: 0,
+            burst_loss_x100: 100,
+            decode_p95_us: 1_500,
+            frame_interval_us: 4_166,
+            data_shards: 16,
+            is_key_or_ltr_frame: false,
+            in_migration_protection: false,
+        };
+        let _ = hr_gcc.on_telemetry(&sample);
     }
 
     let hot_after = dhat::HeapStats::get();

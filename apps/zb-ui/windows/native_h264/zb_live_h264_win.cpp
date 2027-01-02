@@ -35,6 +35,9 @@
 #include <codecapi.h>
 #include <wmcodecdsp.h>
 #include <wincodec.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "windowscodecs.lib")
+#endif
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -1898,7 +1901,7 @@ struct ZbSuperScreenManager {
             best.dmPelsWidth = w;
             best.dmPelsHeight = h;
             best.dmBitsPerPel = 32;
-            best.dmDisplayFrequency = std::clamp(fps, 30u, 144u);
+            best.dmDisplayFrequency = std::clamp(fps, 30u, 240u);
             best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
         } else {
             best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
@@ -2612,8 +2615,8 @@ struct ZbWinH264Enc {
         api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
         // Tight 1.25x peak ceiling + ~2-frame CPB suppresses Wi-Fi 6 micro-bursts & VBV pumping
-        // that cause periodic 120Hz stutter on macOS/Windows receivers.
-        const uint32_t max_bps = std::min<uint32_t>((bitrate_bps / 4u) * 5u, 100000000u);
+        // while allowing 4K@144Hz (up to 120 Mbps avg / 150 Mbps peak) & 1080p@240Hz throughput.
+        const uint32_t max_bps = std::min<uint32_t>((bitrate_bps / 4u) * 5u, 150000000u);
         v.vt = VT_UI4;
         v.ulVal = max_bps;
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
@@ -4915,6 +4918,13 @@ struct ZbWinNativeViewer {
     std::unique_ptr<ZbWasapiMicCapture> mic_capturer;
     std::deque<std::string> audio_status_queue;
 
+    // V014-B4: VRR / ALLOW_TEARING toggle & Host Privacy Mode state for Win32 native menu
+    std::atomic<bool> vrr_low_latency_on{true};
+    std::atomic<uint8_t> privacy_mode_state{0};
+    std::atomic<uint8_t> privacy_style_state{0};
+    std::atomic<uint8_t> privacy_restore_reason{0};
+    std::atomic<bool> privacy_status_dirty{false};
+
     // Cross-device bidirectional drag-and-drop file transfer (0x04)
     struct TransferUiState {
         uint64_t version = 0;
@@ -6340,22 +6350,35 @@ struct ZbWinNativeViewer {
         AppendMenuW(sub_qual, MF_STRING | (cur_q >= 65 && cur_q < 80 ? MF_CHECKED : 0), 203, L"高清均衡 (72%)");
         AppendMenuW(sub_qual, MF_STRING | (cur_q < 65 ? MF_CHECKED : 0), 204, L"流畅省流 (55%)");
         AppendMenuW(sub_qual, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_qual, MF_STRING | (cur_fps == 240 ? MF_CHECKED : 0), 216, L"240 帧（极限高刷 · 1080p）");
+        AppendMenuW(sub_qual, MF_STRING | (cur_fps == 144 ? MF_CHECKED : 0), 215, L"144 帧（电竞高刷 · 支持 4K）");
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 120 ? MF_CHECKED : 0), 211, L"120 帧（推荐 · 零抖动）");
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 90 ? MF_CHECKED : 0), 212, L"90 帧");
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 60 ? MF_CHECKED : 0), 213, L"60 帧");
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 30 ? MF_CHECKED : 0), 214, L"30 帧");
 
         // 4. 窗口与显示
+        const bool vrr_on = vrr_low_latency_on.load(std::memory_order_relaxed);
         AppendMenuW(sub_scale, MF_STRING | (!fill_mode ? MF_CHECKED : 0), 301, L"适应窗口（保持比例，无裁剪）");
         AppendMenuW(sub_scale, MF_STRING | (fill_mode ? MF_CHECKED : 0), 302, L"铺满窗口（消除黑边）");
         AppendMenuW(sub_scale, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_scale, MF_STRING | (vrr_on ? MF_CHECKED : 0), 313, L"VRR / 低延迟直出 (ALLOW_TEARING)");
         AppendMenuW(sub_scale, MF_STRING | (auto_hide_top_on ? MF_CHECKED : 0), 311, L"自动上移隐藏顶部栏");
         AppendMenuW(sub_scale, MF_STRING | (stats_hud_on ? MF_CHECKED : 0), 312, L"显示右下角性能浮窗");
+
+        // 4A. 被控端防窥模式 (V014-B4)
+        HMENU sub_privacy = CreatePopupMenu();
+        const uint8_t pmode = privacy_mode_state.load(std::memory_order_relaxed);
+        const bool is_vo = view_only.load(std::memory_order_relaxed);
+        AppendMenuW(sub_privacy, MF_STRING | (pmode == 0 ? MF_CHECKED : 0) | (is_vo ? MF_GRAYED : 0), 800, L"不启用");
+        AppendMenuW(sub_privacy, MF_STRING | (pmode == 1 ? MF_CHECKED : 0) | (is_vo ? MF_GRAYED : 0), 801, L"关闭显示屏（熄灭物理屏）");
+        AppendMenuW(sub_privacy, MF_STRING | (pmode == 2 ? MF_CHECKED : 0) | (is_vo ? MF_GRAYED : 0), 802, L"隐私屏保（被控端全屏遮罩）");
+        AppendMenuW(sub_privacy, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sub_privacy, MF_STRING | (is_vo ? MF_GRAYED : 0), 803, L"设置隐私屏保...");
 
         // 4B. 声音与麦克风
         const bool aud_on = remote_audio_enabled.load(std::memory_order_relaxed);
         const bool mic_on = mic_enabled.load(std::memory_order_relaxed);
-        const bool is_vo = view_only.load(std::memory_order_relaxed);
         AppendMenuW(sub_audio, MF_STRING | (aud_on ? MF_CHECKED : 0), 701, L"接收被控端声音");
         AppendMenuW(sub_audio, MF_STRING | (mic_on ? MF_CHECKED : 0) | (is_vo ? MF_GRAYED : 0),
                     702, L"开启本机麦克风传音");
@@ -6372,6 +6395,9 @@ struct ZbWinNativeViewer {
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_res), res_title.c_str());
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_qual), L"画质与帧率");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_scale), L"窗口与画面");
+        AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_privacy),
+                    pmode == 1 ? L"被控端防窥模式（已关闭显示屏）"
+                    : (pmode == 2 ? L"被控端防窥模式（隐私屏保中）" : L"被控端防窥模式"));
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_audio), L"声音与麦克风");
         AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_tools), L"快捷操作");
         AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
@@ -6479,9 +6505,12 @@ struct ZbWinNativeViewer {
 
     void SendInput(uint8_t kind, int32_t a, int32_t b) {
         if (kind == 5 && b >= 15) {
-            init_fps = std::clamp(b, 15, 144);
+            init_fps = std::clamp(b, 15, 240);
         } else if (kind == 8 && (b & 0xFFFF) >= 15) {
-            init_fps = std::clamp(b & 0xFFFF, 15, 144);
+            init_fps = std::clamp(b & 0xFFFF, 15, 240);
+        } else if (kind == 13) {
+            privacy_mode_state.store(static_cast<uint8_t>(a & 0xFF), std::memory_order_relaxed);
+            privacy_style_state.store(static_cast<uint8_t>((a >> 8) & 0xFF), std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> lk(input_q_mu);
@@ -7376,7 +7405,8 @@ struct ZbWinNativeViewer {
             if (frame_latency_event) {
                 WaitForSingleObjectEx(frame_latency_event, 8, TRUE);
             }
-            HRESULT phr = swap_chain->Present(0, allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            const bool use_tearing = allow_tearing && vrr_low_latency_on.load(std::memory_order_relaxed);
+            HRESULT phr = swap_chain->Present(0, use_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (FAILED(phr) && allow_tearing) {
                 allow_tearing = false;
                 phr = swap_chain->Present(0, 0);
@@ -7738,6 +7768,13 @@ struct ZbWinNativeViewer {
                         HandleIncomingAudioDownFrame(frame.data.data(), frame.data.size());
                         continue;
                     }
+                    if (ftype == 0x0A && frame.data.size() >= 4) {
+                        privacy_mode_state.store(frame.data[0], std::memory_order_release);
+                        privacy_style_state.store(frame.data[1], std::memory_order_release);
+                        privacy_restore_reason.store(frame.data[3], std::memory_order_release);
+                        privacy_status_dirty.store(true, std::memory_order_release);
+                        continue;
+                    }
                     {
                         std::unique_lock<std::mutex> lk(rx_mu);
                         rx_space_cv.wait(lk, [this]() {
@@ -7948,8 +7985,8 @@ __declspec(dllexport) ZbWinH264Enc* zb_win_h264_enc_create_ex(
     EnsureMfStarted();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     auto* enc = new ZbWinH264Enc();
-    enc->fps = std::clamp(target_fps, 15u, 144u);
-    enc->bitrate_bps = std::clamp(bitrate_bps, 2000000u, 80000000u);
+    enc->fps = std::clamp(target_fps, 15u, 240u);
+    enc->bitrate_bps = std::clamp(bitrate_bps, 2000000u, 120000000u);
     if (!enc->InitD3DAndDup(target_max_w, target_max_h, enable_super_screen != 0) || !enc->InitEncoder()) {
         delete enc;
         return nullptr;
@@ -7983,13 +8020,13 @@ __declspec(dllexport) int32_t zb_win_h264_enc_step(
 
 __declspec(dllexport) void zb_win_h264_enc_set_bitrate(ZbWinH264Enc* enc, uint32_t bitrate_bps) {
     if (!enc) return;
-    enc->bitrate_bps = std::clamp(bitrate_bps, 2000000u, 80000000u);
+    enc->bitrate_bps = std::clamp(bitrate_bps, 2000000u, 120000000u);
     if (enc->codec_api) {
         VARIANT v{};
         v.vt = VT_UI4;
         v.ulVal = enc->bitrate_bps;
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-        v.ulVal = std::min<uint32_t>((enc->bitrate_bps / 4u) * 5u, 100000000u);
+        v.ulVal = std::min<uint32_t>((enc->bitrate_bps / 4u) * 5u, 150000000u);
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
         const uint32_t fps_clamped = std::max(15u, enc->fps);
         v.ulVal = std::max<uint32_t>(enc->bitrate_bps / (fps_clamped * 4u), 131072u);
@@ -8051,7 +8088,7 @@ __declspec(dllexport) ZbWinNativeViewer* zb_win_viewer_create(
     v->port = port;
     v->pin = (pin && pin[0]) ? std::string(pin) : "000000";
     v->init_w = target_w;
-    v->init_fps = std::clamp(fps, 15, 144);
+    v->init_fps = std::clamp(fps, 15, 240);
     v->init_quality = std::clamp(quality, 35, 95);
     v->fill_viewport.store(fill_viewport != 0, std::memory_order_relaxed);
     v->top_inset_dip = std::max(0, top_inset_dip);
@@ -8408,6 +8445,630 @@ __declspec(dllexport) void zb_win_viewer_destroy(ZbWinNativeViewer* v) {
     if (!v) return;
     v->Shutdown();
     delete v;
+}
+
+// --- V014-B4: Windows Native Viewer Extras (VRR, Privacy Menu, Config, Ping, Image Picker) ---
+
+__declspec(dllexport) void zb_win_viewer_set_menu_extras(
+    ZbWinNativeViewer* v, int32_t vrr_low_latency, int32_t privacy_mode) {
+    if (!v) return;
+    v->vrr_low_latency_on.store(vrr_low_latency != 0, std::memory_order_relaxed);
+    v->privacy_mode_state.store(static_cast<uint8_t>(std::clamp(privacy_mode, 0, 2)), std::memory_order_relaxed);
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_send_ping(ZbWinNativeViewer* v) {
+    if (!v) return 0;
+    uint8_t pkt[10]{};
+    pkt[0] = 0x05;
+    std::lock_guard<std::mutex> lk(v->send_mu);
+    return v->SendPacketRawLocked(pkt, 10) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_send_privacy_config(
+    ZbWinNativeViewer* v, const uint8_t* payload, uint32_t len) {
+    if (!v || !payload || len == 0 || len > (2u * 1024u * 1024u + 512u)) return 0;
+    uint8_t hdr[10]{};
+    hdr[0] = 0x09;
+    std::memcpy(hdr + 6, &len, 4);
+    std::lock_guard<std::mutex> lk(v->send_mu);
+    if (!v->SendPacketRawLocked(hdr, 10)) return 0;
+    return v->SendPacketRawLocked(payload, static_cast<int>(len)) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t zb_win_viewer_poll_privacy_status(
+    ZbWinNativeViewer* v, int32_t* out_mode, int32_t* out_style, int32_t* out_reason) {
+    if (!v) return 0;
+    if (!v->privacy_status_dirty.exchange(false, std::memory_order_acq_rel)) {
+        return 0;
+    }
+    if (out_mode) *out_mode = v->privacy_mode_state.load(std::memory_order_acquire);
+    if (out_style) *out_style = v->privacy_style_state.load(std::memory_order_acquire);
+    if (out_reason) *out_reason = v->privacy_restore_reason.load(std::memory_order_acquire);
+    return 1;
+}
+
+__declspec(dllexport) int32_t zb_win_pick_image_file(char* out_utf8, uint32_t cap) {
+    if (!out_utf8 || cap == 0) return 0;
+    out_utf8[0] = '\0';
+    struct ZbOpenFileNameW {
+        DWORD lStructSize;
+        HWND hwndOwner;
+        HINSTANCE hInstance;
+        LPCWSTR lpstrFilter;
+        LPWSTR lpstrCustomFilter;
+        DWORD nMaxCustFilter;
+        DWORD nFilterIndex;
+        LPWSTR lpstrFile;
+        DWORD nMaxFile;
+        LPWSTR lpstrFileTitle;
+        DWORD nMaxFileTitle;
+        LPCWSTR lpstrInitialDir;
+        LPCWSTR lpstrTitle;
+        DWORD Flags;
+        WORD nFileOffset;
+        WORD nFileExtension;
+        LPCWSTR lpstrDefExt;
+        LPARAM lCustData;
+        void* lpfnHook;
+        LPCWSTR lpTemplateName;
+        void* pvReserved;
+        DWORD dwReserved;
+        DWORD FlagsEx;
+    };
+    using PfnGetOpenFileNameW = BOOL(WINAPI*)(ZbOpenFileNameW*);
+    HMODULE comdlg = LoadLibraryW(L"comdlg32.dll");
+    if (!comdlg) return 0;
+    auto fn = reinterpret_cast<PfnGetOpenFileNameW>(GetProcAddress(comdlg, "GetOpenFileNameW"));
+    if (!fn) {
+        FreeLibrary(comdlg);
+        return 0;
+    }
+    wchar_t file_buf[1024]{};
+    ZbOpenFileNameW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetActiveWindow();
+    ofn.lpstrFilter = L"Images (*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0All Files\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrTitle = L"\u9009\u62e9\u9690\u79c1\u5c4f\u4fdd\u56fe\u7247";
+    ofn.Flags = 0x00080000u | 0x00001000u | 0x00000800u | 0x00000008u; // EXPLORER|FILEMUSTEXIST|PATHMUSTEXIST|NOCHANGEDIR
+    BOOL ok = fn(&ofn);
+    FreeLibrary(comdlg);
+    if (!ok || file_buf[0] == L'\0') return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, out_utf8, static_cast<int>(cap), nullptr, nullptr);
+    return (n > 1) ? (n - 1) : 0;
+}
+
+}  // extern "C"
+
+// --- V014-B4: Windows Host Live Privacy Mode + 5000ms Hard Watchdog (loaded lazily by zb-agent) ---
+
+namespace {
+
+class ZbWinLivePrivacyController {
+public:
+    static ZbWinLivePrivacyController& Instance() {
+        static ZbWinLivePrivacyController inst;
+        return inst;
+    }
+
+    int32_t Apply(
+        uint8_t mode,
+        uint8_t style_id,
+        bool block_local,
+        const char* image_path_utf8,
+        const char* caption_utf8) {
+        if (mode == 0) {
+            return Disable();
+        }
+        if (mode > 2 || style_id > 3) return -1;
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        {
+            std::lock_guard<std::mutex> vlk(visual_mu_);
+            style_ = style_id;
+            caption_ = (caption_utf8 && caption_utf8[0]) ? std::string(caption_utf8) : std::string();
+            if (image_path_utf8 && image_path_utf8[0] && IsSafeImagePath(image_path_utf8)) {
+                image_path_ = image_path_utf8;
+            } else if (style_id != 3) {
+                image_path_.clear();
+            }
+            ReloadBitmapLocked();
+        }
+
+        const bool same_mode = active_.load(std::memory_order_acquire) &&
+                               mode_.load(std::memory_order_acquire) == mode;
+        block_local_input_.store(block_local, std::memory_order_release);
+        last_hb_ms_.store(GetTickCount64(), std::memory_order_release);
+        if (same_mode) {
+            InvalidateCurtains();
+            return 0;
+        }
+
+        TeardownLocked();
+        mode_.store(mode, std::memory_order_release);
+        stop_flag_.store(false, std::memory_order_release);
+        active_.store(true, std::memory_order_release);
+
+        if (!StartUiThreadLocked()) {
+            TeardownLocked();
+            return -2;
+        }
+        if (mode == 1) {
+            DimPhysicalMonitors();
+        }
+        wd_thread_ = std::thread([this]() { RunWatchdogLoop(); });
+        return 0;
+    }
+
+    int32_t Disable() {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        TeardownLocked();
+        return 0;
+    }
+
+    void Heartbeat() {
+        last_hb_ms_.store(GetTickCount64(), std::memory_order_release);
+    }
+
+    bool IsActive() const {
+        return active_.load(std::memory_order_acquire);
+    }
+
+    void TriggerEmergencyExit() {
+        if (!active_.load(std::memory_order_acquire)) return;
+        emergency_flag_.store(true, std::memory_order_release);
+    }
+
+private:
+    ZbWinLivePrivacyController() = default;
+    ~ZbWinLivePrivacyController() {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        TeardownLocked();
+        std::lock_guard<std::mutex> vlk(visual_mu_);
+        if (custom_bm_) {
+            DeleteObject(custom_bm_);
+            custom_bm_ = nullptr;
+        }
+    }
+
+    static bool IsSafeImagePath(const char* p) {
+        if (!p || !p[0]) return false;
+        size_t len = 0;
+        const char* last_dot = nullptr;
+        for (const char* s = p; *s; ++s) {
+            if (static_cast<unsigned char>(*s) < 0x20u) return false;
+            if (*s == '.' && s[1] == '.') return false;
+            if (*s == '.') last_dot = s;
+            if (*s == '/' || *s == '\\') last_dot = nullptr;
+            if (++len > 1024) return false;
+        }
+        if (!last_dot) return false;
+        return _stricmp(last_dot, ".png") == 0 ||
+               _stricmp(last_dot, ".jpg") == 0 ||
+               _stricmp(last_dot, ".jpeg") == 0 ||
+               _stricmp(last_dot, ".bmp") == 0 ||
+               _stricmp(last_dot, ".webp") == 0;
+    }
+
+    static std::wstring Utf8ToWide(const std::string& s) {
+        if (s.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+        return w;
+    }
+
+    static bool IsSecureDesktopActive() {
+        HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!desk) return true;
+        wchar_t buf[128]{};
+        DWORD needed = 0;
+        bool secure = true;
+        if (GetUserObjectInformationW(desk, UOI_NAME, buf, sizeof(buf), &needed)) {
+            secure = (_wcsicmp(buf, L"Default") != 0);
+        }
+        CloseDesktop(desk);
+        return secure;
+    }
+
+    void ReloadBitmapLocked() {
+        if (custom_bm_) {
+            DeleteObject(custom_bm_);
+            custom_bm_ = nullptr;
+            bm_w_ = 0;
+            bm_h_ = 0;
+        }
+        if (style_ != 3 || image_path_.empty()) return;
+        std::wstring wpath = Utf8ToWide(image_path_);
+        if (wpath.empty()) return;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fad)) return;
+        uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        if (sz == 0 || sz > 8u * 1024u * 1024u) return;
+
+        HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        {
+            ComPtr<IWICImagingFactory> fac;
+            ComPtr<IWICBitmapDecoder> dec;
+            ComPtr<IWICBitmapFrameDecode> frm;
+            ComPtr<IWICFormatConverter> conv;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) &&
+                SUCCEEDED(fac->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &frm)) &&
+                SUCCEEDED(fac->CreateFormatConverter(&conv))) {
+                UINT iw = 0, ih = 0;
+                if (SUCCEEDED(frm->GetSize(&iw, &ih)) && iw > 0 && ih > 0 && iw <= 7680 && ih <= 4320 &&
+                    SUCCEEDED(conv->Initialize(frm.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                    BITMAPINFO bmi{};
+                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth = static_cast<LONG>(iw);
+                    bmi.bmiHeader.biHeight = -static_cast<LONG>(ih);
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    void* bits = nullptr;
+                    HBITMAP hbm = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    if (hbm && bits && SUCCEEDED(conv->CopyPixels(nullptr, iw * 4u, iw * ih * 4u, static_cast<BYTE*>(bits)))) {
+                        custom_bm_ = hbm;
+                        bm_w_ = static_cast<int>(iw);
+                        bm_h_ = static_cast<int>(ih);
+                    } else if (hbm) {
+                        DeleteObject(hbm);
+                    }
+                }
+            }
+        }
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+    }
+
+    void PaintCurtain(HWND hwnd, HDC hdc) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (mode_.load(std::memory_order_acquire) != 2) {
+            FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            return;
+        }
+        std::lock_guard<std::mutex> vlk(visual_mu_);
+        COLORREF bg = (style_ == 1) ? RGB(15, 23, 42) : ((style_ == 2) ? RGB(12, 19, 32) : RGB(10, 14, 24));
+        HBRUSH br = CreateSolidBrush(bg);
+        FillRect(hdc, &rc, br);
+        DeleteObject(br);
+
+        bool drew_img = false;
+        if (style_ == 3 && custom_bm_ && bm_w_ > 0 && bm_h_ > 0 && w > 0 && h > 0) {
+            HDC mdc = CreateCompatibleDC(hdc);
+            if (mdc) {
+                HGDIOBJ old = SelectObject(mdc, custom_bm_);
+                SetStretchBltMode(hdc, HALFTONE);
+                double sx = static_cast<double>(w) / bm_w_;
+                double sy = static_cast<double>(h) / bm_h_;
+                double sc = (sx > sy) ? sx : sy;
+                int dw = static_cast<int>(bm_w_ * sc);
+                int dh = static_cast<int>(bm_h_ * sc);
+                StretchBlt(hdc, (w - dw) / 2, (h - dh) / 2, dw, dh, mdc, 0, 0, bm_w_, bm_h_, SRCCOPY);
+                SelectObject(mdc, old);
+                DeleteDC(mdc);
+                drew_img = true;
+            }
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        if (!drew_img) {
+            HFONT tf = CreateFontW(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+            HGDIOBJ oldf = SelectObject(hdc, tf);
+            SetTextColor(hdc, RGB(241, 245, 249));
+            std::wstring wcap = Utf8ToWide(caption_);
+            const wchar_t* def_title = (style_ == 1)
+                ? L"\u7cfb\u7edf\u6b63\u5728\u6267\u884c\u8fdc\u7a0b\u7ef4\u62a4\uff0c\u8bf7\u52ff\u5173\u95ed\u7535\u6e90"
+                : ((style_ == 2) ? L"\u4e13\u6ce8\u9690\u79c1\u5c4f\u4fdd\u5df2\u5f00\u542f" : L"ZeroBound \u9690\u79c1\u9632\u7aa5\u4fdd\u62a4\u4e2d");
+            RECT tr{w / 8, h / 2 - 36, w - w / 8, h / 2 + 36};
+            DrawTextW(hdc, wcap.empty() ? def_title : wcap.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldf);
+            DeleteObject(tf);
+        }
+        HFONT hf = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        HGDIOBJ oldh = SelectObject(hdc, hf);
+        SetTextColor(hdc, RGB(148, 163, 184));
+        RECT hr{0, h - 56, w, h - 18};
+        DrawTextW(hdc, L"\u6309 Ctrl+Alt+P \u6216 Ctrl+Alt+Del \u53ef\u7acb\u5373\u9000\u51fa\u9632\u7aa5\u6a21\u5f0f", -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldh);
+        DeleteObject(hf);
+    }
+
+    static LRESULT CALLBACK CurtainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            Instance().PaintCurtain(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    static LRESULT CALLBACK KbHookProc(int code, WPARAM wp, LPARAM lp) {
+        if (code == HC_ACTION && lp != 0) {
+            const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+            if ((kb->flags & LLKHF_INJECTED) != 0) {
+                return CallNextHookEx(nullptr, code, wp, lp);
+            }
+            const bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+            auto& self = Instance();
+            if (kb->vkCode == VK_CONTROL || kb->vkCode == VK_LCONTROL || kb->vkCode == VK_RCONTROL) self.ctrl_down_ = down;
+            else if (kb->vkCode == VK_MENU || kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU) self.alt_down_ = down;
+            else if (kb->vkCode == VK_SHIFT || kb->vkCode == VK_LSHIFT || kb->vkCode == VK_RSHIFT) self.shift_down_ = down;
+            else if (down && ((kb->vkCode == 'P' && self.ctrl_down_ && self.alt_down_) ||
+                              (kb->vkCode == VK_ESCAPE && self.ctrl_down_ && self.alt_down_ && self.shift_down_) ||
+                              (kb->vkCode == VK_DELETE && self.ctrl_down_ && self.alt_down_))) {
+                self.TriggerEmergencyExit();
+                return CallNextHookEx(nullptr, code, wp, lp);
+            }
+            if (self.block_local_input_.load(std::memory_order_acquire)) {
+                return 1;
+            }
+        }
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
+
+    static LRESULT CALLBACK MsHookProc(int code, WPARAM wp, LPARAM lp) {
+        if (code == HC_ACTION && lp != 0) {
+            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+            if ((ms->flags & LLMHF_INJECTED) != 0) {
+                return CallNextHookEx(nullptr, code, wp, lp);
+            }
+            if (Instance().block_local_input_.load(std::memory_order_acquire)) {
+                return 1;
+            }
+        }
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
+
+    static BOOL CALLBACK EnumMonCreate(HMONITOR, HDC, LPRECT rc, LPARAM lp) {
+        auto* list = reinterpret_cast<std::vector<HWND>*>(lp);
+        if (!rc || !list) return TRUE;
+        int w = rc->right - rc->left;
+        int h = rc->bottom - rc->top;
+        if (w <= 0 || h <= 0) return TRUE;
+        HWND hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            L"ZeroBoundLivePrivacyCurtain",
+            L"ZeroBoundPrivacy",
+            WS_POPUP,
+            rc->left, rc->top, w, h,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (hwnd) {
+            SetWindowDisplayAffinity(hwnd, 0x00000011u); // WDA_EXCLUDEFROMCAPTURE
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, HWND_TOPMOST, rc->left, rc->top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            list->push_back(hwnd);
+        }
+        return TRUE;
+    }
+
+    bool StartUiThreadLocked() {
+        ui_stop_ev_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ui_stop_ev_) return false;
+        ctrl_down_ = alt_down_ = shift_down_ = false;
+        HANDLE ev = ui_stop_ev_;
+        ui_thread_ = std::thread([this, ev]() {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = &CurtainProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+            wc.lpszClassName = L"ZeroBoundLivePrivacyCurtain";
+            RegisterClassExW(&wc);
+
+            std::vector<HWND> wins;
+            EnumDisplayMonitors(nullptr, nullptr, &EnumMonCreate, reinterpret_cast<LPARAM>(&wins));
+            {
+                std::lock_guard<std::mutex> hlk(hwnds_mu_);
+                hwnds_ = wins;
+            }
+            HHOOK kb = SetWindowsHookExW(WH_KEYBOARD_LL, &KbHookProc, GetModuleHandleW(nullptr), 0);
+            HHOOK ms = SetWindowsHookExW(WH_MOUSE_LL, &MsHookProc, GetModuleHandleW(nullptr), 0);
+
+            for (;;) {
+                if (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) break;
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) break;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (MsgWaitForMultipleObjects(1, &ev, FALSE, 50, QS_ALLINPUT) == WAIT_OBJECT_0) break;
+            }
+            if (kb) UnhookWindowsHookEx(kb);
+            if (ms) UnhookWindowsHookEx(ms);
+            {
+                std::lock_guard<std::mutex> hlk(hwnds_mu_);
+                hwnds_.clear();
+            }
+            for (HWND hw : wins) {
+                if (IsWindow(hw)) DestroyWindow(hw);
+            }
+        });
+        return true;
+    }
+
+    void InvalidateCurtains() {
+        std::lock_guard<std::mutex> hlk(hwnds_mu_);
+        for (HWND hw : hwnds_) {
+            if (IsWindow(hw)) InvalidateRect(hw, nullptr, TRUE);
+        }
+    }
+
+    void DimPhysicalMonitors() {
+        // Best-effort DXVA2 DDC/CI brightness dimming to min for DisplayOff mode.
+        using PfnCnt = BOOL(WINAPI*)(HMONITOR, LPDWORD);
+        struct PhysMon { HANDLE h; wchar_t desc[128]; };
+        using PfnGet = BOOL(WINAPI*)(HMONITOR, DWORD, PhysMon*);
+        using PfnDes = BOOL(WINAPI*)(DWORD, PhysMon*);
+        using PfnGetB = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+        using PfnSetB = BOOL(WINAPI*)(HANDLE, DWORD);
+
+        std::lock_guard<std::mutex> blk(bright_mu_);
+        if (!dxva2_mod_) dxva2_mod_ = LoadLibraryW(L"dxva2.dll");
+        if (!dxva2_mod_) return;
+        auto fn_cnt = reinterpret_cast<PfnCnt>(GetProcAddress(dxva2_mod_, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
+        auto fn_get = reinterpret_cast<PfnGet>(GetProcAddress(dxva2_mod_, "GetPhysicalMonitorsFromHMONITOR"));
+        auto fn_des = reinterpret_cast<PfnDes>(GetProcAddress(dxva2_mod_, "DestroyPhysicalMonitors"));
+        auto fn_gb = reinterpret_cast<PfnGetB>(GetProcAddress(dxva2_mod_, "GetMonitorBrightness"));
+        auto fn_sb = reinterpret_cast<PfnSetB>(GetProcAddress(dxva2_mod_, "SetMonitorBrightness"));
+        if (!fn_cnt || !fn_get || !fn_des || !fn_gb || !fn_sb) return;
+        struct Ctx {
+            ZbWinLivePrivacyController* self;
+            PfnCnt fn_cnt; PfnGet fn_get; PfnDes fn_des; PfnGetB fn_gb; PfnSetB fn_sb;
+        } ctx{this, fn_cnt, fn_get, fn_des, fn_gb, fn_sb};
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD n = 0;
+            if (!c->fn_cnt(hm, &n) || n == 0) return TRUE;
+            std::vector<PhysMon> pm(n);
+            if (!c->fn_get(hm, n, pm.data())) return TRUE;
+            for (DWORD i = 0; i < n; ++i) {
+                DWORD mn = 0, cur = 0, mx = 0;
+                if (c->fn_gb(pm[i].h, &mn, &cur, &mx) && c->fn_sb(pm[i].h, mn)) {
+                    c->self->dimmed_.push_back({pm[i].h, cur});
+                } else {
+                    c->fn_des(1, &pm[i]);
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+    }
+
+    void RestorePhysicalMonitors() {
+        struct PhysMon { HANDLE h; wchar_t desc[128]; };
+        using PfnDes = BOOL(WINAPI*)(DWORD, PhysMon*);
+        using PfnSetB = BOOL(WINAPI*)(HANDLE, DWORD);
+        std::lock_guard<std::mutex> blk(bright_mu_);
+        if (dxva2_mod_) {
+            auto fn_des = reinterpret_cast<PfnDes>(GetProcAddress(dxva2_mod_, "DestroyPhysicalMonitors"));
+            auto fn_sb = reinterpret_cast<PfnSetB>(GetProcAddress(dxva2_mod_, "SetMonitorBrightness"));
+            for (const auto& item : dimmed_) {
+                if (fn_sb) fn_sb(item.first, item.second);
+                if (fn_des) {
+                    PhysMon pm{};
+                    pm.h = item.first;
+                    fn_des(1, &pm);
+                }
+            }
+            dimmed_.clear();
+            FreeLibrary(dxva2_mod_);
+            dxva2_mod_ = nullptr;
+        }
+    }
+
+    void RunWatchdogLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            Sleep(100);
+            if (stop_flag_.load(std::memory_order_acquire)) break;
+            const uint64_t now = GetTickCount64();
+            const uint64_t last = last_hb_ms_.load(std::memory_order_acquire);
+            const bool timed_out = (now >= last && (now - last) >= 5000ULL);
+            if (emergency_flag_.exchange(false, std::memory_order_acq_rel) ||
+                timed_out ||
+                IsSecureDesktopActive()) {
+                TeardownImmediateFromWatchdog();
+                break;
+            }
+        }
+    }
+
+    void TeardownImmediateFromWatchdog() {
+        block_local_input_.store(false, std::memory_order_release);
+        active_.store(false, std::memory_order_release);
+        mode_.store(0, std::memory_order_release);
+        if (ui_stop_ev_) SetEvent(ui_stop_ev_);
+        RestorePhysicalMonitors();
+    }
+
+    void TeardownLocked() {
+        stop_flag_.store(true, std::memory_order_release);
+        block_local_input_.store(false, std::memory_order_release);
+        active_.store(false, std::memory_order_release);
+        mode_.store(0, std::memory_order_release);
+        emergency_flag_.store(false, std::memory_order_release);
+        if (wd_thread_.joinable()) {
+            if (wd_thread_.get_id() != std::this_thread::get_id()) wd_thread_.join();
+            else wd_thread_.detach();
+        }
+        if (ui_stop_ev_) SetEvent(ui_stop_ev_);
+        if (ui_thread_.joinable()) {
+            if (ui_thread_.get_id() != std::this_thread::get_id()) ui_thread_.join();
+            else ui_thread_.detach();
+        }
+        if (ui_stop_ev_) {
+            CloseHandle(ui_stop_ev_);
+            ui_stop_ev_ = nullptr;
+        }
+        RestorePhysicalMonitors();
+    }
+
+    std::mutex ctrl_mu_;
+    std::mutex visual_mu_;
+    std::mutex hwnds_mu_;
+    std::mutex bright_mu_;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> emergency_flag_{false};
+    std::atomic<bool> block_local_input_{true};
+    std::atomic<uint8_t> mode_{0};
+    std::atomic<uint64_t> last_hb_ms_{0};
+    uint8_t style_ = 0;
+    std::string caption_;
+    std::string image_path_;
+    HBITMAP custom_bm_ = nullptr;
+    int bm_w_ = 0;
+    int bm_h_ = 0;
+    bool ctrl_down_ = false;
+    bool alt_down_ = false;
+    bool shift_down_ = false;
+    HANDLE ui_stop_ev_ = nullptr;
+    std::thread ui_thread_;
+    std::thread wd_thread_;
+    std::vector<HWND> hwnds_;
+    HMODULE dxva2_mod_ = nullptr;
+    std::vector<std::pair<HANDLE, DWORD>> dimmed_;
+};
+
+}  // namespace
+
+extern "C" {
+
+__declspec(dllexport) int32_t zb_win_live_privacy_apply(
+    uint8_t mode,
+    uint8_t style_id,
+    uint8_t block_local_input,
+    const char* image_path_utf8,
+    const char* caption_utf8) {
+    return ZbWinLivePrivacyController::Instance().Apply(
+        mode, style_id, block_local_input != 0, image_path_utf8, caption_utf8);
+}
+
+__declspec(dllexport) int32_t zb_win_live_privacy_disable() {
+    return ZbWinLivePrivacyController::Instance().Disable();
+}
+
+__declspec(dllexport) void zb_win_live_privacy_heartbeat() {
+    ZbWinLivePrivacyController::Instance().Heartbeat();
+}
+
+__declspec(dllexport) int32_t zb_win_live_privacy_is_active() {
+    return ZbWinLivePrivacyController::Instance().IsActive() ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t zb_win_live_privacy_recover_backup() {
+    // Ensure no orphaned display blanking state remains on startup.
+    ZbWinLivePrivacyController::Instance().Disable();
+    return 0;
 }
 
 }  // extern "C"

@@ -687,3 +687,43 @@ fn live_lan_wan_p2p_coordination_ltr_smoothing_and_atomic_rollback() {
     assert_eq!(lan_summary.audio_directive.jitter_max_ms, 4);
     assert_eq!(lan_summary.audio_directive.nat_keepalive_sec, None);
 }
+
+#[test]
+fn v014_b4_1080p240_and_4k144_apple_silicon_negotiation_and_wan_ladder() {
+    let lan = PathProfile::Lan { fec_ratio_pct: 5 };
+    let host_rtx40 = PeerMediaCapabilities::nvenc_ada_rtx40();
+    let client_m3 = PeerMediaCapabilities::apple_silicon_m3_plus_client();
+
+    // 1. 1080p@240Hz negotiation on RTX 40 + Apple Silicon M3+ must stay at 240fps, 4 slices, 0 B-frame.
+    let req_240 = MediaNegotiationRequest::from_preset(
+        HighRefreshPreset::P1080At240,
+        EncodingProfileMode::LowLatencyGaming,
+        lan,
+    );
+    let plan_240 = CodecNegotiator::negotiate(&host_rtx40, &client_m3, &req_240)
+        .expect("RTX40 + M3+ negotiates 1080p@240");
+    assert_eq!(plan_240.encoder_config.width, 1920);
+    assert_eq!(plan_240.encoder_config.height, 1080);
+    assert_eq!(plan_240.encoder_config.fps, 240);
+    assert_eq!(plan_240.encoder_config.slice_count, DEFAULT_SLICE_COUNT_1080P);
+    assert!(plan_240.encoder_config.zero_reorder_delay);
+    assert!(plan_240.hardware_decode_guaranteed);
+
+    // 2. Smooth 240 -> 144 -> 120 -> 60 -> 30 WAN adaptive ladder for 1080p@240.
+    assert_eq!(
+        WanAvCoordinator::recommend_adaptive_ladder(1920, 1080, 240, 30_000),
+        (1920, 1080, 240)
+    );
+    assert_eq!(
+        WanAvCoordinator::recommend_adaptive_ladder(1920, 1080, 240, 24_000),
+        (1920, 1080, 144)
+    );
+    assert_eq!(
+        WanAvCoordinator::recommend_adaptive_ladder(1920, 1080, 240, 20_000),
+        (1920, 1080, 120)
+    );
+    assert_eq!(
+        WanAvCoordinator::recommend_adaptive_ladder(1920, 1080, 240, 15_000),
+        (1920, 1080, 60)
+    );
+}

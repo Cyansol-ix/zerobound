@@ -230,21 +230,43 @@ class SettingsPage extends StatelessWidget {
 
             const SizedBox(height: 18),
             const _SectionHeader(
-              title: '目标帧率',
-              subtitle: '控制被控端采集与推送上限（自动保存）',
+              title: '目标帧率与低延迟呈现',
+              subtitle: '支持 4K@144Hz / 1080p@240Hz 极限高刷与 VRR / ProMotion 直出（自动保存）',
             ),
             const SizedBox(height: 10),
             _OptionCard(
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: const <int>[30, 60, 90, 120].map((int fps) {
-                  return _SelectPill(
-                    label: '$fps 帧',
-                    selected: cfg.fps == fps,
-                    onTap: () => controller.updateStreamConfig(cfg.copyWith(fps: fps)),
-                  );
-                }).toList(),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: const <int>[30, 60, 90, 120, 144, 240].map((int fps) {
+                      return _SelectPill(
+                        label: '$fps 帧',
+                        selected: cfg.fps == fps,
+                        onTap: () => controller.updateStreamConfig(cfg.copyWith(fps: fps)),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: <Widget>[
+                      _SelectPill(
+                        label: 'VRR / 低延迟直出（推荐）',
+                        selected: controller.vrrLowLatencyEnabled,
+                        onTap: () => controller.setVrrLowLatencyEnabled(true),
+                      ),
+                      _SelectPill(
+                        label: '标准垂直同步',
+                        selected: !controller.vrrLowLatencyEnabled,
+                        onTap: () => controller.setVrrLowLatencyEnabled(false),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
 

@@ -1216,6 +1216,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let fill = (args["fill"] as? Bool) ?? false
             let topInset = CGFloat((args["topInset"] as? Double) ?? 34.0)
             let wantAudio = (args["remoteAudioEnabled"] as? Bool) ?? true
+            let vrrLowLatency = (args["vrrLowLatency"] as? Bool) ?? true
             let remoteOsArg = args["remoteOs"] as? String
             let profileArg = (args["modifierProfile"] as? Int).map { UInt8(max(0, min(2, $0))) }
             self.remoteAudioEnabled = wantAudio
@@ -1229,6 +1230,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
             videoHostView.setTopInset(topInset)
             videoHostView.setFillViewport(fill)
+            videoHostView.configureHighRefresh(targetFps: Int(fps), vrrLowLatency: vrrLowLatency)
             videoHostView.isHidden = false
             self.acceptsMouseMovedEvents = true
             if let fv = self.flutterVC?.view {
@@ -1258,6 +1260,11 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                             self?.micEnabled = false
                         }
                         self?.videoChannel?.invokeMethod("onAudioStatus", arguments: info)
+                    }
+                },
+                onPrivacyStatus: { [weak self] info in
+                    DispatchQueue.main.async {
+                        self?.videoChannel?.invokeMethod("onPrivacyStatus", arguments: info)
                     }
                 },
                 onClosed: { [weak self] reason in
@@ -1303,6 +1310,37 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let b = Int32((args["b"] as? Int) ?? 0)
             liveClient?.sendInput(kind: kind, a: a, b: b)
             result(nil)
+
+        case "sendPing":
+            liveClient?.sendPing()
+            result(nil)
+
+        case "sendPrivacyConfig":
+            if let typed = args["payload"] as? FlutterStandardTypedData {
+                liveClient?.sendPrivacyConfig(typed.data)
+            }
+            result(nil)
+
+        case "configureHighRefresh":
+            let targetFps = (args["targetFps"] as? Int) ?? 120
+            let vrrLowLatency = (args["vrrLowLatency"] as? Bool) ?? true
+            videoHostView.configureHighRefresh(targetFps: targetFps, vrrLowLatency: vrrLowLatency)
+            result(nil)
+
+        case "pickPrivacyImage":
+            DispatchQueue.main.async {
+                let panel = NSOpenPanel()
+                panel.title = "选择隐私屏保图片"
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.allowsMultipleSelection = false
+                panel.allowedFileTypes = ["png", "jpg", "jpeg", "bmp", "webp"]
+                if panel.runModal() == .OK, let url = panel.url {
+                    result(url.path)
+                } else {
+                    result(nil)
+                }
+            }
 
         case "sendFiles":
             if let paths = args["paths"] as? [String], !paths.isEmpty {
@@ -1544,6 +1582,27 @@ private final class ZBVideoHostView: NSView {
         CATransaction.setDisableActions(true)
         displayLayer.videoGravity = fill ? .resize : .resizeAspect
         fallbackLayer.contentsGravity = fill ? .resize : .resizeAspect
+        CATransaction.commit()
+    }
+
+    /// Configures ProMotion / VRR low-latency presentation on `AVSampleBufferDisplayLayer`.
+    func configureHighRefresh(targetFps: Int, vrrLowLatency: Bool) {
+        let clampedFps = max(30, min(240, targetFps))
+        if #available(macOS 11.0, *) {
+            displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+        }
+        if let tb = displayLayer.controlTimebase {
+            CMTimebaseSetRate(tb, rate: 1.0)
+        }
+        var screenMaxFps = 60
+        if #available(macOS 12.0, *), let screen = self.window?.screen ?? NSScreen.main {
+            screenMaxFps = max(60, screen.maximumFramesPerSecond)
+        }
+        // Keep implicit CoreAnimation transactions disabled so high-refresh frames (>=120Hz/240Hz)
+        // never queue behind redundant CALayer animations.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.drawsAsynchronously = vrrLowLatency && (clampedFps >= 120 || screenMaxFps >= 120)
         CATransaction.commit()
     }
 
@@ -1946,6 +2005,7 @@ private final class ZBMacLiveClient {
     private let onMetrics: ([String: Any]) -> Void
     private let onFileTransfer: ([String: Any]) -> Void
     private let onAudioStatus: ([String: Any]) -> Void
+    private let onPrivacyStatus: ([String: Any]) -> Void
     private let onClosed: (String?) -> Void
 
     private let ioQueue = DispatchQueue(label: "com.zerobound.liveclient.io", qos: .userInteractive)
@@ -2004,6 +2064,7 @@ private final class ZBMacLiveClient {
         onMetrics: @escaping ([String: Any]) -> Void,
         onFileTransfer: @escaping ([String: Any]) -> Void,
         onAudioStatus: @escaping ([String: Any]) -> Void,
+        onPrivacyStatus: @escaping ([String: Any]) -> Void,
         onClosed: @escaping (String?) -> Void
     ) {
         self.displayLayer = displayLayer
@@ -2011,6 +2072,7 @@ private final class ZBMacLiveClient {
         self.onMetrics = onMetrics
         self.onFileTransfer = onFileTransfer
         self.onAudioStatus = onAudioStatus
+        self.onPrivacyStatus = onPrivacyStatus
         self.onClosed = onClosed
     }
 
@@ -2474,6 +2536,46 @@ private final class ZBMacLiveClient {
             withUnsafeBytes(of: &aLe) { pkt.replaceSubrange(2..<6, with: $0) }
             withUnsafeBytes(of: &bLe) { pkt.replaceSubrange(6..<10, with: $0) }
             _ = self.writeAllDirect(sock: s, ptr: &pkt, count: 10)
+        }
+    }
+
+    /// Sends a lightweight 10-byte `0x05` keepalive packet to feed the Host 5s privacy watchdog
+    /// without re-applying privacy curtains or reloading screensaver bitmaps.
+    func sendPing() {
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let s = self.fd
+            let isStopped = self.stopped
+            self.stateLock.unlock()
+            guard s >= 0 && !isStopped else { return }
+
+            var pkt = [UInt8](repeating: 0, count: 10)
+            pkt[0] = 0x05
+            _ = self.writeAllDirect(sock: s, ptr: &pkt, count: 10)
+        }
+    }
+
+    /// Sends `FRAME_TYPE_PRIVACY_CONFIG (0x09)` payload (style, caption, optional validated image).
+    func sendPrivacyConfig(_ payload: Data) {
+        guard !payload.isEmpty && payload.count <= (2 * 1024 * 1024 + 512) else { return }
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let s = self.fd
+            let isStopped = self.stopped
+            self.stateLock.unlock()
+            guard s >= 0 && !isStopped else { return }
+
+            var lenLe = UInt32(payload.count).littleEndian
+            var hdr = [UInt8](repeating: 0, count: 10)
+            hdr[0] = 0x09
+            withUnsafeBytes(of: &lenLe) { hdr.replaceSubrange(6..<10, with: $0) }
+            guard self.writeAllDirect(sock: s, ptr: &hdr, count: 10) else { return }
+            _ = payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return self.writeAllDirect(sock: s, ptr: base, count: payload.count)
+            }
         }
     }
 
@@ -3199,6 +3301,17 @@ private final class ZBMacLiveClient {
             guard readExact(sock: sock, &payloadBuf, count: frameLen) else { break }
 
             autoreleasepool {
+                if ftype == 0x0A {
+                    if frameLen >= 4 {
+                        onPrivacyStatus([
+                            "mode": Int(payloadBuf[0]),
+                            "style": Int(payloadBuf[1]),
+                            "reason": Int(payloadBuf[3]),
+                        ])
+                    }
+                    return
+                }
+
                 if ftype == 0x07 {
                     handleIncomingAudioDownFrame(Data(bytes: payloadBuf, count: frameLen))
                     return

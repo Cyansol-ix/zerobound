@@ -317,8 +317,14 @@ impl ZeroFpsController {
             ZeroFpsState::Idle0Fps => Duration::from_millis(100),
             ZeroFpsState::ActiveStreaming | ZeroFpsState::CooldownCheck => {
                 let fps = target_fps.clamp(15, 240);
-                // ~1.2x frame interval, bounded cleanly to [4 ms, 20 ms].
-                let ms = (1200 / u64::from(fps)).clamp(4, 20);
+                // At 200-240 Hz (4.16-5.0 ms frame interval), bound capture poll below one
+                // frame period (2..=3 ms) so 1080p@240 never stalls behind a coarse timeout.
+                let ms = if fps >= 200 {
+                    (720 / u64::from(fps)).clamp(2, 3)
+                } else {
+                    // ~1.2x frame interval, bounded cleanly to [4 ms, 20 ms].
+                    (1200 / u64::from(fps)).clamp(4, 20)
+                };
                 Duration::from_millis(ms)
             }
         }

@@ -286,6 +286,21 @@ typedef _DisconnectHostDart = int Function(
   int,
 );
 
+typedef _SetPrivacyModeNative = ffi.Int32 Function(
+  ffi.Pointer<ZbFfiRuntimeHandle>,
+  ffi.Uint64,
+  ffi.Uint8,
+  ffi.Uint8,
+  ffi.Uint8,
+);
+typedef _SetPrivacyModeDart = int Function(
+  ffi.Pointer<ZbFfiRuntimeHandle>,
+  int,
+  int,
+  int,
+  int,
+);
+
 /// Direct `dart:ffi` binding to `crates/zb-ffi` C ABI.
 ///
 /// Pre-allocates reusable native structs (`_reusableInputPtr` & `_reusableMetricsPtr`)
@@ -300,6 +315,7 @@ class ZbFfiBridge {
     required _PushInputPacketDart? pushInputFn,
     required _GetSessionMetricsDart? getMetricsFn,
     required _DisconnectHostDart? disconnectFn,
+    _SetPrivacyModeDart? setPrivacyModeFn,
   })  : _lib = lib,
         _runtimeHandle = runtimeHandle,
         _destroyFn = destroyFn,
@@ -308,6 +324,7 @@ class ZbFfiBridge {
         _pushInputFn = pushInputFn,
         _getMetricsFn = getMetricsFn,
         _disconnectFn = disconnectFn,
+        _setPrivacyModeFn = setPrivacyModeFn,
         _reusableInputPtr = calloc<ZbCInputPacket>(),
         _reusableMetricsPtr = calloc<ZbCSessionMetrics>();
 
@@ -351,6 +368,14 @@ class ZbFfiBridge {
       final disconnectFn = lib.lookupFunction<_DisconnectHostNative, _DisconnectHostDart>(
         'zb_ffi_disconnect_host',
       );
+      _SetPrivacyModeDart? setPrivacyModeFn;
+      try {
+        setPrivacyModeFn = lib.lookupFunction<_SetPrivacyModeNative, _SetPrivacyModeDart>(
+          'zb_ffi_set_privacy_mode',
+        );
+      } on Object {
+        setPrivacyModeFn = null;
+      }
 
       final handle = createFn();
       return ZbFfiBridge._(
@@ -362,6 +387,7 @@ class ZbFfiBridge {
         pushInputFn: pushInputFn,
         getMetricsFn: getMetricsFn,
         disconnectFn: disconnectFn,
+        setPrivacyModeFn: setPrivacyModeFn,
       );
     } on Object {
       return ZbFfiBridge._(
@@ -411,12 +437,25 @@ class ZbFfiBridge {
   final _PushInputPacketDart? _pushInputFn;
   final _GetSessionMetricsDart? _getMetricsFn;
   final _DisconnectHostDart? _disconnectFn;
+  final _SetPrivacyModeDart? _setPrivacyModeFn;
 
   final ffi.Pointer<ZbCInputPacket> _reusableInputPtr;
   final ffi.Pointer<ZbCSessionMetrics> _reusableMetricsPtr;
   bool _disposed = false;
 
   bool get isNativeLoaded => _lib != null && _runtimeHandle != ffi.nullptr && !_disposed;
+
+  /// Dispatches Host Privacy Mode (`0=Off, 1=DisplayOff, 2=Screensaver`) over core UDP `0x04`.
+  int setPrivacyMode({
+    required int sessionId,
+    required int mode,
+    required int style,
+    required bool blockLocalInput,
+  }) {
+    final fn = _setPrivacyModeFn;
+    if (!isNativeLoaded || fn == null || sessionId == 0) return -1;
+    return fn(_runtimeHandle, sessionId, mode, style, blockLocalInput ? 1 : 0);
+  }
 
   /// Raw address of `ZbFfiRuntimeHandle*` passed over MethodChannel to native video hosts.
   int get runtimeHandleAddress => _disposed ? 0 : _runtimeHandle.address;
@@ -853,6 +892,35 @@ class NativeSurfaceChannel {
       );
     } on MissingPluginException {
       return;
+    }
+  }
+
+  /// Configures macOS/desktop Metal/VRR low-latency presentation (`144Hz / 240Hz`).
+  Future<void> configureHighRefresh({
+    required int targetFps,
+    required bool vrrLowLatency,
+  }) async {
+    try {
+      await _surfaceChannel.invokeMethod<void>(
+        'configureHighRefresh',
+        <String, Object>{
+          'targetFps': targetFps.clamp(15, 240),
+          'vrrLowLatency': vrrLowLatency,
+        },
+      );
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  /// Opens the native OS image picker (`NSOpenPanel` on macOS) to choose a custom privacy screensaver.
+  Future<String?> pickPrivacyImage() async {
+    try {
+      final path = await _surfaceChannel.invokeMethod<String>('pickPrivacyImage');
+      if (path == null || path.trim().isEmpty) return null;
+      return path.trim();
+    } on MissingPluginException {
+      return null;
     }
   }
 

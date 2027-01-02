@@ -28,6 +28,7 @@ import 'hud_models.dart';
 import 'hud_profile_store.dart';
 import 'ipc_client.dart';
 import 'p2p_ffi.dart';
+import 'privacy_mode_prefs.dart';
 import 'viewer_prefs.dart';
 import 'win_h264_decoder.dart';
 import 'win_native_viewer.dart';
@@ -234,6 +235,8 @@ class SessionController extends ChangeNotifier {
     _preventSleep = prefs.preventSleep;
     _closeToTray = prefs.closeToTray;
     _remoteAudioEnabled = prefs.remoteAudioEnabled;
+    _vrrLowLatencyEnabled = prefs.vrrLowLatencyEnabled;
+    _privacyConfig = PrivacyPrefsStore.loadSync();
     _modifierProfile = ZbModifierMappingProfile.values.firstWhere(
       (ZbModifierMappingProfile p) => p.wireValue == prefs.modifierProfile,
       orElse: () => ZbModifierMappingProfile.cmdToAltSwap,
@@ -267,6 +270,7 @@ class SessionController extends ChangeNotifier {
       closeToTray: _closeToTray,
       remoteAudioEnabled: _remoteAudioEnabled,
       modifierProfile: _modifierProfile.wireValue,
+      vrrLowLatencyEnabled: _vrrLowLatencyEnabled,
     ).saveSync();
   }
 
@@ -371,7 +375,11 @@ class SessionController extends ChangeNotifier {
   bool _fillViewport = false;
 
   bool _relativePointerLocked = false;
-  bool _privacyScreenEnabled = false;
+  bool _vrrLowLatencyEnabled = true;
+  HostPrivacyMode _hostPrivacyMode = HostPrivacyMode.disabled;
+  PrivacyScreensaverConfig _privacyConfig = const PrivacyScreensaverConfig();
+  Timer? _privacyHeartbeatTimer;
+  void Function(String message)? onPrivacyNotice;
   bool _hudVisible = false;
   TouchInteractionMode _touchMode = Platform.isAndroid
       ? TouchInteractionMode.trackpadPointer
@@ -882,7 +890,10 @@ class SessionController extends ChangeNotifier {
   bool get superScreenEnabled => _superScreenEnabled;
 
   bool get relativePointerLocked => _relativePointerLocked;
-  bool get privacyScreenEnabled => _privacyScreenEnabled;
+  bool get privacyScreenEnabled => _hostPrivacyMode.isActive;
+  HostPrivacyMode get hostPrivacyMode => _hostPrivacyMode;
+  PrivacyScreensaverConfig get privacyScreensaverConfig => _privacyConfig;
+  bool get vrrLowLatencyEnabled => _vrrLowLatencyEnabled;
   bool get hudVisible => _hudVisible;
   TouchInteractionMode get touchMode => _touchMode;
   ZbModifierMappingProfile get modifierProfile => _modifierProfile;
@@ -1058,7 +1069,7 @@ class SessionController extends ChangeNotifier {
   }) {
     final targetW = width ?? (enabled ? 2560 : _remoteScreenWidth);
     final targetH = height ?? (enabled ? 1440 : _remoteScreenHeight);
-    final targetFps = (fps ?? _streamConfig.fps).clamp(15, 144);
+    final targetFps = (fps ?? _streamConfig.fps).clamp(15, 240);
     _superScreenEnabled = enabled;
     if (enabled) {
       _followHostResolution = false;
@@ -1072,6 +1083,12 @@ class SessionController extends ChangeNotifier {
       fps: targetFps,
     );
     _persistViewerPrefs();
+    unawaited(
+      _notifyHighRefreshNative(
+        targetFps: targetFps,
+        vrrLowLatency: _vrrLowLatencyEnabled,
+      ),
+    );
     if (isStreaming && _hasLiveTransport) {
       if (enabled) {
         final packedB = ((targetH & 0xFFFF) << 16) | (targetFps & 0xFFFF);
@@ -1088,6 +1105,10 @@ class SessionController extends ChangeNotifier {
   int openWinNativeMenu() {
     final v = _winNativeViewer;
     if (v == null) return 0;
+    v.setMenuExtras(
+      vrrLowLatency: _vrrLowLatencyEnabled,
+      privacyMode: _hostPrivacyMode.wireValue,
+    );
     return v.openNativeMenu(
       curWidth: _streamConfig.width,
       curHeight: _streamConfig.height,
@@ -1939,15 +1960,70 @@ class SessionController extends ChangeNotifier {
       _superScreenEnabled = false;
       updated = next.copyWith(useVirtualMonitor: false);
     }
-    _streamConfig = updated;
+    _streamConfig = updated.copyWith(fps: updated.fps.clamp(15, 240));
     _persistViewerPrefs();
+    unawaited(
+      _notifyHighRefreshNative(
+        targetFps: _streamConfig.fps,
+        vrrLowLatency: _vrrLowLatencyEnabled,
+      ),
+    );
     if (isStreaming && _hasLiveTransport) {
       if (wasSuperScreen && !_superScreenEnabled) {
-        _sendLiveInput(8, 0, updated.fps);
+        _sendLiveInput(8, 0, _streamConfig.fps);
       }
-      _sendLiveInput(5, updated.width, updated.fps);
+      _sendLiveInput(5, _streamConfig.width, _streamConfig.fps);
     }
     notifyListeners();
+  }
+
+  /// Toggles VRR / ProMotion / DXGI `ALLOW_TEARING` low-latency presentation mode.
+  void setVrrLowLatencyEnabled(bool enabled) {
+    if (_vrrLowLatencyEnabled == enabled) return;
+    _vrrLowLatencyEnabled = enabled;
+    _persistViewerPrefs();
+    _winNativeViewer?.setMenuExtras(
+      vrrLowLatency: enabled,
+      privacyMode: _hostPrivacyMode.wireValue,
+    );
+    unawaited(
+      _notifyHighRefreshNative(
+        targetFps: _streamConfig.fps,
+        vrrLowLatency: enabled,
+      ),
+    );
+    notifyListeners();
+  }
+
+  Future<void> _notifyHighRefreshNative({
+    required int targetFps,
+    required bool vrrLowLatency,
+  }) async {
+    final args = <String, Object>{
+      'targetFps': targetFps.clamp(30, 240),
+      'vrrLowLatency': vrrLowLatency,
+    };
+    if (Platform.isMacOS) {
+      try {
+        await _macVideoChannel.invokeMethod<void>('configureHighRefresh', args);
+      } on MissingPluginException {
+        // Fallback to native_surface channel below.
+      } on Object {
+        // Ignore transient channel error.
+      }
+    } else if (Platform.isAndroid) {
+      try {
+        await _androidVideoChannel.invokeMethod<void>('configureHighRefresh', args);
+      } on MissingPluginException {
+        // Fallback to native_surface channel below.
+      } on Object {
+        // Ignore transient channel error.
+      }
+    }
+    await _surfaceChannel.configureHighRefresh(
+      targetFps: targetFps,
+      vrrLowLatency: vrrLowLatency,
+    );
   }
 
   void setJpegQuality(int qualityPct) {
@@ -2313,6 +2389,12 @@ class SessionController extends ChangeNotifier {
             _applyDragTransferEvent(call.arguments as Map<Object?, Object?>);
           } else if (call.method == 'onAudioStatus' && call.arguments is Map) {
             _handleAudioStatusEvent(call.arguments as Map<Object?, Object?>);
+          } else if (call.method == 'onPrivacyStatus' && call.arguments is Map) {
+            final map = call.arguments as Map<Object?, Object?>;
+            final mode = (map['mode'] as num?)?.toInt() ?? 0;
+            final style = (map['style'] as num?)?.toInt() ?? 0;
+            final reason = (map['reason'] as num?)?.toInt() ?? 0;
+            _handleHostPrivacyStatusUpdate(mode, style, reason);
           } else if (call.method == 'onWindowBlur') {
             releaseAllKeys();
           } else if (call.method == 'onDisconnected') {
@@ -2337,6 +2419,7 @@ class SessionController extends ChangeNotifier {
             'fill': _fillViewport,
             'topInset': _autoHideTopBar ? 0.0 : 34.0,
             'remoteAudioEnabled': _remoteAudioEnabled,
+            'vrrLowLatency': _vrrLowLatencyEnabled,
             'modifierProfile': _modifierProfile.wireValue,
             if (_remoteOsHint.isNotEmpty) 'remoteOs': _remoteOsHint,
           },
@@ -2489,6 +2572,12 @@ class SessionController extends ChangeNotifier {
             notifyListeners();
           } else if (call.method == 'onAudioStatus' && call.arguments is Map) {
             _handleAudioStatusEvent(call.arguments as Map<Object?, Object?>);
+          } else if (call.method == 'onPrivacyStatus' && call.arguments is Map) {
+            final map = call.arguments as Map<Object?, Object?>;
+            final mode = (map['mode'] as num?)?.toInt() ?? 0;
+            final style = (map['style'] as num?)?.toInt() ?? 0;
+            final reason = (map['reason'] as num?)?.toInt() ?? 0;
+            _handleHostPrivacyStatusUpdate(mode, style, reason);
           } else if (call.method == 'onDisconnected') {
             if (call.arguments is Map) {
               final reason = ((call.arguments as Map<Object?, Object?>)['reason'] as String?) ?? '';
@@ -2744,7 +2833,12 @@ class SessionController extends ChangeNotifier {
 
     while (len - offset >= 13) {
       final ftype = _rxPending[offset];
-      if (ftype != 0x01 && ftype != 0x02 && ftype != 0x04 && ftype != 0x06 && ftype != 0x07) {
+      if (ftype != 0x01 &&
+          ftype != 0x02 &&
+          ftype != 0x04 &&
+          ftype != 0x06 &&
+          ftype != 0x07 &&
+          ftype != 0x0A) {
         _rxPending = Uint8List(0);
         return;
       }
@@ -2758,7 +2852,12 @@ class SessionController extends ChangeNotifier {
       if (len - offset < totalNeed) {
         break;
       }
-      if (ftype == 0x01 || ftype == 0x02) {
+      if (ftype == 0x0A && frameLen >= 4) {
+        final modeRaw = _rxPending[offset + 13];
+        final styleRaw = _rxPending[offset + 14];
+        final reasonRaw = _rxPending[offset + 16];
+        _handleHostPrivacyStatusUpdate(modeRaw, styleRaw, reasonRaw);
+      } else if (ftype == 0x01 || ftype == 0x02) {
         final payload = Uint8List.fromList(
           _rxPending.sublist(offset + 13, offset + totalNeed),
         );
@@ -2890,6 +2989,10 @@ class SessionController extends ChangeNotifier {
       final audSt = v.pollAudioStatus();
       if (audSt != null) {
         _handleAudioStatusEvent(audSt);
+      }
+      final privSt = v.pollPrivacyStatus();
+      if (privSt != null) {
+        _handleHostPrivacyStatusUpdate(privSt.mode, privSt.style, privSt.reason);
       }
       final nextBadge = snap.decodeBadge;
       final changed = snap.remoteWidth != _remoteScreenWidth ||
@@ -3146,7 +3249,9 @@ class SessionController extends ChangeNotifier {
     }
 
     _activeSessionId = 0;
-    _privacyScreenEnabled = false;
+    _privacyHeartbeatTimer?.cancel();
+    _privacyHeartbeatTimer = null;
+    _hostPrivacyMode = HostPrivacyMode.disabled;
     _isFullscreen = false;
     _lifecycle = SessionLifecycleState.idle;
     notifyListeners();
@@ -3161,7 +3266,202 @@ class SessionController extends ChangeNotifier {
   }
 
   void togglePrivacyScreen() {
-    _privacyScreenEnabled = !_privacyScreenEnabled;
+    final next = _hostPrivacyMode.isActive
+        ? HostPrivacyMode.disabled
+        : HostPrivacyMode.blankDisplay;
+    setHostPrivacyMode(next);
+  }
+
+  /// Switches the remote Host Privacy Mode (`不启用` / `关闭显示屏` / `隐私屏保`),
+  /// dispatching the live config/command frames and maintaining a `1500 ms` watchdog heartbeat.
+  void setHostPrivacyMode(HostPrivacyMode mode) {
+    if (mode.isActive && _viewOnlyMode) {
+      onPrivacyNotice?.call('纯观看模式下无法修改被控端防窥模式');
+      return;
+    }
+    _hostPrivacyMode = mode;
+    _winNativeViewer?.setMenuExtras(
+      vrrLowLatency: _vrrLowLatencyEnabled,
+      privacyMode: mode.wireValue,
+    );
+
+    if (isStreaming) {
+      if (mode == HostPrivacyMode.screensaver) {
+        _sendPrivacyConfigWire(_privacyConfig);
+      }
+      final packedA = _privacyConfig.packControlArgA(mode);
+      if (_hasLiveTransport) {
+        _sendLiveInput(13, packedA, 0);
+      }
+      if (_activeSessionId != 0 && !_hasLiveTransport) {
+        _ffi.setPrivacyMode(
+          sessionId: _activeSessionId,
+          mode: mode.wireValue,
+          style: _privacyConfig.preset.wireValue,
+          blockLocalInput: _privacyConfig.blockLocalInput,
+        );
+      }
+    }
+
+    _syncPrivacyHeartbeatTimer();
+    notifyListeners();
+  }
+
+  /// Persists custom privacy screensaver settings (`privacy_prefs.json`) and syncs live to host.
+  void updatePrivacyScreensaverConfig(
+    PrivacyScreensaverConfig next, {
+    bool applyNow = false,
+  }) {
+    _privacyConfig = next;
+    PrivacyPrefsStore.saveSync(next);
+    if (isStreaming && _hasLiveTransport) {
+      _sendPrivacyConfigWire(next);
+      if (_hostPrivacyMode == HostPrivacyMode.screensaver && !applyNow) {
+        _sendLiveInput(13, next.packControlArgA(HostPrivacyMode.screensaver), 0);
+      }
+    }
+    if (applyNow) {
+      setHostPrivacyMode(HostPrivacyMode.screensaver);
+      return;
+    }
+    notifyListeners();
+  }
+
+  /// Opens the platform-native image file picker (Windows `GetOpenFileNameW` / macOS `NSOpenPanel`).
+  Future<String?> pickPrivacyScreensaverImage() async {
+    if (Platform.isWindows) {
+      return WinNativeViewer.pickImageFile();
+    }
+    if (Platform.isMacOS) {
+      try {
+        final path = await _macVideoChannel.invokeMethod<String>('pickPrivacyImage');
+        if (path != null && path.trim().isNotEmpty) {
+          return path.trim();
+        }
+        return null;
+      } on MissingPluginException {
+        return _surfaceChannel.pickPrivacyImage();
+      } on Object {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  void _syncPrivacyHeartbeatTimer() {
+    _privacyHeartbeatTimer?.cancel();
+    _privacyHeartbeatTimer = null;
+    if (!isStreaming || !_hostPrivacyMode.isActive) return;
+    // Feed Host's 5000ms hard privacy watchdog every 1500ms so legitimate sessions stay alive
+    // while abrupt network loss / process crash guarantees automatic restore <= 5.5s.
+    _privacyHeartbeatTimer = Timer.periodic(
+      const Duration(milliseconds: 1500),
+      (_) {
+        if (!isStreaming || !_hostPrivacyMode.isActive || _disposed) {
+          _privacyHeartbeatTimer?.cancel();
+          _privacyHeartbeatTimer = null;
+          return;
+        }
+        _sendLivePing();
+      },
+    );
+  }
+
+  void _sendLivePing() {
+    final winV = _winNativeViewer;
+    if (winV != null) {
+      winV.sendPing();
+      return;
+    }
+    if (_nativeMacVideoActive) {
+      unawaited(
+        _macVideoChannel.invokeMethod<void>('sendPing').catchError((Object _) {}),
+      );
+      return;
+    }
+    if (_nativeAndroidVideoActive) {
+      unawaited(
+        _androidVideoChannel.invokeMethod<void>('sendPing').catchError((Object _) {}),
+      );
+      return;
+    }
+    final sock = _liveSocket;
+    if (sock == null) return;
+    final pkt = Uint8List(10);
+    pkt[0] = 0x05;
+    try {
+      sock.add(pkt);
+    } on Object {
+      // Ignore transient write error; disconnect handler will clean up.
+    }
+  }
+
+  void _sendPrivacyConfigWire(PrivacyScreensaverConfig cfg) {
+    final payload = cfg.encodeWireConfigPayload();
+    if (payload.isEmpty) return;
+    final winV = _winNativeViewer;
+    if (winV != null) {
+      winV.sendPrivacyConfig(payload);
+      return;
+    }
+    if (_nativeMacVideoActive) {
+      unawaited(
+        _macVideoChannel
+            .invokeMethod<void>(
+              'sendPrivacyConfig',
+              <String, Object>{'payload': payload},
+            )
+            .catchError((Object _) {}),
+      );
+      return;
+    }
+    if (_nativeAndroidVideoActive) {
+      unawaited(
+        _androidVideoChannel
+            .invokeMethod<void>(
+              'sendPrivacyConfig',
+              <String, Object>{'payload': payload},
+            )
+            .catchError((Object _) {}),
+      );
+      return;
+    }
+    final sock = _liveSocket;
+    if (sock == null) return;
+    final hdr = Uint8List(10);
+    final bd = ByteData.sublistView(hdr);
+    hdr[0] = 0x09;
+    bd.setUint32(6, payload.length, Endian.little);
+    try {
+      sock.add(hdr);
+      sock.add(payload);
+    } on Object {
+      // Ignore transient socket error.
+    }
+  }
+
+  void _handleHostPrivacyStatusUpdate(int modeRaw, int styleRaw, int reasonRaw) {
+    final nextMode = HostPrivacyMode.fromWire(modeRaw);
+    final wasActive = _hostPrivacyMode.isActive;
+    _hostPrivacyMode = nextMode;
+    _winNativeViewer?.setMenuExtras(
+      vrrLowLatency: _vrrLowLatencyEnabled,
+      privacyMode: nextMode.wireValue,
+    );
+    _syncPrivacyHeartbeatTimer();
+
+    if (wasActive && !nextMode.isActive) {
+      final msg = switch (reasonRaw) {
+        2 => '被控端防窥模式已触发 5 秒心跳超时看门狗，已自动恢复物理显示与本地输入',
+        3 => '被控端检测到 Ctrl+Alt+Del 安全桌面切换，防窥模式已自动退出',
+        4 => '被控端触发本地紧急退出热键，防窥模式已恢复显示',
+        5 => '被控端进入锁屏或 UAC 安全桌面，防窥模式已自动恢复显示',
+        _ => null,
+      };
+      if (msg != null) {
+        onPrivacyNotice?.call(msg);
+      }
+    }
     notifyListeners();
   }
 
@@ -3508,6 +3808,8 @@ class SessionController extends ChangeNotifier {
     _disposed = true;
     _trailingMouseTimer?.cancel();
     _trailingMouseTimer = null;
+    _privacyHeartbeatTimer?.cancel();
+    _privacyHeartbeatTimer = null;
     _dragTransferHideTimer?.cancel();
     _metricsTimer?.cancel();
     _lanScanTimer?.cancel();

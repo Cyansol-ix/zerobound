@@ -93,7 +93,8 @@ impl PeerMediaCapabilities {
         }
     }
 
-    /// Apple Silicon Pro / Max / Ultra VideoToolbox: HEVC Main444 + H.264 + 10-bit HDR.
+    /// Apple Silicon Pro / Max / Ultra VideoToolbox: HEVC Main444 + H.264 + 10-bit HDR,
+    /// up to 4K@144Hz / 1080p@240Hz on external high-refresh displays.
     pub const fn apple_silicon_pro_max() -> Self {
         Self {
             hw_av1: false,
@@ -105,13 +106,14 @@ impl PeerMediaCapabilities {
             hw_10bit_hdr: true,
             max_width: 3840,
             max_height: 2160,
-            max_fps: 144,
+            max_fps: 240,
             supports_ltr: true,
             av1_encode_us: None,
         }
     }
 
-    /// Apple Silicon M3+ client decoder: AV1 HW decode + HEVC Main444 + H.264 + 10-bit HDR.
+    /// Apple Silicon M3+ client decoder: AV1 HW decode + HEVC Main444 + H.264 + 10-bit HDR,
+    /// up to 4K@144Hz / 1080p@240Hz.
     pub const fn apple_silicon_m3_plus_client() -> Self {
         Self {
             hw_av1: true,
@@ -123,7 +125,7 @@ impl PeerMediaCapabilities {
             hw_10bit_hdr: true,
             max_width: 3840,
             max_height: 2160,
-            max_fps: 144,
+            max_fps: 240,
             supports_ltr: true,
             av1_encode_us: None,
         }

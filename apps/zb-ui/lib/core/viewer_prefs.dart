@@ -203,6 +203,7 @@ class ViewerPrefs {
     this.closeToTray = true,
     this.remoteAudioEnabled = true,
     this.modifierProfile = 2,
+    this.vrrLowLatencyEnabled = true,
   });
 
   final bool followHostResolution;
@@ -219,6 +220,7 @@ class ViewerPrefs {
   final bool closeToTray;
   final bool remoteAudioEnabled;
   final int modifierProfile;
+  final bool vrrLowLatencyEnabled;
 
   ViewerPrefs copyWith({
     bool? followHostResolution,
@@ -235,6 +237,7 @@ class ViewerPrefs {
     bool? closeToTray,
     bool? remoteAudioEnabled,
     int? modifierProfile,
+    bool? vrrLowLatencyEnabled,
   }) {
     return ViewerPrefs(
       followHostResolution: followHostResolution ?? this.followHostResolution,
@@ -251,6 +254,7 @@ class ViewerPrefs {
       closeToTray: closeToTray ?? this.closeToTray,
       remoteAudioEnabled: remoteAudioEnabled ?? this.remoteAudioEnabled,
       modifierProfile: modifierProfile ?? this.modifierProfile,
+      vrrLowLatencyEnabled: vrrLowLatencyEnabled ?? this.vrrLowLatencyEnabled,
     );
   }
 
@@ -269,12 +273,13 @@ class ViewerPrefs {
         'closeToTray': closeToTray,
         'remoteAudioEnabled': remoteAudioEnabled,
         'modifierProfile': modifierProfile,
+        'vrrLowLatencyEnabled': vrrLowLatencyEnabled,
       };
 
   static ViewerPrefs fromJson(Map<String, Object?> json) {
     final w = ((json['width'] as num?)?.toInt() ?? 1920).clamp(640, 3840);
     final h = ((json['height'] as num?)?.toInt() ?? 1080).clamp(480, 2160);
-    final fps = ((json['fps'] as num?)?.toInt() ?? 120).clamp(15, 144);
+    final fps = ((json['fps'] as num?)?.toInt() ?? 120).clamp(15, 240);
     final q = ((json['quality'] as num?)?.toInt() ?? 85).clamp(35, 95);
     final modProf = ((json['modifierProfile'] as num?)?.toInt() ?? 2).clamp(0, 2);
     return ViewerPrefs(
@@ -292,6 +297,7 @@ class ViewerPrefs {
       closeToTray: (json['closeToTray'] as bool?) ?? true,
       remoteAudioEnabled: (json['remoteAudioEnabled'] as bool?) ?? true,
       modifierProfile: modProf,
+      vrrLowLatencyEnabled: (json['vrrLowLatencyEnabled'] as bool?) ?? true,
     );
   }
 

@@ -1,7 +1,7 @@
 # ZeroBound（零界远程）开发与技术文档总览
 
 > **项目代号**：`ZeroBound`（中文名：**零界远程**；仓库与包前缀：`zerobound` / `zb-*`）  
-> **当前版本与阶段**：已完成 M0~M4 基础架构闭环并发布 **`V0.1.3`** 实机测试版；当前处于 **`V0.1.4` 实机回归、体验修复与核心特性补齐阶段**（Phase 1 覆盖 **Windows**、**macOS**、**Android** 三大平台及轻量协调服务 `services/zb-signal`）。  
+> **当前版本与阶段**：已完成 M0~M4 基础架构闭环及 `V0.1.4` 全部 4 个波次（`V014-B1` ~ `V014-B4`）实机修复与核心特性落地，当前发布版本 **`V0.1.4`**（Phase 1 覆盖 **Windows**、**macOS**、**Android** 三大平台及轻量协调服务 `services/zb-signal`）。  
 > **核心定位**：聚焦局域网超低延迟、非局域网优先 P2P 打洞直连与极致低系统资源占用。
 
 ## 1. 核心架构速览
@@ -13,7 +13,7 @@ ZeroBound 采用 **“Rust 核心 + 平台原生薄适配层 + Flutter UI + 轻�
 3. **Zero-Friction（局域网直连 + 非局域网优先 P2P 打洞）**：
    - **局域网零配置发现**：mDNS（`_zerobound._udp.local.`）+ UDP `47988` 广播毫秒级发现直连；
    - **非局域网 6 级 P2P 优先建连瀑布流**：`Tier 0 LanDirect` -> `Tier 1 WanIpv6Direct`（公网 IPv6 SPI 状态防火墙针孔穿透）-> `Tier 2 WanPortMapDirect`（UPnP-IGD / NAT-PMP / PCP）-> `Tier 3 WanStunConeP2p`（RFC 5780 锥形 NAT `< 10 ms` 时间同步并发 `0xF1` 打洞）-> `Tier 4 WanSymmetricP2p`（NAT3+NAT4 端口步长预测 + 受控生日悖论 64 Socket vs 256 端口探测，`< 25 KB / <= 1.2 s`）-> `Tier 5 WanRelayFallback`（**可选配置**：启用中继时 `2000 ms` 超时自动切加密微中继兜底并每 `30 s` 后台静默 0-RTT 切回 P2P；未配置/禁用中继时直接返回明确的 P2P 失败原因与 NAT 诊断）；
-   - **外设、无头与隐私生态**：SPAKE2 6 位 PIN / 扫码 / 9 位设备码配对、Noise_IK 1-RTT 会话协商、IDD / `CGVirtualDisplay` 无头虚拟屏、ViGEmBus 虚拟手柄震动回传、Android 可编程游戏虚拟按键 HUD，以及**被控端防窥模式**（规划落地中：支持不启用 / 关闭显示屏 / 隐私屏保 / 自定义隐私屏保，内置 5 秒心跳与 `Ctrl+Alt+Del` 硬看门狗）。
+   - **外设、无头与隐私生态**：SPAKE2 6 位 PIN / 扫码 / 9 位设备码配对、Noise_IK 1-RTT 会话协商、IDD / `CGVirtualDisplay` 无头虚拟屏、ViGEmBus 虚拟手柄震动回传、Android 可编程游戏虚拟按键 HUD，以及**被控端防窥模式**（支持不启用 / 关闭显示屏 / 隐私屏保 / 自定义隐私屏保，内置 5 秒心跳超时与 `Ctrl+Alt+Del` / 紧急热键硬看门狗）。
 
 ### 1.1 Phase 1 平台与服务角色矩阵
 
@@ -44,7 +44,7 @@ ZeroBound 采用 **“Rust 核心 + 平台原生薄适配层 + Flutter UI + 轻�
 | **P2P 打洞建连耗时** | **P50 <= 600 ms / P95 <= 1800 ms** | `2000 ms` 未连通触发可选密文微中继（每 `30 s` 后台静默升级回 P2P），未配置中继时返回明确诊断 |
 | **Wi-Fi <-> 5G 迁移** | **0-RTT 无缝迁移（卡顿 <= 150 ms）** | 依托 `SessionID (4B)` + AEAD 校验实现不断流、不误释放输入键位 |
 | **硬件光标感知延迟** | **0 ms 体感延迟** | 形状缓存哈希同步 + 控制端本地系统光标层渲染 |
-| **极限画质规格（目标，待实现）** | **4K@144Hz / 1080p@240Hz** | 规划于 `V0.1.4` 后续波次实机落地；支持办公锐利文字模式（可选 YUV444）与游戏高刷动态模式（微秒级 UDP Pacing + 按需 IDR / LTR） |
+| **极限画质规格** | **4K@144Hz / 1080p@240Hz** | 支持办公锐利文字模式（可选 YUV444）与游戏高刷动态模式（Multi-Slice + 微秒级 UDP Pacing + VRR / ProMotion / `ALLOW_TEARING` + 按需 IDR / LTR） |
 | **被控端待机占用** | **RAM <= 15 MB / CPU < 0.1%** | 仅原生后台守护进程运行（含 `45 s` 轻量信令保活），无 UI 引擎常驻 |
 | **被控端推流占用** | **RAM <= 55 MB / CPU <= 2% / 3D GPU <= 3%** | 1080p@60fps 硬件编码场景（不含独立媒体编码引擎 VPU） |
 | **控制端拉流占用** | **桌面 RAM <= 90 MB / Android <= 110 MB / CPU <= 3%** | 1080p@60fps 硬解直出渲染场景 |

@@ -580,6 +580,30 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
     }
 }
 
+ZbMacStatus zb_mac_metal_renderer_set_vrr_low_latency(
+    void* handle,
+    bool low_latency_vrr,
+    uint32_t target_fps
+) {
+    if (handle == nullptr) {
+        return ZB_MAC_ERR_INVALID_ARG;
+    }
+    auto* st = static_cast<ZbMetalRendererState*>(handle);
+    std::lock_guard<std::mutex> lock(st->mutex);
+    if (st->layer == nil) {
+        return ZB_MAC_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        // Align with ProMotion / VRR display sync up to 120 Hz; allow unlocking VSync when
+        // user explicitly enables low-latency VRR mode at 144Hz/240Hz to avoid 120Hz capping.
+        st->layer.displaySyncEnabled = (low_latency_vrr && target_fps > 120u) ? NO : YES;
+        [CATransaction commit];
+    }
+    return ZB_MAC_OK;
+}
+
 ZbMacStatus zb_mac_metal_renderer_resize(void* handle, uint32_t width, uint32_t height) {
     if (handle == nullptr || width == 0 || height == 0) {
         return ZB_MAC_ERR_INVALID_ARG;

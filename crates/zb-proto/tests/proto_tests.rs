@@ -702,3 +702,64 @@ fn xor_fec_variable_length_recovery_and_errors() {
         })
     );
 }
+
+#[test]
+fn v014_b4_privacy_ctrl_frame_and_image_magic_validation() {
+    use zb_proto::{
+        PRIVACY_CTRL_FRAME_BYTES, PRIVACY_FLAG_BLOCK_LOCAL_INPUT, PrivacyCtrlFrame, PrivacyMode,
+        PrivacyRestoreCode, PrivacyScreensaverStyle, validate_privacy_image_magic,
+    };
+
+    let cmd = PrivacyCtrlFrame::command(
+        PrivacyMode::Screensaver,
+        PrivacyScreensaverStyle::CustomImage,
+        true,
+        42,
+    );
+    let mut wire = [0u8; PRIVACY_CTRL_FRAME_BYTES];
+    assert_eq!(cmd.encode(&mut wire).unwrap(), PRIVACY_CTRL_FRAME_BYTES);
+    let decoded = PrivacyCtrlFrame::decode(&wire).unwrap();
+    assert_eq!(decoded, cmd);
+    assert!((decoded.flags & PRIVACY_FLAG_BLOCK_LOCAL_INPUT) != 0);
+
+    let packed = cmd.pack_compact_u32();
+    let (m, s, f) = PrivacyCtrlFrame::unpack_compact_u32(packed).unwrap();
+    assert_eq!(m, PrivacyMode::Screensaver);
+    assert_eq!(s, PrivacyScreensaverStyle::CustomImage);
+    assert_eq!(f, cmd.flags);
+
+    let report = PrivacyCtrlFrame::status_report(
+        PrivacyMode::Off,
+        PrivacyScreensaverStyle::SystemMaintenance,
+        PrivacyRestoreCode::HeartbeatTimeout,
+        43,
+    );
+    assert_eq!(report.encode(&mut wire).unwrap(), PRIVACY_CTRL_FRAME_BYTES);
+    assert_eq!(PrivacyCtrlFrame::decode(&wire).unwrap(), report);
+
+    // Reject invalid enum values.
+    wire[0] = 99;
+    assert!(PrivacyCtrlFrame::decode(&wire).is_err());
+
+    // Image magic checks (PNG / JPEG / BMP / WebP vs invalid / oversized).
+    assert_eq!(
+        validate_privacy_image_magic(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 1
+        ]),
+        Some("png")
+    );
+    assert_eq!(
+        validate_privacy_image_magic(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1]),
+        Some("jpg")
+    );
+    assert_eq!(
+        validate_privacy_image_magic(b"BM1234567890"),
+        Some("bmp")
+    );
+    assert_eq!(
+        validate_privacy_image_magic(b"RIFF\x00\x00\x00\x00WEBP"),
+        Some("webp")
+    );
+    assert_eq!(validate_privacy_image_magic(b"MZexecutable!"), None);
+    assert_eq!(validate_privacy_image_magic(b"short"), None);
+}

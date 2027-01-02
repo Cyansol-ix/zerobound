@@ -26,6 +26,67 @@ constexpr uint64_t kPrivacyDefaultHeartbeatTimeoutMs = 5000u;
 constexpr uint64_t kPrivacyForceRestoreMaxMs = 500u;
 constexpr uint64_t kPrivacyDefaultPollIntervalMs = 100u;
 
+enum class PrivacyDisplayMode : uint8_t {
+    Off = 0,
+    DisplayOff = 1,
+    Screensaver = 2
+};
+
+enum class PrivacyScreensaverTheme : uint8_t {
+    ObsidianShield = 0,
+    SystemMaintenance = 1,
+    FocusWave = 2,
+    CustomImage = 3
+};
+
+// Rejects empty paths, path traversal (".."), control chars, and non-image extensions.
+inline bool is_safe_privacy_image_path(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    size_t len = 0;
+    const char* last_dot = nullptr;
+    for (const char* p = path; *p != '\0'; ++p) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (ch < 0x20u || ch == 0x7Fu) {
+            return false;
+        }
+        if (*p == '.' && p[1] == '.') {
+            const bool prev_sep = (p == path || p[-1] == '/' || p[-1] == '\\');
+            const bool next_sep = (p[2] == '\0' || p[2] == '/' || p[2] == '\\');
+            if (prev_sep && next_sep) {
+                return false;
+            }
+        }
+        if (*p == '.') {
+            last_dot = p;
+        } else if (*p == '/' || *p == '\\') {
+            last_dot = nullptr;
+        }
+        if (++len > 1024u) {
+            return false;
+        }
+    }
+    if (last_dot == nullptr) {
+        return false;
+    }
+    auto eq_ci = [](const char* a, const char* b) noexcept -> bool {
+        while (*a != '\0' && *b != '\0') {
+            char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + ('a' - 'A')) : *b;
+            if (ca != cb) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(last_dot, ".png") || eq_ci(last_dot, ".jpg") ||
+           eq_ci(last_dot, ".jpeg") || eq_ci(last_dot, ".bmp") ||
+           eq_ci(last_dot, ".webp");
+}
+
 enum class PrivacyRestoreReason : uint32_t {
     None = 0,
     ManualDisable = 1,
@@ -288,7 +349,9 @@ private:
     std::thread worker_;
 };
 
-// Cross-platform detector for physical emergency chord Ctrl+Shift+Alt+Esc.
+// Cross-platform detector for physical emergency chords:
+// - Ctrl+Shift+Alt+Esc (0x1B)
+// - Ctrl+Alt+P (0x50)
 struct EmergencyChordState {
     bool ctrl_down = false;
     bool shift_down = false;
@@ -299,6 +362,7 @@ struct EmergencyChordState {
         constexpr uint32_t kVkControl = 0x11u;
         constexpr uint32_t kVkMenu = 0x12u;
         constexpr uint32_t kVkEscape = 0x1Bu;
+        constexpr uint32_t kVkKeyP = 0x50u;
         constexpr uint32_t kVkLShift = 0xA0u;
         constexpr uint32_t kVkRShift = 0xA1u;
         constexpr uint32_t kVkLControl = 0xA2u;
@@ -314,6 +378,8 @@ struct EmergencyChordState {
             alt_down = key_down;
         } else if (vk_code == kVkEscape && key_down) {
             return ctrl_down && shift_down && alt_down;
+        } else if (vk_code == kVkKeyP && key_down) {
+            return ctrl_down && alt_down;
         }
         return false;
     }
