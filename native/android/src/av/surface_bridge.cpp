@@ -133,6 +133,7 @@ ZbAndroidStatus zb_and_decoder_set_surface(void* handle, void* a_native_window, 
     if (new_win == nullptr) {
         dec->surface_active.store(false, std::memory_order_seq_cst);
         dec->flushing.store(true, std::memory_order_seq_cst);
+        dec->waiting_for_idr.store(dec->codec_type != ZB_AND_CODEC_AV1, std::memory_order_release);
         zb::android::av::zb_and_decoder_quiesce_submits_locked(dec);
 
         if (dec->codec != nullptr && dec->configured) {
@@ -185,12 +186,14 @@ ZbAndroidStatus zb_and_decoder_set_surface(void* handle, void* a_native_window, 
         }
 
         __android_log_print(ANDROID_LOG_WARN, zb::android::av::kSurfaceLogTag,
-                            "AMediaCodec_setOutputSurface failed (%d); reconfiguring with new surface",
+                            "AMediaCodec_setOutputSurface failed (%d); recreating and reconfiguring with new surface",
                             static_cast<int>(swap_st));
         dec->surface_active.store(false, std::memory_order_seq_cst);
+        dec->waiting_for_idr.store(dec->codec_type != ZB_AND_CODEC_AV1, std::memory_order_release);
         AMediaCodec_stop(dec->codec);
         dec->configured = false;
         zb::android::av::zb_and_decoder_reset_queues_locked(dec);
+        (void)zb::android::av::zb_and_decoder_recreate_instance_locked(dec);
     }
 
     if (dec->window != nullptr) {

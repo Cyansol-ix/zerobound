@@ -570,6 +570,17 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
 
     final code9 = SessionController.parseDeviceCode9(trimmed);
     if (code9 != null) {
+      for (final h in widget.controller.discoveredHosts) {
+        if (h.deviceCode9 == code9 &&
+            isNonControllableMobileHost(h, widget.controller)) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('${h.displayName} 为移动控制端，仅支持控制电脑，暂不支持被控')),
+            );
+          }
+          return;
+        }
+      }
       final label = (displayName != null && displayName.isNotEmpty) ? displayName : '设备 $trimmed';
       if (Platform.isMacOS || Platform.isWindows) {
         await widget.controller.launchP2pViewerWindow(
@@ -641,6 +652,14 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
   }
 
   Future<void> _connectSelectedHost(DiscoveredHost host, {bool viewOnly = false}) async {
+    if (isNonControllableMobileHost(host, widget.controller)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${host.displayName} 为移动控制端，仅支持控制电脑，暂不支持被控')),
+        );
+      }
+      return;
+    }
     if (!host.isOnline) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1634,6 +1653,49 @@ class _UuSettingsDialogState extends State<_UuSettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    if (isMobile) {
+      return Dialog(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 620),
+          child: Column(
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
+                child: Row(
+                  children: <Widget>[
+                    const Spacer(),
+                    const Text(
+                      '画质与操控设置',
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF111827),
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close_rounded, size: 19),
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: SettingsPage(controller: widget.controller),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Dialog(
       backgroundColor: Colors.white,
       surfaceTintColor: Colors.white,

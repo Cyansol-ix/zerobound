@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,53 @@ import '../../core/app_version.dart';
 import '../../core/session_controller.dart';
 import '../../core/update_widgets.dart';
 import '../../core/viewer_prefs.dart';
+import 'liquid_glass_nav_bar.dart';
+
+/// Returns true when [osTag] identifies a mobile OS endpoint that acts solely
+/// as a controller client and cannot be remotely controlled as a desktop host.
+bool isNonControllableMobileOsTag(String osTag) {
+  final lower = osTag.trim().toLowerCase();
+  return lower.contains('android') ||
+      lower.contains('ios') ||
+      lower.contains('iphone') ||
+      lower.contains('ipad') ||
+      lower.contains('mobile') ||
+      lower.contains('phone') ||
+      lower.contains('harmony');
+}
+
+/// Returns true when [host] is a non-controllable mobile endpoint (either by OS
+/// tag or by matching the local mobile client device itself).
+bool isNonControllableMobileHost(
+  DiscoveredHost host,
+  SessionController controller,
+) {
+  if (isNonControllableMobileOsTag(host.osTag)) {
+    return true;
+  }
+  if (Platform.isAndroid || Platform.isIOS) {
+    final localDeviceId = controller.cloudSignal.identity?.deviceId ?? '';
+    if (localDeviceId.isNotEmpty &&
+        host.cloudDeviceId != null &&
+        host.cloudDeviceId == localDeviceId) {
+      return true;
+    }
+    final localCode9 = controller.localDaemonStatus?.deviceCode9 ?? 0;
+    if (localCode9 >= 100000000 && host.deviceCode9 == localCode9) {
+      return true;
+    }
+    if (!host.isCloudPeer &&
+        host.address.isNotEmpty &&
+        host.address != '127.0.0.1' &&
+        host.address == controller.localLanIp) {
+      return true;
+    }
+    if (host.hostId == 'local-self') {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// Mobile-first light minimalist shell styled after the user's reference (Image 2):
 /// - Soft `#F5F6FA` canvas with pure white rounded cards and subtle shadows
@@ -84,6 +132,16 @@ class _MobileShellPageState extends State<MobileShellPage> {
       setState(() => _assistError = '验证码需为 6 位数字（同账号或免密设备可留空）');
       return;
     }
+    final targetCode9 = SessionController.parseDeviceCode9(rawTarget);
+    if (targetCode9 != null) {
+      for (final h in widget.controller.discoveredHosts) {
+        if (h.deviceCode9 == targetCode9 &&
+            isNonControllableMobileHost(h, widget.controller)) {
+          setState(() => _assistError = '目标设备为移动控制端，仅支持控制电脑，暂不支持被控');
+          return;
+        }
+      }
+    }
     setState(() => _assistError = null);
     FocusScope.of(context).unfocus();
     await widget.onConnectCodeOrIp(
@@ -93,6 +151,9 @@ class _MobileShellPageState extends State<MobileShellPage> {
   }
 
   void _showDeviceActionSheet(DiscoveredHost host) {
+    if (isNonControllableMobileHost(host, widget.controller)) {
+      return;
+    }
     unawaited(
       showModalBottomSheet<void>(
         context: context,
@@ -342,105 +403,31 @@ class _MobileShellPageState extends State<MobileShellPage> {
   }
 
   Widget _buildFloatingBottomBar() {
-    return Container(
-      height: 62,
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.white.withAlpha(245),
-        borderRadius: BorderRadius.circular(34),
-        border: Border.all(color: const Color(0xFFE6ECF4)),
-        boxShadow: const <BoxShadow>[
-          BoxShadow(
-            color: Color(0x140F172A),
-            blurRadius: 22,
-            offset: Offset(0, 8),
-          ),
-        ],
-      ),
-      child: Row(
-        children: <Widget>[
-          _buildBottomNavItem(
-            index: 0,
-            icon: Icons.desktop_windows_outlined,
-            selectedIcon: Icons.desktop_windows_rounded,
-            label: '我的设备',
-          ),
-          _buildBottomNavItem(
-            index: 1,
-            icon: Icons.swap_horiz_rounded,
-            selectedIcon: Icons.swap_horiz_rounded,
-            label: '远程协助',
-          ),
-          _buildBottomNavItem(
-            index: 2,
-            icon: Icons.person_outline_rounded,
-            selectedIcon: Icons.person_rounded,
-            label: '我的',
-            showBadge: widget.updater.hasUpdate,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBottomNavItem({
-    required int index,
-    required IconData icon,
-    required IconData selectedIcon,
-    required String label,
-    bool showBadge = false,
-  }) {
-    final active = _tabIndex == index;
-    return Expanded(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _tabIndex = index),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOut,
-          decoration: BoxDecoration(
-            color: active ? const Color(0xFFEBF3FF) : Colors.transparent,
-            borderRadius: BorderRadius.circular(28),
-          ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              Stack(
-                clipBehavior: Clip.none,
-                children: <Widget>[
-                  Icon(
-                    active ? selectedIcon : icon,
-                    size: 21,
-                    color: active ? _primaryBlue : _inkMuted,
-                  ),
-                  if (showBadge)
-                    Positioned(
-                      right: -4,
-                      top: -2,
-                      child: Container(
-                        width: 7,
-                        height: 7,
-                        decoration: const BoxDecoration(
-                          color: Color(0xFFEF4444),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                  color: active ? _primaryBlue : _inkMuted,
-                ),
-              ),
-            ],
-          ),
+    return LiquidGlassNavBar(
+      selectedIndex: _tabIndex,
+      onSelected: (int index) {
+        if (_tabIndex != index) {
+          setState(() => _tabIndex = index);
+        }
+      },
+      items: <LiquidGlassNavItem>[
+        const LiquidGlassNavItem(
+          icon: Icons.desktop_windows_outlined,
+          selectedIcon: Icons.desktop_windows_rounded,
+          label: '我的设备',
         ),
-      ),
+        const LiquidGlassNavItem(
+          icon: Icons.swap_horiz_rounded,
+          selectedIcon: Icons.swap_horiz_rounded,
+          label: '远程协助',
+        ),
+        LiquidGlassNavItem(
+          icon: Icons.person_outline_rounded,
+          selectedIcon: Icons.person_rounded,
+          label: '我的',
+          showBadge: widget.updater.hasUpdate,
+        ),
+      ],
     );
   }
 
@@ -593,7 +580,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
             )
           else
             for (final host in onlineHosts) ...<Widget>[
-              _buildOnlineDeviceCard(host),
+              _buildOnlineDeviceCard(host, ctrl),
               const SizedBox(height: 11),
             ],
           if (offlineHosts.isNotEmpty) ...<Widget>[
@@ -608,7 +595,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
             ),
             const SizedBox(height: 10),
             for (final host in offlineHosts) ...<Widget>[
-              _buildOfflineDeviceCard(host),
+              _buildOfflineDeviceCard(host, ctrl),
               const SizedBox(height: 10),
             ],
           ],
@@ -617,12 +604,15 @@ class _MobileShellPageState extends State<MobileShellPage> {
     );
   }
 
-  Widget _buildOnlineDeviceCard(DiscoveredHost host) {
-    final subtitle = host.isCloudPeer
-        ? '${host.osTag} · 跨网 P2P'
-        : '${host.osTag} · 局域网在线';
+  Widget _buildOnlineDeviceCard(DiscoveredHost host, SessionController ctrl) {
+    final isMobileClient = isNonControllableMobileHost(host, ctrl);
+    final subtitle = isMobileClient
+        ? '${host.osTag} · 移动控制端（仅主控）'
+        : (host.isCloudPeer
+            ? '${host.osTag} · 跨网 P2P'
+            : '${host.osTag} · 局域网在线');
     return GestureDetector(
-      onTap: () => _showDeviceActionSheet(host),
+      onTap: isMobileClient ? null : () => _showDeviceActionSheet(host),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
         decoration: _whiteCardDecoration(),
@@ -667,30 +657,34 @@ class _MobileShellPageState extends State<MobileShellPage> {
               ),
             ),
             const SizedBox(width: 8),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: _primaryBlue,
-                foregroundColor: Colors.white,
-                minimumSize: const Size(64, 34),
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                elevation: 0,
+            if (isMobileClient)
+              _buildControllerOnlyBadge()
+            else
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: _primaryBlue,
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(64, 34),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                  elevation: 0,
+                ),
+                onPressed: () => unawaited(widget.onConnectHost(host, viewOnly: false)),
+                child: const Text(
+                  '连接',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                ),
               ),
-              onPressed: () => unawaited(widget.onConnectHost(host, viewOnly: false)),
-              child: const Text(
-                '连接',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-              ),
-            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildOfflineDeviceCard(DiscoveredHost host) {
+  Widget _buildOfflineDeviceCard(DiscoveredHost host, SessionController ctrl) {
+    final isMobileClient = isNonControllableMobileHost(host, ctrl);
     return GestureDetector(
-      onTap: () => _showDeviceActionSheet(host),
+      onTap: isMobileClient ? null : () => _showDeviceActionSheet(host),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
         decoration: _whiteCardDecoration(),
@@ -721,17 +715,45 @@ class _MobileShellPageState extends State<MobileShellPage> {
                         color: const Color(0xFF94A3B8),
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        '${host.osTag} · 离线',
-                        style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                      Expanded(
+                        child: Text(
+                          isMobileClient
+                              ? '${host.osTag} · 离线 · 仅作控制端'
+                              : '${host.osTag} · 离线',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                        ),
                       ),
                     ],
                   ),
                 ],
               ),
             ),
-            const Icon(Icons.chevron_right_rounded, size: 19, color: Color(0xFFCBD5E1)),
+            if (isMobileClient)
+              _buildControllerOnlyBadge()
+            else
+              const Icon(Icons.chevron_right_rounded, size: 19, color: Color(0xFFCBD5E1)),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildControllerOnlyBadge() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF1F5F9),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: const Text(
+        '仅作控制端',
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: _inkMuted,
         ),
       ),
     );
@@ -779,7 +801,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               const Text(
-                '远控伙伴设备',
+                '远控伙伴电脑',
                 style: TextStyle(
                   fontSize: 16.5,
                   fontWeight: FontWeight.w700,
@@ -788,7 +810,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
               ),
               const SizedBox(height: 4),
               const Text(
-                '输入伙伴设备 ID 或局域网 IP 即可建立安全连接',
+                '当前为移动控制端，仅支持控制电脑 · 输入伙伴 9 位设备 ID 或局域网 IP',
                 style: TextStyle(fontSize: 12.5, color: _inkMuted),
               ),
               const SizedBox(height: 16),
@@ -958,10 +980,16 @@ class _MobileShellPageState extends State<MobileShellPage> {
         break;
       }
     }
+    final isMobileClient = isNonControllableMobileOsTag(entry.osTag) ||
+        (liveMatch != null && isNonControllableMobileHost(liveMatch, ctrl));
     final online = liveMatch != null ? liveMatch.isOnline : !entry.isCloudPeer;
-    final statusText = liveMatch != null
-        ? (liveMatch.isOnline ? '${liveMatch.osTag} · 在线' : '${liveMatch.osTag} · 离线')
-        : (entry.isCloudPeer ? '${entry.osTag} · 跨网 P2P' : '${entry.osTag} · ${entry.address}');
+    final statusText = isMobileClient
+        ? '${liveMatch?.osTag ?? entry.osTag} · 移动控制端（仅主控）'
+        : (liveMatch != null
+            ? (liveMatch.isOnline ? '${liveMatch.osTag} · 在线' : '${liveMatch.osTag} · 离线')
+            : (entry.isCloudPeer
+                ? '${entry.osTag} · 跨网 P2P'
+                : '${entry.osTag} · ${entry.address}'));
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -993,45 +1021,52 @@ class _MobileShellPageState extends State<MobileShellPage> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      statusText,
-                      style: const TextStyle(fontSize: 12, color: _inkMuted),
+                    Expanded(
+                      child: Text(
+                        statusText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, color: _inkMuted),
+                      ),
                     ),
                   ],
                 ),
               ],
             ),
           ),
-          TextButton(
-            style: TextButton.styleFrom(
-              backgroundColor: const Color(0xFFEBF3FF),
-              foregroundColor: _primaryBlue,
-              minimumSize: const Size(58, 32),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          if (isMobileClient)
+            _buildControllerOnlyBadge()
+          else
+            TextButton(
+              style: TextButton.styleFrom(
+                backgroundColor: const Color(0xFFEBF3FF),
+                foregroundColor: _primaryBlue,
+                minimumSize: const Size(58, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              ),
+              onPressed: () {
+                if (liveMatch != null && liveMatch.isOnline) {
+                  unawaited(widget.onConnectHost(liveMatch, viewOnly: false));
+                  return;
+                }
+                final target = entry.deviceCode9 >= 100000000
+                    ? entry.deviceCode9.toString()
+                    : entry.address;
+                if (target.isNotEmpty) {
+                  unawaited(
+                    widget.onConnectCodeOrIp(
+                      target: target,
+                      displayName: entry.displayName,
+                    ),
+                  );
+                }
+              },
+              child: const Text(
+                '连接',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
             ),
-            onPressed: () {
-              if (liveMatch != null && liveMatch.isOnline) {
-                unawaited(widget.onConnectHost(liveMatch, viewOnly: false));
-                return;
-              }
-              final target = entry.deviceCode9 >= 100000000
-                  ? entry.deviceCode9.toString()
-                  : entry.address;
-              if (target.isNotEmpty) {
-                unawaited(
-                  widget.onConnectCodeOrIp(
-                    target: target,
-                    displayName: entry.displayName,
-                  ),
-                );
-              }
-            },
-            child: const Text(
-              '连接',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-            ),
-          ),
         ],
       ),
     );
@@ -1130,6 +1165,27 @@ class _MobileShellPageState extends State<MobileShellPage> {
                 const Icon(Icons.chevron_right_rounded, color: Color(0xFF94A3B8)),
               ],
             ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF1F5F9),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: const Row(
+            children: <Widget>[
+              Icon(Icons.smartphone_rounded, size: 16, color: _inkMuted),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '当前为移动控制端，仅支持控制电脑（不可被其他设备远控）',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF475569)),
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 14),
@@ -1337,10 +1393,14 @@ class _MobileShellPageState extends State<MobileShellPage> {
     final IconData iconData;
     if (lower.contains('mac')) {
       iconData = Icons.laptop_mac_rounded;
-    } else if (lower.contains('android') || lower.contains('ios')) {
+    } else if (lower.contains('ipad') || lower.contains('tablet')) {
       iconData = Icons.tablet_android_rounded;
-    } else {
+    } else if (isNonControllableMobileOsTag(osTag)) {
+      iconData = Icons.smartphone_rounded;
+    } else if (lower.contains('linux')) {
       iconData = Icons.computer_rounded;
+    } else {
+      iconData = Icons.desktop_windows_rounded;
     }
     return Stack(
       clipBehavior: Clip.none,
@@ -1377,8 +1437,17 @@ class _MobileShellPageState extends State<MobileShellPage> {
 
   IconData _smallOsIcon(String osTag) {
     final lower = osTag.toLowerCase();
-    if (lower.contains('mac')) return Icons.apple_rounded;
+    if (lower.contains('mac') ||
+        lower.contains('ios') ||
+        lower.contains('iphone') ||
+        lower.contains('ipad')) {
+      return Icons.apple_rounded;
+    }
     if (lower.contains('android')) return Icons.android_rounded;
+    if (lower.contains('phone') || lower.contains('mobile')) {
+      return Icons.smartphone_rounded;
+    }
+    if (lower.contains('linux')) return Icons.terminal_rounded;
     return Icons.window_rounded;
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 
@@ -8,6 +9,7 @@ import 'package:flutter/services.dart';
 import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
 import '../../core/session_controller.dart';
+import '../hud_editor/hud_editor_page.dart';
 
 enum _AndroidDrawerPage { main, display, security, peripherals }
 
@@ -40,7 +42,8 @@ class MobileViewerOverlay extends StatefulWidget {
   State<MobileViewerOverlay> createState() => _MobileViewerOverlayState();
 }
 
-class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
+class _MobileViewerOverlayState extends State<MobileViewerOverlay>
+    with WidgetsBindingObserver {
   static const double _landscapeDockWidth = 68.0;
   static const double _portraitDockHeight = 62.0;
 
@@ -57,6 +60,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
   final TextEditingController _imeTextCtrl = TextEditingController();
   final FocusNode _imeFocusNode = FocusNode();
   String _lastImeText = '';
+  String _lastCommittedSnippet = '';
 
   // Session telemetry clock & transient toast
   final DateTime _sessionStartedAt = DateTime.now();
@@ -94,13 +98,26 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
   // Optional Game HUD control trackers
   final Map<String, Offset> _stickOffsets = <String, Offset>{};
   final Set<String> _pressedHudIds = <String>{};
+  final Set<String> _toggledHudIds = <String>{};
+  final Map<String, Timer> _turboTimers = <String, Timer>{};
+  final Map<String, Offset> _holdDragLastPos = <String, Offset>{};
+  final Map<String, Offset> _lookPadLastPos = <String, Offset>{};
+  final Map<String, Offset> _skillWheelOffsets = <String, Offset>{};
+  int _macroRunGeneration = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.onAudioNotice = (String msg) {
       if (mounted) _showNotice(msg);
     };
+    if (Platform.isAndroid) {
+      widget.controller.setAndroidImeCallback(
+        onCommitText: _onNativeImeCommitText,
+        onSpecialKey: _onNativeImeSpecialKey,
+      );
+    }
     _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       final d = DateTime.now().difference(_sessionStartedAt);
@@ -115,12 +132,48 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
           !widget.controller.viewOnlyMode) {
         _syncVirtualCursorToRemote(immediate: true);
       }
+      if (Platform.isAndroid && widget.controller.isStreaming) {
+        widget.controller.requestKeyframe();
+      }
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      _cancelAllHudTimers();
+      widget.controller.releaseAllKeys();
+    } else if (state == AppLifecycleState.resumed) {
+      if (widget.controller.isStreaming) {
+        widget.controller.requestKeyframe();
+      }
+    }
+  }
+
+  void _cancelAllHudTimers() {
+    _macroRunGeneration++;
+    for (final timer in _turboTimers.values) {
+      timer.cancel();
+    }
+    _turboTimers.clear();
+    _pressedHudIds.clear();
+    _toggledHudIds.clear();
+    _holdDragLastPos.clear();
+    _lookPadLastPos.clear();
+    _skillWheelOffsets.clear();
+    widget.controller.setGyroAimActive(false);
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.onAudioNotice = null;
+    if (Platform.isAndroid) {
+      widget.controller.setAndroidImeCallback();
+      unawaited(widget.controller.hideAndroidNativeIme());
+    }
+    _cancelAllHudTimers();
     _releaseLatchedModifiers();
     if (_lmbDragLocked) {
       widget.controller.sendMouseButton(HudMouseButton.left, false);
@@ -545,17 +598,12 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
     }
   }
 
-  void _onImeChanged(String next) {
-    if (next.length < _lastImeText.length) {
-      final delCount = _lastImeText.length - next.length;
-      for (int i = 0; i < delCount; i++) {
-        _tapHidKey(0x2A, autoReleaseModifiers: false); // Backspace
-      }
-    } else if (next.length > _lastImeText.length) {
-      final added = next.substring(_lastImeText.length);
-      for (final unit in added.codeUnits) {
-        final mapped = _asciiToHid(unit);
-        if (mapped == null) continue;
+  void _onNativeImeCommitText(String text, bool handledNatively) {
+    if (!mounted || widget.controller.viewOnlyMode || text.isEmpty) return;
+    final runes = text.runes.toList();
+    if (_latchedModifiers.isNotEmpty && runes.length == 1 && runes.first < 0x80) {
+      final mapped = _asciiToHid(runes.first);
+      if (mapped != null) {
         final (hid, needShift) = mapped;
         if (needShift && !_latchedModifiers.contains(HidKey.leftShift)) {
           widget.controller.sendKey(HidKey.leftShift, true);
@@ -565,9 +613,76 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
         if (needShift && !_latchedModifiers.contains(HidKey.leftShift)) {
           widget.controller.sendKey(HidKey.leftShift, false);
         }
+        setState(() {
+          _releaseLatchedModifiers();
+          _lastCommittedSnippet = text;
+        });
+        return;
       }
-      if (_latchedModifiers.isNotEmpty) {
-        setState(_releaseLatchedModifiers);
+    }
+    if (_latchedModifiers.isNotEmpty) {
+      setState(_releaseLatchedModifiers);
+    }
+    if (!handledNatively) {
+      widget.controller.sendUnicodeText(text);
+    }
+    final trimmed = text.replaceAll('\n', '↵').replaceAll('\r', '');
+    if (trimmed.isNotEmpty) {
+      setState(() {
+        _lastCommittedSnippet =
+            trimmed.length > 16 ? '${trimmed.substring(0, 16)}…' : trimmed;
+      });
+    }
+  }
+
+  void _onNativeImeSpecialKey(String key, int hidCode, int repeat, bool handledNatively) {
+    if (!mounted || widget.controller.viewOnlyMode || handledNatively || hidCode <= 0) {
+      return;
+    }
+    final count = repeat.clamp(1, 16);
+    for (int i = 0; i < count; i++) {
+      _tapHidKey(hidCode, autoReleaseModifiers: key != 'backspace');
+    }
+  }
+
+  void _onImeChanged(String next) {
+    // Wait until IME composition commits so Chinese/CJK pinyin is never split prematurely.
+    if (!_imeTextCtrl.value.composing.isCollapsed) {
+      return;
+    }
+    if (next.length < _lastImeText.length) {
+      final delCount = _lastImeText.length - next.length;
+      for (int i = 0; i < delCount; i++) {
+        _tapHidKey(0x2A, autoReleaseModifiers: false); // Backspace
+      }
+    } else if (next.length > _lastImeText.length) {
+      final added = next.substring(_lastImeText.length);
+      final nonAscii = added.runes.any((int r) => r >= 0x80);
+      if (nonAscii) {
+        if (_latchedModifiers.isNotEmpty) {
+          setState(_releaseLatchedModifiers);
+        }
+        widget.controller.sendUnicodeText(added);
+      } else {
+        for (final unit in added.codeUnits) {
+          final mapped = _asciiToHid(unit);
+          if (mapped == null) {
+            widget.controller.sendUnicodeText(String.fromCharCode(unit));
+            continue;
+          }
+          final (hid, needShift) = mapped;
+          if (needShift && !_latchedModifiers.contains(HidKey.leftShift)) {
+            widget.controller.sendKey(HidKey.leftShift, true);
+          }
+          widget.controller.sendKey(hid, true);
+          widget.controller.sendKey(hid, false);
+          if (needShift && !_latchedModifiers.contains(HidKey.leftShift)) {
+            widget.controller.sendKey(HidKey.leftShift, false);
+          }
+        }
+        if (_latchedModifiers.isNotEmpty) {
+          setState(_releaseLatchedModifiers);
+        }
       }
     }
     _lastImeText = next;
@@ -587,23 +702,60 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       _keyboardBarVisible = !_keyboardBarVisible;
       if (_keyboardBarVisible) {
         _drawerOpen = false;
-        const sentinel = '        ';
-        _lastImeText = sentinel;
-        _imeTextCtrl.value = const TextEditingValue(
-          text: sentinel,
-          selection: TextSelection.collapsed(offset: sentinel.length),
-        );
+        _lastCommittedSnippet = '';
+        if (!Platform.isAndroid) {
+          const sentinel = '        ';
+          _lastImeText = sentinel;
+          _imeTextCtrl.value = const TextEditingValue(
+            text: sentinel,
+            selection: TextSelection.collapsed(offset: sentinel.length),
+          );
+        }
       } else {
         _imeFocusNode.unfocus();
         _releaseLatchedModifiers();
       }
     });
+    if (Platform.isAndroid) {
+      if (_keyboardBarVisible) {
+        unawaited(widget.controller.showAndroidNativeIme(directSend: false));
+      } else {
+        unawaited(widget.controller.hideAndroidNativeIme());
+      }
+      return;
+    }
     if (_keyboardBarVisible) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _keyboardBarVisible) {
           _imeFocusNode.requestFocus();
         }
       });
+    }
+  }
+
+  Future<void> _openHudEditor() async {
+    final ctrl = widget.controller;
+    if (Platform.isAndroid) {
+      unawaited(ctrl.hideAndroidNativeIme());
+    }
+    setState(() {
+      _drawerOpen = false;
+      _keyboardBarVisible = false;
+    });
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (BuildContext ctx) => HudEditorPage(
+          controller: ctrl,
+          initialProfiles: ctrl.hudProfiles,
+          initialActiveProfileId: ctrl.activeHudProfileId,
+          onApplyProfile: ctrl.setActiveHudProfile,
+          onProfilesChanged: ctrl.saveHudProfiles,
+          onClose: () => Navigator.of(ctx).pop(),
+        ),
+      ),
+    );
+    if (mounted && Platform.isAndroid && ctrl.isStreaming) {
+      ctrl.requestKeyframe();
     }
   }
 
@@ -625,16 +777,40 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
       case MouseButtonTrigger(:final button):
         widget.controller.sendMouseButton(button, pressed);
       case GamepadButtonTrigger(:final slotIndex, :final buttonBit):
+        final isLt = (buttonBit & GamepadButtonBits.leftTrigger) != 0;
+        final isRt = (buttonBit & GamepadButtonBits.rightTrigger) != 0;
+        final digitalButtons = buttonBit & 0xFFFF;
         widget.controller.sendGamepad(
           slotIndex: slotIndex,
-          buttons: pressed ? buttonBit : 0,
-          lt: 0,
-          rt: 0,
+          buttons: pressed ? digitalButtons : 0,
+          lt: (pressed && isLt) ? 65535 : 0,
+          rt: (pressed && isRt) ? 65535 : 0,
           lx: 0,
           ly: 0,
           rx: 0,
           ry: 0,
         );
+    }
+  }
+
+  Future<void> _executeMacroSequence(List<MacroStep> steps) async {
+    final gen = _macroRunGeneration;
+    for (final step in steps) {
+      if (!mounted || gen != _macroRunGeneration || !widget.controller.isStreaming) {
+        return;
+      }
+      switch (step) {
+        case MacroKeyDown(:final hid):
+          widget.controller.sendKey(hid, true);
+        case MacroKeyUp(:final hid):
+          widget.controller.sendKey(hid, false);
+        case MacroMouseDown(:final button):
+          widget.controller.sendMouseButton(button, true);
+        case MacroMouseUp(:final button):
+          widget.controller.sendMouseButton(button, false);
+        case MacroDelayMs(:final ms):
+          await Future<void>.delayed(Duration(milliseconds: ms.clamp(1, 5000)));
+      }
     }
   }
 
@@ -698,7 +874,10 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
 
                         // Optional programmable Game HUD buttons (toggled via 「启用按键映射」)
                         if (ctrl.hudVisible && !ctrl.viewOnlyMode)
-                          ...ctrl.activeHudProfile.controls.map(
+                          ...(List<HudControl>.of(ctrl.activeHudProfile.controls)
+                                ..sort((HudControl a, HudControl b) =>
+                                    a.priority.compareTo(b.priority)))
+                              .map(
                             (HudControl hc) => _buildHudControl(
                               hc,
                               viewport,
@@ -1110,6 +1289,9 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                   _drawerPage = _AndroidDrawerPage.main;
                   _keyboardBarVisible = false;
                   _imeFocusNode.unfocus();
+                  if (Platform.isAndroid) {
+                    unawaited(ctrl.hideAndroidNativeIme());
+                  }
                 }
               }),
             ),
@@ -1168,6 +1350,9 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
                 _drawerPage = _AndroidDrawerPage.main;
                 _keyboardBarVisible = false;
                 _imeFocusNode.unfocus();
+                if (Platform.isAndroid) {
+                  unawaited(ctrl.hideAndroidNativeIme());
+                }
               }
             }),
           ),
@@ -1329,43 +1514,122 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
         ),
         const SizedBox(height: 8),
 
-        // Key mapping toggle card
+        // Key mapping toggle + profile quick-switcher + custom layout editor card
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
           decoration: BoxDecoration(
             color: const Color(0x21FFFFFF),
             borderRadius: BorderRadius.circular(14),
           ),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Container(
-                width: 24,
-                height: 24,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: Colors.white70, width: 1.4),
-                ),
-                child: const Text(
-                  'A',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: 24,
+                    height: 24,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: Colors.white70, width: 1.4),
+                    ),
+                    child: const Text(
+                      'A',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      '启用按键映射',
+                      style: TextStyle(color: Colors.white, fontSize: 14),
+                    ),
+                  ),
+                  Switch.adaptive(
+                    value: ctrl.hudVisible,
+                    activeTrackColor: const Color(0xFF2577FF),
+                    onChanged: (bool v) => ctrl.setHudVisible(v),
+                  ),
+                ],
+              ),
+              if (ctrl.hudProfiles.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 6),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: <Widget>[
+                      for (final profile in ctrl.hudProfiles)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () {
+                              ctrl.selectHudProfile(profile.profileId);
+                              if (!ctrl.hudVisible) {
+                                ctrl.setHudVisible(true);
+                              }
+                              _showNotice('已切换按键方案：${profile.name}');
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: profile.profileId == ctrl.activeHudProfileId
+                                    ? const Color(0xFF2577FF)
+                                    : const Color(0x1EFFFFFF),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: profile.profileId == ctrl.activeHudProfileId
+                                      ? const Color(0xFF60A5FA)
+                                      : const Color(0x28FFFFFF),
+                                ),
+                              ),
+                              child: Text(
+                                profile.name,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              const Expanded(
-                child: Text(
-                  '启用按键映射',
-                  style: TextStyle(color: Colors.white, fontSize: 14),
+              ],
+              const SizedBox(height: 8),
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => unawaited(_openHudEditor()),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0x18FFFFFF),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0x26FFFFFF)),
+                  ),
+                  child: const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      Icon(Icons.dashboard_customize_outlined, color: Colors.white, size: 15),
+                      SizedBox(width: 6),
+                      Text(
+                        '自定义虚拟按键布局与方案',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Switch.adaptive(
-                value: ctrl.hudVisible,
-                activeTrackColor: const Color(0xFF2577FF),
-                onChanged: (bool v) => ctrl.setHudVisible(v),
               ),
             ],
           ),
@@ -1743,36 +2007,77 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
           Row(
             children: <Widget>[
               Expanded(
-                child: SizedBox(
-                  height: 34,
-                  child: TextField(
-                    controller: _imeTextCtrl,
-                    focusNode: _imeFocusNode,
-                    onChanged: _onImeChanged,
-                    onSubmitted: (_) {
-                      _tapHidKey(HidKey.enter);
-                      const sentinel = '        ';
-                      _lastImeText = sentinel;
-                      _imeTextCtrl.value = const TextEditingValue(
-                        text: sentinel,
-                        selection: TextSelection.collapsed(offset: sentinel.length),
-                      );
-                      _imeFocusNode.requestFocus();
-                    },
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                    decoration: InputDecoration(
-                      hintText: '输入英文/数字直发远端（支持快捷组合键）',
-                      hintStyle: const TextStyle(color: Color(0x88FFFFFF), fontSize: 12),
-                      filled: true,
-                      fillColor: const Color(0x22FFFFFF),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      border: OutlineInputBorder(
+                child: Platform.isAndroid
+                    ? InkWell(
                         borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
+                        onTap: () => unawaited(
+                          widget.controller.showAndroidNativeIme(directSend: false),
+                        ),
+                        child: Container(
+                          height: 34,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          alignment: Alignment.centerLeft,
+                          decoration: BoxDecoration(
+                            color: const Color(0x22FFFFFF),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0x28FFFFFF)),
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              const Icon(
+                                Icons.translate_rounded,
+                                color: Color(0xFF60A5FA),
+                                size: 15,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  _lastCommittedSnippet.isEmpty
+                                      ? '中/英文系统输入法已就绪（点此唤起键盘）'
+                                      : '已发送：$_lastCommittedSnippet（点此继续输入）',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : SizedBox(
+                        height: 34,
+                        child: TextField(
+                          controller: _imeTextCtrl,
+                          focusNode: _imeFocusNode,
+                          onChanged: _onImeChanged,
+                          onSubmitted: (_) {
+                            _tapHidKey(HidKey.enter);
+                            const sentinel = '        ';
+                            _lastImeText = sentinel;
+                            _imeTextCtrl.value = const TextEditingValue(
+                              text: sentinel,
+                              selection: TextSelection.collapsed(offset: sentinel.length),
+                            );
+                            _imeFocusNode.requestFocus();
+                          },
+                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                          decoration: InputDecoration(
+                            hintText: '输入中/英文或数字直发远端（支持快捷组合键）',
+                            hintStyle: const TextStyle(color: Color(0x88FFFFFF), fontSize: 12),
+                            filled: true,
+                            fillColor: const Color(0x22FFFFFF),
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                ),
               ),
               const SizedBox(width: 8),
               InkWell(
@@ -1866,9 +2171,115 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
 
   // --- Optional Programmable Game HUD Layer ---
 
+  void _onActionButtonDown(
+    String id,
+    ButtonTrigger trigger,
+    ButtonBehavior behavior,
+    bool enablesGyroAim,
+    Offset localPos,
+  ) {
+    if (enablesGyroAim && behavior is! ToggleBehavior) {
+      widget.controller.setGyroAimActive(true);
+    }
+    switch (behavior) {
+      case TapBehavior():
+        setState(() => _pressedHudIds.add(id));
+        _dispatchHudTrigger(trigger, true);
+      case HoldBehavior(:final allowDragLook):
+        setState(() => _pressedHudIds.add(id));
+        if (allowDragLook) {
+          _holdDragLastPos[id] = localPos;
+        }
+        _dispatchHudTrigger(trigger, true);
+      case ToggleBehavior(:final secondaryTrigger):
+        final nowActive = !_toggledHudIds.contains(id);
+        setState(() {
+          if (nowActive) {
+            _toggledHudIds.add(id);
+          } else {
+            _toggledHudIds.remove(id);
+          }
+        });
+        if (enablesGyroAim) {
+          widget.controller.setGyroAimActive(nowActive);
+        }
+        _dispatchHudTrigger(trigger, nowActive);
+        if (secondaryTrigger != null) {
+          _dispatchHudTrigger(secondaryTrigger, nowActive);
+        }
+      case TurboBehavior(:final hz):
+        setState(() => _pressedHudIds.add(id));
+        _turboTimers[id]?.cancel();
+        _dispatchHudTrigger(trigger, true);
+        _dispatchHudTrigger(trigger, false);
+        final periodMs = (1000 / hz.clamp(1, HudLimits.maxTurboHz)).round().clamp(33, 1000);
+        _turboTimers[id] = Timer.periodic(Duration(milliseconds: periodMs), (_) {
+          if (!mounted || !_pressedHudIds.contains(id)) return;
+          _dispatchHudTrigger(trigger, true);
+          _dispatchHudTrigger(trigger, false);
+        });
+      case MacroChordBehavior(:final keys):
+        setState(() => _pressedHudIds.add(id));
+        for (final hid in keys) {
+          widget.controller.sendKey(hid, true);
+        }
+      case MacroSequenceBehavior(:final steps):
+        setState(() => _pressedHudIds.add(id));
+        unawaited(_executeMacroSequence(steps));
+    }
+  }
+
+  void _onActionButtonMove(String id, ButtonBehavior behavior, Offset localPos) {
+    if (behavior case HoldBehavior(
+      allowDragLook: true,
+      :final dragSensitivityX,
+      :final dragSensitivityY,
+    )) {
+      final prev = _holdDragLastPos[id];
+      _holdDragLastPos[id] = localPos;
+      if (prev != null) {
+        final dx = ((localPos.dx - prev.dx) * dragSensitivityX).round();
+        final dy = ((localPos.dy - prev.dy) * dragSensitivityY).round();
+        if (dx != 0 || dy != 0) {
+          widget.controller.sendMouseRel(dx, dy);
+        }
+      }
+    }
+  }
+
+  void _onActionButtonUp(
+    String id,
+    ButtonTrigger trigger,
+    ButtonBehavior behavior,
+    bool enablesGyroAim,
+  ) {
+    if (enablesGyroAim && behavior is! ToggleBehavior) {
+      widget.controller.setGyroAimActive(false);
+    }
+    _holdDragLastPos.remove(id);
+    switch (behavior) {
+      case TapBehavior():
+      case HoldBehavior():
+        setState(() => _pressedHudIds.remove(id));
+        _dispatchHudTrigger(trigger, false);
+      case ToggleBehavior():
+        break; // State stays toggled until tapped again
+      case TurboBehavior():
+        _turboTimers.remove(id)?.cancel();
+        setState(() => _pressedHudIds.remove(id));
+      case MacroChordBehavior(:final keys):
+        setState(() => _pressedHudIds.remove(id));
+        for (final hid in keys.reversed) {
+          widget.controller.sendKey(hid, false);
+        }
+      case MacroSequenceBehavior():
+        setState(() => _pressedHudIds.remove(id));
+    }
+  }
+
   Widget _buildHudControl(HudControl control, Size viewport, double globalOpacity) {
     final minDim = math.min(viewport.width, viewport.height);
-    final double effOpacity = globalOpacity.clamp(0.15, 0.95);
+    final double effOpacity = control.effectiveOpacity(globalOpacity).clamp(0.15, 1.0);
 
     switch (control.kind) {
       case VirtualStickControl(
@@ -1879,7 +2290,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
         ):
         final cx = centerNorm[0] * viewport.width;
         final cy = centerNorm[1] * viewport.height;
-        final r = (radiusNorm * minDim).clamp(36.0, 96.0);
+        final r = (radiusNorm * minDim).clamp(28.0, 140.0);
         final knob = _stickOffsets[control.id] ?? Offset.zero;
         return Positioned(
           left: cx - r,
@@ -1925,11 +2336,145 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
           :final radiusNorm,
           :final label,
           :final trigger,
+          :final behavior,
+          :final enablesGyroAim,
         ):
         final cx = centerNorm[0] * viewport.width;
         final cy = centerNorm[1] * viewport.height;
-        final r = (radiusNorm * minDim).clamp(24.0, 56.0);
-        final pressed = _pressedHudIds.contains(control.id);
+        final r = (radiusNorm * minDim).clamp(18.0, 96.0);
+        final pressed = _pressedHudIds.contains(control.id) || _toggledHudIds.contains(control.id);
+        return Positioned(
+          left: cx - r,
+          top: cy - r,
+          width: r * 2,
+          height: r * 2,
+          child: Opacity(
+            opacity: effOpacity,
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (PointerDownEvent e) =>
+                  _onActionButtonDown(control.id, trigger, behavior, enablesGyroAim, e.localPosition),
+              onPointerMove: (PointerMoveEvent e) =>
+                  _onActionButtonMove(control.id, behavior, e.localPosition),
+              onPointerUp: (_) =>
+                  _onActionButtonUp(control.id, trigger, behavior, enablesGyroAim),
+              onPointerCancel: (_) =>
+                  _onActionButtonUp(control.id, trigger, behavior, enablesGyroAim),
+              child: Container(
+                alignment: Alignment.center,
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: pressed ? const Color(0xCC2577FF) : const Color(0x66111827),
+                  border: Border.all(
+                    color: pressed ? const Color(0xFF93C5FD) : Colors.white70,
+                    width: 1.4,
+                  ),
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+      case LookPadControl(
+          :final regionNorm,
+          :final sensitivityX,
+          :final sensitivityY,
+          :final invertY,
+          :final outputMode,
+        ):
+        final left = regionNorm[0] * viewport.width;
+        final top = regionNorm[1] * viewport.height;
+        final width = ((regionNorm[2] - regionNorm[0]) * viewport.width).clamp(32.0, viewport.width);
+        final height = ((regionNorm[3] - regionNorm[1]) * viewport.height).clamp(32.0, viewport.height);
+        return Positioned(
+          left: left,
+          top: top,
+          width: width,
+          height: height,
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (PointerDownEvent e) {
+              _lookPadLastPos[control.id] = e.localPosition;
+            },
+            onPointerMove: (PointerMoveEvent e) {
+              final prev = _lookPadLastPos[control.id];
+              _lookPadLastPos[control.id] = e.localPosition;
+              if (prev == null) return;
+              final rawDx = e.localPosition.dx - prev.dx;
+              final rawDy = (e.localPosition.dy - prev.dy) * (invertY ? -1.0 : 1.0);
+              switch (outputMode) {
+                case FpsRelativeMouseLookMode():
+                  final dx = (rawDx * sensitivityX).round();
+                  final dy = (rawDy * sensitivityY).round();
+                  if (dx != 0 || dy != 0) {
+                    widget.controller.sendMouseRel(dx, dy);
+                  }
+                case GamepadRightStickLookMode(:final slotIndex, :final maxDeltaNorm):
+                  final denom = math.max(12.0, maxDeltaNorm * minDim);
+                  final rx = ((rawDx * sensitivityX / denom).clamp(-1.0, 1.0) * 32767).round();
+                  final ry = ((-rawDy * sensitivityY / denom).clamp(-1.0, 1.0) * 32767).round();
+                  widget.controller.sendGamepad(
+                    slotIndex: slotIndex,
+                    buttons: 0,
+                    lt: 0,
+                    rt: 0,
+                    lx: 0,
+                    ly: 0,
+                    rx: rx,
+                    ry: ry,
+                  );
+              }
+            },
+            onPointerUp: (_) {
+              _lookPadLastPos.remove(control.id);
+              if (outputMode case GamepadRightStickLookMode(:final slotIndex)) {
+                widget.controller.sendGamepad(
+                  slotIndex: slotIndex,
+                  buttons: 0,
+                  lt: 0,
+                  rt: 0,
+                  lx: 0,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                );
+              }
+            },
+            onPointerCancel: (_) => _lookPadLastPos.remove(control.id),
+            child: const SizedBox.expand(),
+          ),
+        );
+
+      case SkillWheelControl(
+          :final centerNorm,
+          :final radiusNorm,
+          :final cancelRadiusNorm,
+          :final aimRangeNorm,
+          :final label,
+          :final skillHid,
+          :final confirmMouseButton,
+          :final cancelMouseButton,
+        ):
+        final cx = centerNorm[0] * viewport.width;
+        final cy = centerNorm[1] * viewport.height;
+        final r = (radiusNorm * minDim).clamp(20.0, 88.0);
+        final cancelPx = (cancelRadiusNorm * minDim).clamp(r * 1.4, 220.0);
+        final aimPx = math.max(16.0, aimRangeNorm * minDim);
+        final offset = _skillWheelOffsets[control.id];
+        final isCancelling = offset != null && offset.distance >= cancelPx;
         return Positioned(
           left: cx - r,
           top: cy - r,
@@ -1940,41 +2485,63 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay> {
             child: Listener(
               behavior: HitTestBehavior.opaque,
               onPointerDown: (_) {
-                setState(() => _pressedHudIds.add(control.id));
-                _dispatchHudTrigger(trigger, true);
+                setState(() => _skillWheelOffsets[control.id] = Offset.zero);
+                widget.controller.sendKey(skillHid, true);
+              },
+              onPointerMove: (PointerMoveEvent e) {
+                final delta = e.localPosition - Offset(r, r);
+                setState(() => _skillWheelOffsets[control.id] = delta);
+                final nx = (0.5 + (delta.dx / aimPx).clamp(-0.45, 0.45)).clamp(0.0, 1.0);
+                final ny = (0.5 + (delta.dy / aimPx).clamp(-0.45, 0.45)).clamp(0.0, 1.0);
+                widget.controller.sendMouseAbs((nx * 1000000).round(), (ny * 1000000).round());
               },
               onPointerUp: (_) {
-                setState(() => _pressedHudIds.remove(control.id));
-                _dispatchHudTrigger(trigger, false);
+                final cur = _skillWheelOffsets.remove(control.id);
+                final cancelled = cur != null && cur.distance >= cancelPx;
+                setState(() {});
+                widget.controller.sendKey(skillHid, false);
+                if (cancelled) {
+                  if (cancelMouseButton != null) {
+                    widget.controller.sendMouseButton(cancelMouseButton, true);
+                    widget.controller.sendMouseButton(cancelMouseButton, false);
+                  }
+                } else if (confirmMouseButton != null) {
+                  widget.controller.sendMouseButton(confirmMouseButton, true);
+                  widget.controller.sendMouseButton(confirmMouseButton, false);
+                }
               },
               onPointerCancel: (_) {
-                setState(() => _pressedHudIds.remove(control.id));
-                _dispatchHudTrigger(trigger, false);
+                setState(() => _skillWheelOffsets.remove(control.id));
+                widget.controller.sendKey(skillHid, false);
               },
               child: Container(
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: pressed ? const Color(0xCC2577FF) : const Color(0x66111827),
-                  border: Border.all(color: Colors.white70, width: 1.3),
+                  color: isCancelling
+                      ? const Color(0xCCDC2626)
+                      : (offset != null ? const Color(0xCC2577FF) : const Color(0x66111827)),
+                  border: Border.all(
+                    color: isCancelling ? const Color(0xFFFCA5A5) : Colors.white70,
+                    width: 1.5,
+                  ),
                 ),
-                child: Text(
-                  label,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    isCancelling ? '取消' : label,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
             ),
           ),
         );
-
-      case LookPadControl():
-      case SkillWheelControl():
-        return const SizedBox.shrink();
     }
   }
 

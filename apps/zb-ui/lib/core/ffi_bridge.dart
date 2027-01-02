@@ -584,8 +584,16 @@ class NativeSurfaceChannel {
   NativeSurfaceChannel({
     VoidCallback? onFocusLostReleaseKeys,
     VoidCallback? onWindowClosing,
+    void Function(String text, bool handledNatively)? onImeCommitText,
+    void Function(String key, int hidCode, int repeat, bool handledNatively)? onImeSpecialKey,
+    void Function(String reason)? onNativeIdrRequested,
+    void Function(String state, int width, int height, bool valid)? onSurfaceLifecycleChanged,
   })  : _onFocusLostReleaseKeys = onFocusLostReleaseKeys,
-        _onWindowClosing = onWindowClosing {
+        _onWindowClosing = onWindowClosing,
+        _onImeCommitText = onImeCommitText,
+        _onImeSpecialKey = onImeSpecialKey,
+        _onNativeIdrRequested = onNativeIdrRequested,
+        _onSurfaceLifecycleChanged = onSurfaceLifecycleChanged {
     _surfaceChannel.setMethodCallHandler(_handleIncomingCall);
   }
 
@@ -593,9 +601,37 @@ class NativeSurfaceChannel {
       MethodChannel('com.zerobound/native_surface');
   static const MethodChannel _androidPeripheralsChannel =
       MethodChannel('com.zerobound/android_peripherals');
+  static const MethodChannel _androidVideoChannel =
+      MethodChannel('com.zerobound/android_video');
 
   final VoidCallback? _onFocusLostReleaseKeys;
   final VoidCallback? _onWindowClosing;
+  void Function(String text, bool handledNatively)? _onImeCommitText;
+  void Function(String key, int hidCode, int repeat, bool handledNatively)? _onImeSpecialKey;
+  void Function(String reason)? _onNativeIdrRequested;
+  void Function(String state, int width, int height, bool valid)? _onSurfaceLifecycleChanged;
+
+  /// Registers or clears Android native IME commit/special-key callbacks.
+  void setImeCallback({
+    void Function(String text, bool handledNatively)? onCommitText,
+    void Function(String key, int hidCode, int repeat, bool handledNatively)? onSpecialKey,
+  }) {
+    _onImeCommitText = onCommitText;
+    _onImeSpecialKey = onSpecialKey;
+  }
+
+  /// Registers or clears callback invoked when Android native video/surface requests an IDR.
+  void setSurfaceIdrCallback(void Function(String reason)? onIdrRequested) {
+    _onNativeIdrRequested = onIdrRequested;
+  }
+
+  /// Registers or clears callback invoked on Android `SurfaceView` lifecycle transitions
+  /// (`"created"`, `"changed"`, `"destroyed"`, `"resumed"`).
+  void setSurfaceLifecycleCallback(
+    void Function(String state, int width, int height, bool valid)? onLifecycleChanged,
+  ) {
+    _onSurfaceLifecycleChanged = onLifecycleChanged;
+  }
 
   Future<dynamic> _handleIncomingCall(MethodCall call) async {
     switch (call.method) {
@@ -604,6 +640,47 @@ class NativeSurfaceChannel {
         return null;
       case 'onWindowClosing':
         _onWindowClosing?.call();
+        return null;
+      case 'onImeCommitText':
+        final commitArgs = call.arguments;
+        if (commitArgs is Map<Object?, Object?>) {
+          final text = (commitArgs['text'] as String?) ?? '';
+          final handledNatively = (commitArgs['handledNatively'] as bool?) ?? false;
+          if (text.isNotEmpty) {
+            _onImeCommitText?.call(text, handledNatively);
+          }
+        }
+        return null;
+      case 'onImeSpecialKey':
+        final specialArgs = call.arguments;
+        if (specialArgs is Map<Object?, Object?>) {
+          final key = (specialArgs['key'] as String?) ?? '';
+          final hid = (specialArgs['hid'] as num?)?.toInt() ?? 0;
+          final repeat = ((specialArgs['repeat'] as num?)?.toInt() ?? 1).clamp(1, 16);
+          final handledNatively = (specialArgs['handledNatively'] as bool?) ?? false;
+          if (key.isNotEmpty && hid > 0) {
+            _onImeSpecialKey?.call(key, hid, repeat, handledNatively);
+          }
+        }
+        return null;
+      case 'onNativeIdrRequested':
+        final idrArgs = call.arguments;
+        if (idrArgs is Map<Object?, Object?>) {
+          final reason = (idrArgs['reason'] as String?) ?? 'native';
+          _onNativeIdrRequested?.call(reason);
+        } else {
+          _onNativeIdrRequested?.call('native');
+        }
+        return null;
+      case 'onSurfaceLifecycleChanged':
+        final surfaceArgs = call.arguments;
+        if (surfaceArgs is Map<Object?, Object?>) {
+          final state = (surfaceArgs['state'] as String?) ?? '';
+          final width = (surfaceArgs['width'] as num?)?.toInt() ?? 0;
+          final height = (surfaceArgs['height'] as num?)?.toInt() ?? 0;
+          final valid = (surfaceArgs['valid'] as bool?) ?? false;
+          _onSurfaceLifecycleChanged?.call(state, width, height, valid);
+        }
         return null;
       default:
         return null;
@@ -729,7 +806,71 @@ class NativeSurfaceChannel {
     }
   }
 
+  /// Shows the Android native IME proxy (`EditText` + `InputConnectionWrapper`) so Chinese /
+  /// CJK / emoji composition works natively without Flutter composing-text glitches.
+  /// When [directSend] is true, committed text is also forwarded directly inside `MainActivity`.
+  Future<bool> showNativeIme({bool directSend = false}) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _surfaceChannel.invokeMethod<bool>(
+        'showNativeIme',
+        <String, Object>{'directSend': directSend},
+      );
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Hides the Android native IME proxy and dismisses the soft keyboard.
+  Future<void> hideNativeIme() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _surfaceChannel.invokeMethod<void>('hideNativeIme');
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  /// Triggers an immediate IDR refresh on Android native video/surface pipeline.
+  Future<void> requestSurfaceIdr() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _surfaceChannel.invokeMethod<void>('requestSurfaceIdr');
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  /// Sends a committed Unicode string (Chinese, full-width punctuation, emoji, ASCII) directly
+  /// over the active Android native live video connection (`com.zerobound/android_video`).
+  Future<void> sendAndroidLiveUnicodeText(String text) async {
+    if (!Platform.isAndroid || text.isEmpty) return;
+    try {
+      await _androidVideoChannel.invokeMethod<void>(
+        'sendUnicodeText',
+        <String, Object>{'text': text},
+      );
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  /// Requests an immediate IDR keyframe over `com.zerobound/android_video`.
+  Future<void> requestAndroidLiveIdr() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _androidVideoChannel.invokeMethod<void>('requestIdr');
+    } on MissingPluginException {
+      return;
+    }
+  }
+
   void dispose() {
+    _onImeCommitText = null;
+    _onImeSpecialKey = null;
+    _onNativeIdrRequested = null;
+    _onSurfaceLifecycleChanged = null;
     _surfaceChannel.setMethodCallHandler(null);
   }
 }

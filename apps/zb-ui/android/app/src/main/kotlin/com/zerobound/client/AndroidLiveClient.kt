@@ -9,7 +9,11 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -20,16 +24,21 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
- * Zero-copy Android ZBH2 hardware H.264 video + 48kHz PCM16 audio/mic client.
+ * Zero-copy Android ZBH2 hardware H.264/HEVC video + 48kHz PCM16 audio/mic client.
  *
- * Renders decoded video directly from MediaCodec (`KEY_LOW_LATENCY = 1` on API 30+)
- * onto the native `SurfaceView`'s `Surface` (`ANativeWindow`) with zero CPU pixel readback.
+ * Renders decoded video directly from async `MediaCodec` (`KEY_LOW_LATENCY = 1` on API 30+,
+ * with graceful fallback across OEM ROMs) onto the native `SurfaceView`'s `Surface`
+ * (`ANativeWindow`) with zero CPU pixel readback.
  */
 class AndroidLiveClient(
     private val host: String,
@@ -43,14 +52,33 @@ class AndroidLiveClient(
     private val onResolutionChanged: (Int, Int) -> Unit,
     private val onMetrics: (fps: Double, bitrateKbps: Int, rttMs: Double, remoteW: Int, remoteH: Int) -> Unit,
     private val onAudioStatus: (Map<String, Any>) -> Unit,
-    private val onDisconnected: (String?) -> Unit
+    private val onDisconnected: (String?) -> Unit,
+    private val onIdrRequested: (String) -> Unit = {}
 ) {
+    companion object {
+        private const val TAG = "ZB-AndroidLive"
+        private const val INPUT_KEY_HID = 4
+        private const val INPUT_REQUEST_IDR = 7
+        private const val INPUT_UNICODE_CHAR = 12
+        private const val WATCHDOG_INITIAL_MS = 1200L
+        private const val WATCHDOG_MAX_MS = 5000L
+    }
+
     data class ConnectResult(
         val ok: Boolean,
         val width: Int = 1920,
         val height: Int = 1080,
         val rttMs: Double = 1.0,
         val error: String? = null
+    )
+
+    private data class ParsedAu(
+        val isHevc: Boolean,
+        val vps: ByteArray?,
+        val sps: ByteArray?,
+        val pps: ByteArray?,
+        val isIdr: Boolean,
+        val hasVclSlice: Boolean
     )
 
     private val running = AtomicBoolean(false)
@@ -64,12 +92,32 @@ class AndroidLiveClient(
     private var rxThread: Thread? = null
     private var txThread: Thread? = null
     private var micThread: Thread? = null
+    private var watchdogThread: Thread? = null
+
+    private var codecCallbackThread: HandlerThread? = null
+    private var codecCallbackHandler: Handler? = null
+    private val freeInputIndices = ArrayBlockingQueue<Int>(64)
+    private val pendingOutputIndex = AtomicInteger(-1)
+    private val codecGeneration = AtomicLong(0L)
+    private val codecFaulted = AtomicBoolean(false)
 
     private var codec: MediaCodec? = null
+    private var isHevcStream: Boolean = false
+    private var configuredVps: ByteArray? = null
     private var configuredSps: ByteArray? = null
     private var configuredPps: ByteArray? = null
+    private var configuredMaxInputBytes: Int = 0
+    @Volatile
     private var configuredSurface: Surface? = null
     private var codecConfigured = false
+    private var waitingForIdr = true
+
+    // Cached initial IDR AU if received while Surface is mid-creation or rotating.
+    private var pendingIdrAu: ByteArray? = null
+    private var pendingIdrPtsUs: Long = 0L
+    private val pendingIdrReplayRequested = AtomicBoolean(false)
+    private val watchdogWakeLock = ReentrantLock()
+    private val watchdogWakeCond = watchdogWakeLock.newCondition()
 
     private var audioTrack: AudioTrack? = null
 
@@ -82,6 +130,11 @@ class AndroidLiveClient(
         private set
 
     private val decodedFramesWindow = AtomicInteger(0)
+    private val totalRenderedFrames = AtomicLong(0L)
+    private val rxVideoFrames = AtomicLong(0L)
+    private val lastRenderedMs = AtomicLong(0L)
+    private val lastWatchdogArmMs = AtomicLong(0L)
+    private val lastIdrRequestMs = AtomicLong(0L)
     private var rxBytesWindow = 0L
     private var windowStartNs = System.nanoTime()
     private var initialRttMs = 1.0
@@ -135,7 +188,13 @@ class AndroidLiveClient(
             sock.soTimeout = 0
             socket = sock
             running.set(true)
+            val nowMs = SystemClock.elapsedRealtime()
+            lastWatchdogArmMs.set(nowMs)
+            lastRenderedMs.set(0L)
+            totalRenderedFrames.set(0L)
+            rxVideoFrames.set(0L)
 
+            ensureCodecCallbackThread()
             startTxThread(out)
             // Apply initial stream preferences and request immediate IDR keyframe.
             if (requestedWidth > 0) {
@@ -145,9 +204,10 @@ class AndroidLiveClient(
             }
             sendInput(6, quality, 0)
             sendInput(9, if (remoteAudioEnabled.get()) 1 else 0, 0)
-            sendInput(7, 0, 0)
+            requestIdr("connect", force = true)
 
             startRxThread(din)
+            startWatchdogThread()
             return ConnectResult(ok = true, width = remoteWidth, height = remoteHeight, rttMs = rttMs)
         } catch (e: Exception) {
             try {
@@ -160,7 +220,7 @@ class AndroidLiveClient(
 
     fun sendInput(kind: Int, a: Int, b: Int) {
         if (!running.get()) return
-        if (viewOnlyMode.get() && (kind == 1 || kind == 2 || kind == 3 || kind == 4)) {
+        if (viewOnlyMode.get() && (kind == 1 || kind == 2 || kind == 3 || kind == 4 || kind == INPUT_UNICODE_CHAR)) {
             return
         }
         val pkt = ByteArray(10)
@@ -171,10 +231,55 @@ class AndroidLiveClient(
             putInt(6, b)
         }
         if (kind == 1 && txQueue.size > 16) {
-            // Drop stale mouse moves under congestion while never dropping clicks/keys.
+            // Drop stale mouse moves under congestion while never dropping clicks/keys/text.
             return
         }
         txQueue.offer(pkt)
+    }
+
+    /**
+     * Sends a committed Unicode string (Chinese, full-width punctuation, ASCII, emoji) to the
+     * remote host using backward-compatible 10-byte `kind == 12` (`INPUT_UNICODE_CHAR`) packets,
+     * mapping newline/tab to universal HID key events.
+     */
+    fun sendUnicodeText(text: String) {
+        if (!running.get() || viewOnlyMode.get() || text.isEmpty()) return
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            i += Character.charCount(cp)
+            when (cp) {
+                '\n'.code -> {
+                    sendInput(INPUT_KEY_HID, 0x28, 1)
+                    sendInput(INPUT_KEY_HID, 0x28, 0)
+                }
+                '\r'.code -> {
+                    // Ignore CR; LF emits Enter.
+                }
+                '\t'.code -> {
+                    sendInput(INPUT_KEY_HID, 0x2B, 1)
+                    sendInput(INPUT_KEY_HID, 0x2B, 0)
+                }
+                else -> {
+                    sendInput(INPUT_UNICODE_CHAR, cp, 0)
+                }
+            }
+        }
+    }
+
+    fun requestIdr(reason: String, force: Boolean = false) {
+        if (!running.get()) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val prev = lastIdrRequestMs.get()
+        if (!force && (nowMs - prev) < 180L) {
+            return
+        }
+        lastIdrRequestMs.set(nowMs)
+        sendInput(INPUT_REQUEST_IDR, 0, 0)
+        try {
+            onIdrRequested(reason)
+        } catch (_: Throwable) {
+        }
     }
 
     fun setViewOnly(enabled: Boolean) {
@@ -212,20 +317,77 @@ class AndroidLiveClient(
     }
 
     fun onSurfaceAvailable(surface: Surface) {
-        if (!running.get()) return
-        // Reconfigure decoder onto newly created Surface and request an immediate IDR frame.
-        if (configuredSurface !== surface) {
-            synchronized(this) {
-                releaseCodecLocked()
+        if (!running.get() || !surface.isValid) return
+        lastWatchdogArmMs.set(SystemClock.elapsedRealtime())
+        var needIdr = true
+        var shouldReplayCachedIdr = false
+
+        synchronized(this) {
+            val mc = codec
+            if (codecConfigured && mc != null) {
+                if (configuredSurface === surface) {
+                    needIdr = totalRenderedFrames.get() == 0L
+                } else {
+                    // Try seamless output surface swap first (API 23+); recreate cleanly on failure.
+                    val swapped = try {
+                        mc.setOutputSurface(surface)
+                        configuredSurface = surface
+                        true
+                    } catch (e: Exception) {
+                        Log.w(TAG, "setOutputSurface failed, reconfiguring decoder: ${e.message}")
+                        false
+                    }
+                    if (!swapped) {
+                        releaseCodecLocked(clearParameterSets = false)
+                        tryConfigureFromCachedLocked(surface)
+                    }
+                    shouldReplayCachedIdr = pendingIdrAu != null
+                }
+            } else {
+                if (tryConfigureFromCachedLocked(surface)) {
+                    shouldReplayCachedIdr = pendingIdrAu != null
+                }
             }
-            sendInput(7, 0, 0)
+        }
+
+        if (shouldReplayCachedIdr) {
+            pendingIdrReplayRequested.set(true)
+            watchdogWakeLock.withLock {
+                watchdogWakeCond.signalAll()
+            }
+        }
+        if (needIdr) {
+            requestIdr("surface_created", force = true)
+        }
+    }
+
+    fun onSurfaceChanged(surface: Surface) {
+        if (!running.get() || !surface.isValid) return
+        val needsRebind = synchronized(this) {
+            !codecConfigured || configuredSurface !== surface
+        }
+        if (needsRebind) {
+            onSurfaceAvailable(surface)
+        } else if (totalRenderedFrames.get() == 0L) {
+            requestIdr("surface_changed")
         }
     }
 
     fun onSurfaceDestroyed() {
         synchronized(this) {
-            releaseCodecLocked()
+            // Detach MediaCodec from the dying Surface immediately to avoid BufferQueue abandoned,
+            // while keeping cached VPS/SPS/PPS for instant recovery on next surfaceCreated.
+            releaseCodecLocked(clearParameterSets = false)
         }
+    }
+
+    fun onActivityResumed(surface: Surface?) {
+        if (!running.get()) return
+        lastWatchdogArmMs.set(SystemClock.elapsedRealtime())
+        if (surface != null && surface.isValid) {
+            onSurfaceAvailable(surface)
+        }
+        requestIdr("resume", force = true)
     }
 
     fun stop() {
@@ -237,12 +399,104 @@ class AndroidLiveClient(
         } catch (_: Exception) {
         }
         socket = null
+        watchdogThread?.interrupt()
+        watchdogThread = null
         txThread?.interrupt()
         rxThread?.interrupt()
         synchronized(this) {
-            releaseCodecLocked()
+            releaseCodecLocked(clearParameterSets = true)
+            pendingIdrAu = null
         }
+        stopCodecCallbackThread()
         stopAudioTrack()
+    }
+
+    private fun ensureCodecCallbackThread() {
+        if (codecCallbackThread != null) return
+        val ht = HandlerThread("ZB-Android-Codec", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        ht.start()
+        codecCallbackThread = ht
+        codecCallbackHandler = Handler(ht.looper)
+    }
+
+    private fun stopCodecCallbackThread() {
+        val ht = codecCallbackThread
+        codecCallbackThread = null
+        codecCallbackHandler = null
+        try {
+            ht?.quitSafely()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startWatchdogThread() {
+        watchdogThread = Thread({
+            var backoffMs = WATCHDOG_INITIAL_MS
+            var lastRenderedSeen = 0L
+            var lastRxSeen = 0L
+            try {
+                while (running.get()) {
+                    watchdogWakeLock.withLock {
+                        if (!pendingIdrReplayRequested.get()) {
+                            watchdogWakeCond.await(400L, TimeUnit.MILLISECONDS)
+                        }
+                    }
+                    if (!running.get()) break
+                    if (pendingIdrReplayRequested.getAndSet(false)) {
+                        var replayAu: ByteArray? = null
+                        var replayPts = 0L
+                        synchronized(this) {
+                            replayAu = pendingIdrAu
+                            replayPts = pendingIdrPtsUs
+                        }
+                        val au = replayAu
+                        if (au != null) {
+                            decodeAccessUnit(au, replayPts)
+                        }
+                    }
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val rendered = totalRenderedFrames.get()
+                    val rxFrames = rxVideoFrames.get()
+
+                    if (rendered != lastRenderedSeen) {
+                        lastRenderedSeen = rendered
+                        lastRxSeen = rxFrames
+                        backoffMs = WATCHDOG_INITIAL_MS
+                        continue
+                    }
+
+                    val refMs = maxOf(lastRenderedMs.get(), lastWatchdogArmMs.get())
+                    val stalledMs = nowMs - refMs
+                    val stalledOnFirstFrame = rendered == 0L && stalledMs >= backoffMs
+                    val stalledMidStream = rendered > 0L && rxFrames > lastRxSeen && stalledMs >= backoffMs
+
+                    if (stalledOnFirstFrame || stalledMidStream) {
+                        lastRxSeen = rxFrames
+                        lastWatchdogArmMs.set(nowMs)
+                        val surface = surfaceProvider()
+                        if (surface != null && surface.isValid) {
+                            synchronized(this) {
+                                if (!codecConfigured || configuredSurface !== surface || codecFaulted.get()) {
+                                    releaseCodecLocked(clearParameterSets = false)
+                                    tryConfigureFromCachedLocked(surface)
+                                }
+                            }
+                        }
+                        Log.w(
+                            TAG,
+                            "0-frame watchdog firing (rendered=$rendered rx=$rxFrames stalled=${stalledMs}ms), requesting IDR"
+                        )
+                        requestIdr("zero_frame_watchdog", force = true)
+                        backoffMs = (backoffMs * 2L).coerceAtMost(WATCHDOG_MAX_MS)
+                    }
+                }
+            } catch (_: InterruptedException) {
+            } catch (_: Exception) {
+            }
+        }, "ZB-Android-Watchdog").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun startTxThread(out: OutputStream) {
@@ -252,7 +506,7 @@ class AndroidLiveClient(
                 while (running.get()) {
                     val pkt = txQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                     out.write(pkt)
-                    // Coalesce burst packets before flushing
+                    // Coalesce burst packets (including multi-char Unicode commits) before flushing.
                     while (true) {
                         val more = txQueue.poll() ?: break
                         out.write(more)
@@ -289,7 +543,8 @@ class AndroidLiveClient(
                         0x02 -> {
                             val payload = ByteArray(frameLen)
                             din.readFully(payload)
-                            decodeH264AccessUnit(payload, ptsUs)
+                            rxVideoFrames.incrementAndGet()
+                            decodeAccessUnit(payload, ptsUs)
                         }
                         0x07 -> {
                             val payload = ByteArray(frameLen)
@@ -309,10 +564,13 @@ class AndroidLiveClient(
                 if (running.get()) disconnectReason = "连接中断: ${e.message ?: e.javaClass.simpleName}"
             } finally {
                 val notify = running.getAndSet(false)
+                watchdogThread?.interrupt()
                 stopMicCapture()
                 synchronized(this) {
-                    releaseCodecLocked()
+                    releaseCodecLocked(clearParameterSets = true)
+                    pendingIdrAu = null
                 }
+                stopCodecCallbackThread()
                 stopAudioTrack()
                 if (notify) {
                     onDisconnected(disconnectReason)
@@ -334,66 +592,148 @@ class AndroidLiveClient(
         }
     }
 
-    private fun decodeH264AccessUnit(au: ByteArray, ptsUs: Long) {
-        val surface = surfaceProvider() ?: return
-        if (!surface.isValid) return
+    private fun decodeAccessUnit(au: ByteArray, ptsUs: Long) {
+        val parsed = parseAnnexBAu(au, isHevcStream)
 
-        val (sps, pps) = extractSpsPps(au)
+        // Always update cached parameter sets & pending IDR BEFORE checking Surface validity,
+        // so frames arriving during portrait->landscape rotation or SurfaceView creation are never lost.
+        var needResolutionIdr = false
+        val surface = surfaceProvider()
+
         synchronized(this) {
-            val spsChanged = sps != null && (configuredSps == null || !sps.contentEquals(configuredSps))
-            val ppsChanged = pps != null && (configuredPps == null || !pps.contentEquals(configuredPps))
-            if (!codecConfigured || configuredSurface !== surface || spsChanged || ppsChanged) {
-                val useSps = sps ?: configuredSps
-                val usePps = pps ?: configuredPps
-                if (useSps != null && usePps != null) {
-                    reconfigureCodecLocked(surface, useSps, usePps)
-                } else {
-                    return
+            if (parsed.isHevc != isHevcStream && (parsed.vps != null || parsed.sps != null)) {
+                isHevcStream = parsed.isHevc
+                configuredVps = null
+                configuredSps = null
+                configuredPps = null
+                releaseCodecLocked(clearParameterSets = false)
+            }
+
+            val vpsChanged = parsed.vps != null && (configuredVps == null || !parsed.vps.contentEquals(configuredVps))
+            val spsChanged = parsed.sps != null && (configuredSps == null || !parsed.sps.contentEquals(configuredSps))
+            val ppsChanged = parsed.pps != null && (configuredPps == null || !parsed.pps.contentEquals(configuredPps))
+
+            if (parsed.vps != null) configuredVps = parsed.vps
+            if (parsed.sps != null) configuredSps = parsed.sps
+            if (parsed.pps != null) configuredPps = parsed.pps
+
+            if (parsed.isIdr) {
+                pendingIdrAu = au.copyOf()
+                pendingIdrPtsUs = ptsUs
+            }
+
+            if (surface == null || !surface.isValid) {
+                return
+            }
+
+            val faulted = codecFaulted.getAndSet(false)
+            val paramChanged = vpsChanged || spsChanged || ppsChanged
+            val needLargerInput = codecConfigured && au.size > configuredMaxInputBytes && configuredMaxInputBytes > 0
+
+            if (!codecConfigured || configuredSurface !== surface || paramChanged || faulted || needLargerInput) {
+                if (!tryConfigureFromCachedLocked(surface, minInputBytes = au.size)) {
+                    needResolutionIdr = true
+                } else if (paramChanged && !parsed.isIdr) {
+                    needResolutionIdr = true
                 }
+            }
+
+            // Parameter-set-only AU (no VCL slice): already applied to csd-0/csd-1; wait for IDR slice.
+            if (!parsed.hasVclSlice) {
+                return
+            }
+
+            // Never feed non-IDR P-frames as the first frame into a fresh/reconfigured MediaCodec.
+            if (waitingForIdr && !parsed.isIdr) {
+                return
             }
 
             val mc = codec ?: return
-            try {
-                val inIdx = mc.dequeueInputBuffer(5_000)
-                if (inIdx >= 0) {
-                    val inBuf = mc.getInputBuffer(inIdx)
-                    if (inBuf != null) {
-                        inBuf.clear()
-                        if (inBuf.capacity() >= au.size) {
-                            inBuf.put(au)
-                            val flags = if (sps != null) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                            mc.queueInputBuffer(inIdx, 0, au.size, ptsUs, flags)
-                        } else {
-                            mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
-                        }
-                    }
-                }
+            val submitBytes = if (parsed.isIdr && parsed.sps == null) {
+                prependCachedParameterSets(au)
+            } else {
+                au
+            }
 
-                val info = MediaCodec.BufferInfo()
-                while (true) {
-                    val outIdx = mc.dequeueOutputBuffer(info, 0)
-                    if (outIdx >= 0) {
-                        // Zero-copy render directly to SurfaceView's ANativeWindow.
-                        mc.releaseOutputBuffer(outIdx, true)
-                        decodedFramesWindow.incrementAndGet()
-                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val fmt = mc.outputFormat
-                        val w = readCodedDimension(fmt, "crop-right", "crop-left", MediaFormat.KEY_WIDTH)
-                        val h = readCodedDimension(fmt, "crop-bottom", "crop-top", MediaFormat.KEY_HEIGHT)
-                        if (w >= 64 && h >= 64 && (w != remoteWidth || h != remoteHeight)) {
-                            remoteWidth = w
-                            remoteHeight = h
-                            onResolutionChanged(w, h)
-                        }
-                    } else {
-                        break
+            val waitMs = if (parsed.isIdr) 120L else 12L
+            val inIdx = try {
+                freeInputIndices.poll(waitMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                null
+            }
+
+            if (inIdx == null || inIdx < 0) {
+                if (parsed.isIdr) {
+                    Log.w(TAG, "Timed out waiting for MediaCodec input buffer on IDR; requesting fresh IDR")
+                    needResolutionIdr = true
+                }
+                return
+            }
+
+            try {
+                val inBuf = mc.getInputBuffer(inIdx)
+                if (inBuf == null) {
+                    freeInputIndices.offer(inIdx)
+                    return
+                }
+                inBuf.clear()
+                if (inBuf.capacity() < submitBytes.size) {
+                    // Input buffer too small for oversized 2K/4K IDR -> recreate with larger capacity.
+                    Log.w(TAG, "Input buffer capacity (${inBuf.capacity()}) < AU (${submitBytes.size}); reconfiguring")
+                    releaseCodecLocked(clearParameterSets = false)
+                    tryConfigureFromCachedLocked(surface, minInputBytes = submitBytes.size)
+                    needResolutionIdr = true
+                } else {
+                    inBuf.put(submitBytes)
+                    val flags = if (parsed.isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    mc.queueInputBuffer(inIdx, 0, submitBytes.size, ptsUs, flags)
+                    if (parsed.isIdr) {
+                        waitingForIdr = false
+                        pendingIdrAu = null
                     }
                 }
-            } catch (_: Exception) {
-                releaseCodecLocked()
-                sendInput(7, 0, 0)
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaCodec queueInputBuffer failed: ${e.message}")
+                releaseCodecLocked(clearParameterSets = false)
+                needResolutionIdr = true
             }
         }
+
+        if (needResolutionIdr) {
+            requestIdr("codec_recovery")
+        }
+    }
+
+    private fun prependCachedParameterSets(au: ByteArray): ByteArray {
+        val vps = if (isHevcStream) configuredVps else null
+        val sps = configuredSps
+        val pps = configuredPps
+        val extra = (vps?.size ?: 0) + (sps?.size ?: 0) + (pps?.size ?: 0)
+        if (extra == 0) return au
+        val out = ByteArray(extra + au.size)
+        var pos = 0
+        if (vps != null) {
+            System.arraycopy(vps, 0, out, pos, vps.size)
+            pos += vps.size
+        }
+        if (sps != null) {
+            System.arraycopy(sps, 0, out, pos, sps.size)
+            pos += sps.size
+        }
+        if (pps != null) {
+            System.arraycopy(pps, 0, out, pos, pps.size)
+            pos += pps.size
+        }
+        System.arraycopy(au, 0, out, pos, au.size)
+        return out
+    }
+
+    private fun tryConfigureFromCachedLocked(surface: Surface, minInputBytes: Int = 0): Boolean {
+        val sps = configuredSps ?: return false
+        val pps = configuredPps ?: return false
+        val vps = configuredVps
+        if (isHevcStream && vps == null) return false
+        return reconfigureCodecLocked(surface, vps, sps, pps, minInputBytes)
     }
 
     private fun readCodedDimension(fmt: MediaFormat, maxKey: String, minKey: String, fallbackKey: String): Int {
@@ -410,37 +750,182 @@ class AndroidLiveClient(
         }
     }
 
-    private fun reconfigureCodecLocked(surface: Surface, sps: ByteArray, pps: ByteArray) {
-        releaseCodecLocked()
-        try {
-            val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            val fmt = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC,
-                remoteWidth.coerceAtLeast(320),
-                remoteHeight.coerceAtLeast(240)
-            )
-            fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-            fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+    private data class CodecConfigTier(
+        val label: String,
+        val lowLatency: Boolean,
+        val priority: Boolean,
+        val operatingRate: Boolean
+    )
+
+    private fun reconfigureCodecLocked(
+        surface: Surface,
+        vps: ByteArray?,
+        sps: ByteArray,
+        pps: ByteArray,
+        minInputBytes: Int = 0
+    ): Boolean {
+        releaseCodecLocked(clearParameterSets = false)
+        if (!surface.isValid) return false
+        ensureCodecCallbackThread()
+
+        val mime = if (isHevcStream) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val w = remoteWidth.coerceAtLeast(320)
+        val h = remoteHeight.coerceAtLeast(240)
+        val desiredMaxInput = maxOf(
+            2 * 1024 * 1024,
+            minInputBytes + 256 * 1024,
+            (w * h).coerceAtMost(8 * 1024 * 1024)
+        ).coerceAtMost(12 * 1024 * 1024)
+
+        val tiers = listOf(
+            CodecConfigTier("low_latency+priority+op_rate", true, true, true),
+            CodecConfigTier("low_latency+priority", true, true, false),
+            CodecConfigTier("priority_only", false, true, false),
+            CodecConfigTier("baseline_hw_surface", false, false, false)
+        )
+
+        for (tier in tiers) {
+            var mc: MediaCodec? = null
+            try {
+                mc = MediaCodec.createDecoderByType(mime)
+                val fmt = MediaFormat.createVideoFormat(mime, w, h)
+                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, desiredMaxInput)
+                if (isHevcStream) {
+                    val vpsBytes = vps ?: ByteArray(0)
+                    val csd0 = ByteArray(vpsBytes.size + sps.size + pps.size)
+                    var pos = 0
+                    System.arraycopy(vpsBytes, 0, csd0, pos, vpsBytes.size)
+                    pos += vpsBytes.size
+                    System.arraycopy(sps, 0, csd0, pos, sps.size)
+                    pos += sps.size
+                    System.arraycopy(pps, 0, csd0, pos, pps.size)
+                    fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                } else {
+                    fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                    fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+                }
+                if (tier.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (tier.priority) {
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                }
+                if (tier.operatingRate) {
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps.coerceIn(60, 240))
+                }
+
+                val gen = codecGeneration.incrementAndGet()
+                freeInputIndices.clear()
+                pendingOutputIndex.set(-1)
+                codecFaulted.set(false)
+
+                mc.setCallback(buildCodecCallback(gen), codecCallbackHandler)
+                mc.configure(fmt, surface, null, 0)
+                mc.start()
+
+                codec = mc
+                configuredSurface = surface
+                configuredMaxInputBytes = desiredMaxInput
+                codecConfigured = true
+                waitingForIdr = true
+                Log.i(TAG, "MediaCodec started ($mime ${w}x$h tier=${tier.label})")
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaCodec configure/start failed on tier=${tier.label}: ${e.message}")
+                try {
+                    mc?.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    mc?.release()
+                } catch (_: Exception) {
+                }
             }
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps.coerceIn(60, 240))
-            mc.configure(fmt, surface, null, 0)
-            mc.start()
-            codec = mc
-            configuredSps = sps.copyOf()
-            configuredPps = pps.copyOf()
-            configuredSurface = surface
-            codecConfigured = true
-        } catch (_: Exception) {
-            releaseCodecLocked()
+        }
+        return false
+    }
+
+    private fun buildCodecCallback(gen: Long): MediaCodec.Callback {
+        return object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                if (codecGeneration.get() != gen || index < 0) return
+                freeInputIndices.offer(index)
+            }
+
+            override fun onOutputBufferAvailable(
+                mc: MediaCodec,
+                index: Int,
+                info: MediaCodec.BufferInfo
+            ) {
+                if (codecGeneration.get() != gen || index < 0) {
+                    try {
+                        mc.releaseOutputBuffer(index, false)
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
+                // Never accumulate > 1 output frame: drop any previous unrendered index immediately.
+                val stale = pendingOutputIndex.getAndSet(index)
+                if (stale >= 0) {
+                    try {
+                        mc.releaseOutputBuffer(stale, false)
+                    } catch (_: Exception) {
+                    }
+                }
+                val renderIdx = pendingOutputIndex.getAndSet(-1)
+                if (renderIdx >= 0) {
+                    val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    val surf = configuredSurface
+                    val canRender = !isCodecConfig && info.size > 0 && surf != null && surf.isValid
+                    try {
+                        // Zero-copy render directly to SurfaceView's ANativeWindow.
+                        mc.releaseOutputBuffer(renderIdx, canRender)
+                        if (canRender) {
+                            decodedFramesWindow.incrementAndGet()
+                            totalRenderedFrames.incrementAndGet()
+                            lastRenderedMs.set(SystemClock.elapsedRealtime())
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "releaseOutputBuffer failed: ${e.message}")
+                        codecFaulted.set(true)
+                        requestIdr("render_error")
+                    }
+                }
+            }
+
+            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                if (codecGeneration.get() != gen) return
+                Log.w(TAG, "MediaCodec async error (recoverable=${e.isRecoverable}): ${e.message}")
+                codecFaulted.set(true)
+                requestIdr("codec_error", force = true)
+            }
+
+            override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                if (codecGeneration.get() != gen) return
+                val w = readCodedDimension(format, "crop-right", "crop-left", MediaFormat.KEY_WIDTH)
+                val h = readCodedDimension(format, "crop-bottom", "crop-top", MediaFormat.KEY_HEIGHT)
+                if (w >= 64 && h >= 64 && (w != remoteWidth || h != remoteHeight)) {
+                    remoteWidth = w
+                    remoteHeight = h
+                    onResolutionChanged(w, h)
+                }
+            }
         }
     }
 
-    private fun releaseCodecLocked() {
+    private fun releaseCodecLocked(clearParameterSets: Boolean) {
+        codecGeneration.incrementAndGet()
         codecConfigured = false
         configuredSurface = null
+        configuredMaxInputBytes = 0
+        waitingForIdr = true
+        freeInputIndices.clear()
+        pendingOutputIndex.set(-1)
+        if (clearParameterSets) {
+            configuredVps = null
+            configuredSps = null
+            configuredPps = null
+        }
         val mc = codec
         codec = null
         if (mc != null) {
@@ -455,9 +940,14 @@ class AndroidLiveClient(
         }
     }
 
-    private fun extractSpsPps(au: ByteArray): Pair<ByteArray?, ByteArray?> {
+    private fun parseAnnexBAu(au: ByteArray, currentlyHevc: Boolean): ParsedAu {
+        var hevc = currentlyHevc
+        var vps: ByteArray? = null
         var sps: ByteArray? = null
         var pps: ByteArray? = null
+        var isIdr = false
+        var hasVcl = false
+
         val n = au.size
         var i = 0
         while (i + 3 < n) {
@@ -473,20 +963,60 @@ class AndroidLiveClient(
                 next++
             }
             val nalEnd = if (next + 2 < n && startCodeLen(au, next) > 0) next else n
-            val nalType = au[nalStart].toInt() and 0x1F
-            if (nalType == 7 || nalType == 8) {
-                val nalLen = nalEnd - nalStart
-                val out = ByteArray(4 + nalLen)
-                out[0] = 0
-                out[1] = 0
-                out[2] = 0
-                out[3] = 1
-                System.arraycopy(au, nalStart, out, 4, nalLen)
-                if (nalType == 7) sps = out else pps = out
+            val nalLen = nalEnd - nalStart
+            if (nalLen > 0) {
+                val b0 = au[nalStart].toInt() and 0xFF
+                val hevcType = (b0 ushr 1) and 0x3F
+                val avcType = b0 and 0x1F
+
+                // Detect HEVC unambiguously when VPS (32) appears (b0=0x40 => avcType=0, invalid in H.264).
+                if (!hevc && nalLen >= 2 && (b0 and 0x80) == 0 && hevcType == 32 && avcType == 0) {
+                    hevc = true
+                }
+
+                if (hevc) {
+                    when (hevcType) {
+                        32 -> vps = wrapAnnexBNal(au, nalStart, nalLen)
+                        33 -> sps = wrapAnnexBNal(au, nalStart, nalLen)
+                        34 -> pps = wrapAnnexBNal(au, nalStart, nalLen)
+                        19, 20, 21 -> {
+                            isIdr = true
+                            hasVcl = true
+                        }
+                        in 0..18 -> hasVcl = true
+                    }
+                } else {
+                    when (avcType) {
+                        7 -> sps = wrapAnnexBNal(au, nalStart, nalLen)
+                        8 -> pps = wrapAnnexBNal(au, nalStart, nalLen)
+                        5 -> {
+                            isIdr = true
+                            hasVcl = true
+                        }
+                        in 1..4 -> hasVcl = true
+                    }
+                }
             }
             i = nalEnd
         }
-        return Pair(sps, pps)
+        return ParsedAu(
+            isHevc = hevc,
+            vps = vps,
+            sps = sps,
+            pps = pps,
+            isIdr = isIdr,
+            hasVclSlice = hasVcl
+        )
+    }
+
+    private fun wrapAnnexBNal(au: ByteArray, nalStart: Int, nalLen: Int): ByteArray {
+        val out = ByteArray(4 + nalLen)
+        out[0] = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 1
+        System.arraycopy(au, nalStart, out, 4, nalLen)
+        return out
     }
 
     private fun startCodeLen(buf: ByteArray, idx: Int): Int {

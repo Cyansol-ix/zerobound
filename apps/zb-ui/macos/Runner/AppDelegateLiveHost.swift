@@ -3532,6 +3532,53 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
 
+        case 12: // INPUT_UNICODE_CHAR (a = Unicode scalar value, b = flags)
+            let rawScalar = UInt32(bitPattern: a)
+            guard rawScalar != 0, let scalar = UnicodeScalar(rawScalar) else { break }
+            let utf16Units = Array(String(scalar).utf16)
+            guard !utf16Units.isEmpty else { break }
+            let baseTs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            for (idx, isDown) in [(0, true), (1, false)] {
+                guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: isDown) else {
+                    continue
+                }
+                ev.timestamp = baseTs &+ UInt64(idx) * 500_000
+                // Never leak latched Shift/Ctrl/Cmd modifiers into committed Unicode characters.
+                ev.flags = []
+                utf16Units.withUnsafeBufferPointer { buf in
+                    if let base = buf.baseAddress {
+                        ev.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
+                    }
+                }
+                if directPidMode {
+                    let front = MacLiveHost.shared.getFrontmostState()
+                    let targetPid: pid_t
+                    let targetWid: CGWindowID
+                    if let focused = lastFocusedWindow, focused.windowId != 0, !focused.isWindowServer,
+                       (focused.pid == front.pid ||
+                        (focused.layer > 0 && focused.layer < 20 &&
+                         lastFocusedEpoch == front.epoch &&
+                         MacInputBridge.isWindowOnScreen(focused.windowId))) {
+                        targetPid = focused.pid
+                        targetWid = focused.windowId
+                    } else {
+                        targetPid = front.pid
+                        targetWid = MacInputBridge.topWindowId(forPid: front.pid)
+                    }
+                    if targetPid > 0 {
+                        ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(targetPid))
+                        if targetWid != 0, let wf = MacInputBridge.windowNumberEventField {
+                            ev.setIntegerValueField(wf, value: Int64(targetWid))
+                        }
+                        ev.postToPid(targetPid)
+                    } else {
+                        ev.post(tap: .cghidEventTap)
+                    }
+                } else {
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+
         default:
             break
         }

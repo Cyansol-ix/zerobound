@@ -978,4 +978,178 @@ ZbAndroidStatus zb_and_wifi_low_latency_lock(bool acquire) {
 #endif
 }
 
+// Decodes UTF-8 committed IME text into Unicode scalar code points (zero heap allocation).
+// Rejects overlong sequences and UTF-16 surrogates per RFC 3629; returns number of code points written.
+size_t zb_and_utf8_to_codepoints(
+    const uint8_t* utf8,
+    size_t utf8_len,
+    uint32_t* out_codepoints,
+    size_t max_codepoints
+) {
+    if (utf8 == nullptr || utf8_len == 0U || out_codepoints == nullptr || max_codepoints == 0U) {
+        return 0U;
+    }
+    size_t i = 0U;
+    size_t written = 0U;
+    while (i < utf8_len && written < max_codepoints) {
+        const uint8_t b0 = utf8[i];
+        uint32_t cp = 0U;
+        size_t adv = 1U;
+        if (b0 < 0x80U) {
+            cp = b0;
+        } else if ((b0 & 0xE0U) == 0xC0U && (i + 1U) < utf8_len) {
+            const uint8_t b1 = utf8[i + 1U];
+            if ((b1 & 0xC0U) != 0x80U) {
+                ++i;
+                continue;
+            }
+            cp = (static_cast<uint32_t>(b0 & 0x1FU) << 6U) | static_cast<uint32_t>(b1 & 0x3FU);
+            if (cp < 0x80U) {
+                i += 2U;
+                continue;
+            }
+            adv = 2U;
+        } else if ((b0 & 0xF0U) == 0xE0U && (i + 2U) < utf8_len) {
+            const uint8_t b1 = utf8[i + 1U];
+            const uint8_t b2 = utf8[i + 2U];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) {
+                ++i;
+                continue;
+            }
+            cp = (static_cast<uint32_t>(b0 & 0x0FU) << 12U) |
+                 (static_cast<uint32_t>(b1 & 0x3FU) << 6U) |
+                 static_cast<uint32_t>(b2 & 0x3FU);
+            if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+                i += 3U;
+                continue;
+            }
+            adv = 3U;
+        } else if ((b0 & 0xF8U) == 0xF0U && (i + 3U) < utf8_len) {
+            const uint8_t b1 = utf8[i + 1U];
+            const uint8_t b2 = utf8[i + 2U];
+            const uint8_t b3 = utf8[i + 3U];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
+                ++i;
+                continue;
+            }
+            cp = (static_cast<uint32_t>(b0 & 0x07U) << 18U) |
+                 (static_cast<uint32_t>(b1 & 0x3FU) << 12U) |
+                 (static_cast<uint32_t>(b2 & 0x3FU) << 6U) |
+                 static_cast<uint32_t>(b3 & 0x3FU);
+            if (cp < 0x10000U || cp > 0x10FFFFU) {
+                i += 4U;
+                continue;
+            }
+            adv = 4U;
+        } else {
+            ++i;
+            continue;
+        }
+        out_codepoints[written++] = cp;
+        i += adv;
+    }
+    return written;
+}
+
+// Requests Android InputMethodManager to show or hide the soft keyboard for a native IME proxy View.
+ZbAndroidStatus zb_and_sys_request_soft_input(void* view_ref, bool show) {
+    if (view_ref == nullptr) {
+        return ZB_AND_ERR_INVALID_ARG;
+    }
+#ifdef __ANDROID__
+    zb::and_sys::ScopedJniEnv scoped_env;
+    JNIEnv* env = scoped_env.get();
+    if (env == nullptr) {
+        return ZB_AND_ERR_INTERNAL;
+    }
+    jobject app_ctx_local = nullptr;
+    {
+        auto& state = zb::and_sys::global_state();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.app_context != nullptr) {
+            app_ctx_local = env->NewLocalRef(state.app_context);
+        }
+    }
+    if (app_ctx_local == nullptr) {
+        return ZB_AND_ERR_UNSUPPORTED;
+    }
+
+    jclass ctx_cls = env->GetObjectClass(app_ctx_local);
+    if (zb::and_sys::clear_exception_if_any(env) || ctx_cls == nullptr) {
+        env->DeleteLocalRef(app_ctx_local);
+        return ZB_AND_ERR_INTERNAL;
+    }
+    jmethodID get_svc_mid = env->GetMethodID(
+        ctx_cls,
+        "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;"
+    );
+    env->DeleteLocalRef(ctx_cls);
+    if (zb::and_sys::clear_exception_if_any(env) || get_svc_mid == nullptr) {
+        env->DeleteLocalRef(app_ctx_local);
+        return ZB_AND_ERR_INTERNAL;
+    }
+
+    jstring svc_name = env->NewStringUTF("input_method");
+    jobject imm = (!zb::and_sys::clear_exception_if_any(env) && svc_name != nullptr)
+        ? env->CallObjectMethod(app_ctx_local, get_svc_mid, svc_name)
+        : nullptr;
+    if (svc_name != nullptr) {
+        env->DeleteLocalRef(svc_name);
+    }
+    env->DeleteLocalRef(app_ctx_local);
+    if (zb::and_sys::clear_exception_if_any(env) || imm == nullptr) {
+        if (imm != nullptr) {
+            env->DeleteLocalRef(imm);
+        }
+        return ZB_AND_ERR_UNSUPPORTED;
+    }
+
+    jclass imm_cls = env->GetObjectClass(imm);
+    if (zb::and_sys::clear_exception_if_any(env) || imm_cls == nullptr) {
+        env->DeleteLocalRef(imm);
+        return ZB_AND_ERR_INTERNAL;
+    }
+
+    auto view = static_cast<jobject>(view_ref);
+    bool threw = false;
+    if (show) {
+        jmethodID show_mid = env->GetMethodID(imm_cls, "showSoftInput", "(Landroid/view/View;I)Z");
+        if (!zb::and_sys::clear_exception_if_any(env) && show_mid != nullptr) {
+            (void)env->CallBooleanMethod(imm, show_mid, view, static_cast<jint>(1));
+            threw = zb::and_sys::clear_exception_if_any(env);
+        }
+    } else {
+        jclass view_cls = env->GetObjectClass(view);
+        if (!zb::and_sys::clear_exception_if_any(env) && view_cls != nullptr) {
+            jmethodID token_mid = env->GetMethodID(view_cls, "getWindowToken", "()Landroid/os/IBinder;");
+            jobject token = (!zb::and_sys::clear_exception_if_any(env) && token_mid != nullptr)
+                ? env->CallObjectMethod(view, token_mid)
+                : nullptr;
+            (void)zb::and_sys::clear_exception_if_any(env);
+            if (token != nullptr) {
+                jmethodID hide_mid = env->GetMethodID(
+                    imm_cls,
+                    "hideSoftInputFromWindow",
+                    "(Landroid/os/IBinder;I)Z"
+                );
+                if (!zb::and_sys::clear_exception_if_any(env) && hide_mid != nullptr) {
+                    (void)env->CallBooleanMethod(imm, hide_mid, token, static_cast<jint>(0));
+                    threw = zb::and_sys::clear_exception_if_any(env);
+                }
+                env->DeleteLocalRef(token);
+            }
+            env->DeleteLocalRef(view_cls);
+        }
+    }
+
+    env->DeleteLocalRef(imm_cls);
+    env->DeleteLocalRef(imm);
+    return threw ? ZB_AND_ERR_INTERNAL : ZB_AND_OK;
+#else
+    (void)show;
+    return ZB_AND_ERR_UNSUPPORTED;
+#endif
+}
+
 } // extern "C"

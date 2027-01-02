@@ -18,6 +18,11 @@ class GeneralSystemSettingsTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Desktop-only OS lifecycle controls (auto-start, prevent-sleep, close-to-tray)
+    // must never be displayed on mobile clients.
+    if (Platform.isAndroid || Platform.isIOS) {
+      return SettingsPage(controller: controller);
+    }
     final trayLabel = Platform.isMacOS ? '隐藏至菜单栏' : '隐藏至系统托盘';
     return AnimatedBuilder(
       animation: controller,
@@ -117,6 +122,7 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isMobile = Platform.isAndroid || Platform.isIOS;
     return AnimatedBuilder(
       animation: controller,
       builder: (BuildContext context, _) {
@@ -125,7 +131,7 @@ class SettingsPage extends StatelessWidget {
         final fill = controller.fillViewport;
 
         return ListView(
-          padding: const EdgeInsets.all(22),
+          padding: EdgeInsets.all(isMobile ? 16 : 22),
           children: <Widget>[
             const _SectionHeader(
               title: '画质清晰度',
@@ -243,9 +249,11 @@ class SettingsPage extends StatelessWidget {
             ),
 
             const SizedBox(height: 18),
-            const _SectionHeader(
+            _SectionHeader(
               title: '画面缩放模式',
-              subtitle: '控制远控画面在当前窗口内的铺满方式（自动保存）',
+              subtitle: isMobile
+                  ? '控制远控画面在手机屏幕内的铺满方式（自动保存）'
+                  : '控制远控画面在当前窗口内的铺满方式（自动保存）',
             ),
             const SizedBox(height: 10),
             _OptionCard(
@@ -254,12 +262,12 @@ class SettingsPage extends StatelessWidget {
                 runSpacing: 8,
                 children: <Widget>[
                   _SelectPill(
-                    label: '适应窗口（保持比例，无裁剪）',
+                    label: isMobile ? '适应屏幕（保持比例，无裁剪）' : '适应窗口（保持比例，无裁剪）',
                     selected: !fill,
                     onTap: () => controller.setFillViewport(false),
                   ),
                   _SelectPill(
-                    label: '铺满窗口（消除黑边）',
+                    label: isMobile ? '铺满屏幕（消除黑边）' : '铺满窗口（消除黑边）',
                     selected: fill,
                     onTap: () => controller.setFillViewport(true),
                   ),
@@ -267,30 +275,92 @@ class SettingsPage extends StatelessWidget {
               ),
             ),
 
-            const SizedBox(height: 18),
-            const _SectionHeader(
-              title: '顶栏与性能浮窗',
-              subtitle: '窗口与全屏交互偏好（自动保存）',
-            ),
-            const SizedBox(height: 10),
-            _OptionCard(
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  _SelectPill(
-                    label: controller.autoHideTopBar ? '窗口顶栏：自动上移隐藏' : '窗口顶栏：常驻显示',
-                    selected: controller.autoHideTopBar,
-                    onTap: () => controller.setAutoHideTopBar(!controller.autoHideTopBar),
-                  ),
-                  _SelectPill(
-                    label: controller.showStatsHud ? '右下角性能浮窗：开启' : '右下角性能浮窗：关闭',
-                    selected: controller.showStatsHud,
-                    onTap: () => controller.setShowStatsHud(!controller.showStatsHud),
-                  ),
-                ],
+            if (isMobile) ...<Widget>[
+              const SizedBox(height: 18),
+              const _SectionHeader(
+                title: '远程音频',
+                subtitle: '控制远控时是否播放被控端电脑声音（自动保存）',
               ),
-            ),
+              const SizedBox(height: 10),
+              _OptionCard(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    _SelectPill(
+                      label: '传输被控端声音',
+                      selected: controller.remoteAudioEnabled,
+                      onTap: () => controller.setRemoteAudioEnabled(true),
+                    ),
+                    _SelectPill(
+                      label: '静音（仅画面）',
+                      selected: !controller.remoteAudioEnabled,
+                      onTap: () => controller.setRemoteAudioEnabled(false),
+                    ),
+                  ],
+                ),
+              ),
+
+              const SizedBox(height: 18),
+              const _SectionHeader(
+                title: '触控与悬浮偏好',
+                subtitle: '移动端触控操控与悬浮状态显示偏好',
+              ),
+              const SizedBox(height: 10),
+              _OptionCard(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    _SelectPill(
+                      label: TouchInteractionMode.directTouch.label,
+                      selected: controller.touchMode == TouchInteractionMode.directTouch,
+                      onTap: () => controller.setTouchMode(TouchInteractionMode.directTouch),
+                    ),
+                    _SelectPill(
+                      label: TouchInteractionMode.trackpadPointer.label,
+                      selected: controller.touchMode == TouchInteractionMode.trackpadPointer,
+                      onTap: () => controller.setTouchMode(TouchInteractionMode.trackpadPointer),
+                    ),
+                    _SelectPill(
+                      label: controller.showStatsHud ? '性能浮窗：开启' : '性能浮窗：关闭',
+                      selected: controller.showStatsHud,
+                      onTap: () => controller.setShowStatsHud(!controller.showStatsHud),
+                    ),
+                    _SelectPill(
+                      label: controller.hudVisible ? '游戏虚拟按键 HUD：开启' : '游戏虚拟按键 HUD：关闭',
+                      selected: controller.hudVisible,
+                      onTap: () => controller.setHudVisible(!controller.hudVisible),
+                    ),
+                  ],
+                ),
+              ),
+            ] else ...<Widget>[
+              const SizedBox(height: 18),
+              const _SectionHeader(
+                title: '顶栏与性能浮窗',
+                subtitle: '窗口与全屏交互偏好（自动保存）',
+              ),
+              const SizedBox(height: 10),
+              _OptionCard(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    _SelectPill(
+                      label: controller.autoHideTopBar ? '窗口顶栏：自动上移隐藏' : '窗口顶栏：常驻显示',
+                      selected: controller.autoHideTopBar,
+                      onTap: () => controller.setAutoHideTopBar(!controller.autoHideTopBar),
+                    ),
+                    _SelectPill(
+                      label: controller.showStatsHud ? '右下角性能浮窗：开启' : '右下角性能浮窗：关闭',
+                      selected: controller.showStatsHud,
+                      onTap: () => controller.setShowStatsHud(!controller.showStatsHud),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ],
         );
       },

@@ -29,10 +29,18 @@ constexpr const char* kKeyPriority = "priority";
 constexpr const char* kKeyColorStandard = "color-standard";
 constexpr const char* kKeyColorTransfer = "color-transfer";
 constexpr const char* kKeyColorRange = "color-range";
+constexpr const char* kKeyCropLeft = "crop-left";
+constexpr const char* kKeyCropRight = "crop-right";
+constexpr const char* kKeyCropTop = "crop-top";
+constexpr const char* kKeyCropBottom = "crop-bottom";
+constexpr const char* kKeyCsd0 = "csd-0";
+constexpr const char* kKeyCsd1 = "csd-1";
 constexpr int32_t kMediaFormatColorStandardBt2020 = 6;
 constexpr int32_t kMediaFormatColorTransferSt2084 = 6;
 constexpr int32_t kMediaFormatColorRangeFull = 1;
 constexpr uint32_t kMaxConsecutiveAndroidRecoveries = 3;
+constexpr uint32_t kBufferFlagKeyFrame = 1U;
+constexpr uint32_t kBufferFlagCodecConfig = 2U;
 
 constexpr const char* kVendorQtiLowLatency = "vendor.qti-ext-dec-low-latency.enable";
 constexpr const char* kVendorQtiPictureOrder = "vendor.qti-ext-dec-picture-order.enable";
@@ -63,6 +71,119 @@ struct ActiveSubmitGuard {
     ActiveSubmitGuard(const ActiveSubmitGuard&) = delete;
     ActiveSubmitGuard& operator=(const ActiveSubmitGuard&) = delete;
 };
+
+struct AnnexBAuInfo {
+    const uint8_t* vps_nal{nullptr};
+    size_t vps_nal_len{0};
+    const uint8_t* sps_nal{nullptr};
+    size_t sps_nal_len{0};
+    const uint8_t* pps_nal{nullptr};
+    size_t pps_nal_len{0};
+    bool is_idr{false};
+    bool has_vcl_slice{false};
+};
+
+inline size_t annexb_start_code_len(const uint8_t* buf, size_t len, size_t idx) noexcept {
+    if (idx + 3U < len && buf[idx] == 0U && buf[idx + 1U] == 0U &&
+        buf[idx + 2U] == 0U && buf[idx + 3U] == 1U) {
+        return 4U;
+    }
+    if (idx + 2U < len && buf[idx] == 0U && buf[idx + 1U] == 0U && buf[idx + 2U] == 1U) {
+        return 3U;
+    }
+    return 0U;
+}
+
+AnnexBAuInfo parse_annexb_au(uint8_t codec_type, const uint8_t* data, size_t len) noexcept {
+    AnnexBAuInfo info{};
+    if (data == nullptr || len < 4U) {
+        return info;
+    }
+    if (codec_type == ZB_AND_CODEC_AV1) {
+        // AV1 uses OBU framing rather than Annex-B start codes; pass through without Annex-B gating.
+        info.is_idr = true;
+        info.has_vcl_slice = true;
+        return info;
+    }
+
+    size_t i = 0U;
+    while (i + 3U < len) {
+        const size_t sc = annexb_start_code_len(data, len, i);
+        if (sc == 0U) {
+            ++i;
+            continue;
+        }
+        const size_t nal_start = i + sc;
+        if (nal_start >= len) {
+            break;
+        }
+        size_t next = nal_start + 1U;
+        while (next + 2U < len && annexb_start_code_len(data, len, next) == 0U) {
+            ++next;
+        }
+        const size_t nal_end =
+            (next + 2U < len && annexb_start_code_len(data, len, next) > 0U) ? next : len;
+        const size_t nal_len = nal_end - nal_start;
+        if (nal_len > 0U) {
+            const uint8_t b0 = data[nal_start];
+            if (codec_type == ZB_AND_CODEC_HEVC) {
+                const uint8_t nal_type = static_cast<uint8_t>((b0 >> 1U) & 0x3FU);
+                if (nal_type == 32U) {
+                    info.vps_nal = data + nal_start;
+                    info.vps_nal_len = nal_len;
+                } else if (nal_type == 33U) {
+                    info.sps_nal = data + nal_start;
+                    info.sps_nal_len = nal_len;
+                } else if (nal_type == 34U) {
+                    info.pps_nal = data + nal_start;
+                    info.pps_nal_len = nal_len;
+                } else if (nal_type >= 16U && nal_type <= 21U) {
+                    info.is_idr = true;
+                    info.has_vcl_slice = true;
+                } else if (nal_type <= 15U) {
+                    info.has_vcl_slice = true;
+                }
+            } else {
+                const uint8_t nal_type = static_cast<uint8_t>(b0 & 0x1FU);
+                if (nal_type == 7U) {
+                    info.sps_nal = data + nal_start;
+                    info.sps_nal_len = nal_len;
+                } else if (nal_type == 8U) {
+                    info.pps_nal = data + nal_start;
+                    info.pps_nal_len = nal_len;
+                } else if (nal_type == 5U) {
+                    info.is_idr = true;
+                    info.has_vcl_slice = true;
+                } else if (nal_type >= 1U && nal_type <= 4U) {
+                    info.has_vcl_slice = true;
+                }
+            }
+        }
+        i = nal_end;
+    }
+    return info;
+}
+
+bool store_cached_nal(uint8_t* dst, size_t dst_cap, size_t& dst_len,
+                      const uint8_t* nal, size_t nal_len) noexcept {
+    if (nal == nullptr || nal_len == 0U || (4U + nal_len) > dst_cap) {
+        return false;
+    }
+    const size_t total = 4U + nal_len;
+    const bool same = (dst_len == total) &&
+                      (dst[0] == 0U && dst[1] == 0U && dst[2] == 0U && dst[3] == 1U) &&
+                      (std::memcmp(dst + 4U, nal, nal_len) == 0);
+    if (same) {
+        return false;
+    }
+    dst[0] = 0U;
+    dst[1] = 0U;
+    dst[2] = 0U;
+    dst[3] = 1U;
+    std::memcpy(dst + 4U, nal, nal_len);
+    dst_len = total;
+    return true;
+}
 
 bool str_contains_icase(const char* haystack, const char* needle) noexcept {
     if (haystack == nullptr || needle == nullptr || *needle == '\0') {
@@ -286,7 +407,9 @@ void on_async_output_available(AMediaCodec* codec, void* userdata, int32_t index
     // Immediately release the latest output buffer directly to ANativeWindow (depth <= 1).
     const int32_t render_idx = dec->pending_render_idx.exchange(-1, std::memory_order_acq_rel);
     if (render_idx >= 0) {
-        const bool has_payload = (info != nullptr && info->size > 0);
+        const bool is_codec_cfg =
+            (info != nullptr) && ((info->flags & kBufferFlagCodecConfig) != 0U);
+        const bool has_payload = (info != nullptr && info->size > 0 && !is_codec_cfg);
         const bool can_render =
             has_payload && dec->surface_active.load(std::memory_order_acquire);
         AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(render_idx), can_render);
@@ -301,17 +424,33 @@ void on_async_format_changed(AMediaCodec* /*codec*/, void* userdata, AMediaForma
     }
     int32_t w = 0;
     int32_t h = 0;
+    int32_t crop_l = 0;
+    int32_t crop_r = 0;
+    int32_t crop_t = 0;
+    int32_t crop_b = 0;
     int32_t color_std = 0;
     int32_t color_xfer = 0;
     int32_t color_range = 0;
     AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &w);
     AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &h);
+    if (AMediaFormat_getInt32(format, kKeyCropLeft, &crop_l) &&
+        AMediaFormat_getInt32(format, kKeyCropRight, &crop_r) && crop_r >= crop_l) {
+        w = crop_r - crop_l + 1;
+    }
+    if (AMediaFormat_getInt32(format, kKeyCropTop, &crop_t) &&
+        AMediaFormat_getInt32(format, kKeyCropBottom, &crop_b) && crop_b >= crop_t) {
+        h = crop_b - crop_t + 1;
+    }
     const bool has_std = AMediaFormat_getInt32(format, kKeyColorStandard, &color_std);
     const bool has_xfer = AMediaFormat_getInt32(format, kKeyColorTransfer, &color_xfer);
     const bool has_rng = AMediaFormat_getInt32(format, kKeyColorRange, &color_range);
 
     auto* dec = static_cast<ZbAndroidDecoder*>(userdata);
     if (dec != nullptr) {
+        if (w >= 64 && h >= 64) {
+            dec->output_width.store(static_cast<uint32_t>(w), std::memory_order_release);
+            dec->output_height.store(static_cast<uint32_t>(h), std::memory_order_release);
+        }
         const bool is_hdr10 =
             has_std && has_xfer &&
             color_std == kMediaFormatColorStandardBt2020 &&
@@ -335,6 +474,7 @@ void on_async_error(AMediaCodec* /*codec*/, void* userdata, media_status_t error
     auto* dec = static_cast<ZbAndroidDecoder*>(userdata);
     if (dec != nullptr) {
         dec->codec_error.store(static_cast<int32_t>(error), std::memory_order_release);
+        dec->waiting_for_idr.store(true, std::memory_order_release);
         zb_and_decoder_wake_input_waiter(dec);
     }
     __android_log_print(ANDROID_LOG_ERROR, kLogTag,
@@ -359,9 +499,44 @@ AMediaFormat* build_configure_format(const ZbAndroidDecoder* dec, int api_level,
     if (fmt == nullptr) {
         return nullptr;
     }
+    const uint32_t cfg_w = (dec->output_width.load(std::memory_order_acquire) >= 64U)
+                               ? dec->output_width.load(std::memory_order_acquire)
+                               : dec->width;
+    const uint32_t cfg_h = (dec->output_height.load(std::memory_order_acquire) >= 64U)
+                               ? dec->output_height.load(std::memory_order_acquire)
+                               : dec->height;
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, dec->mime_type);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, static_cast<int32_t>(dec->width));
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, static_cast<int32_t>(dec->height));
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, static_cast<int32_t>(cfg_w));
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, static_cast<int32_t>(cfg_h));
+
+    // Attach cached Annex-B CSD buffers so hardware decoders initialize cleanly on first IDR
+    // and survive surface recreation or resolution changes without black screens.
+    if (dec->codec_type == ZB_AND_CODEC_H264) {
+        if (dec->cached_sps_len > 0U) {
+            AMediaFormat_setBuffer(fmt, kKeyCsd0, dec->cached_sps, dec->cached_sps_len);
+        }
+        if (dec->cached_pps_len > 0U) {
+            AMediaFormat_setBuffer(fmt, kKeyCsd1, dec->cached_pps, dec->cached_pps_len);
+        }
+    } else if (dec->codec_type == ZB_AND_CODEC_HEVC &&
+               (dec->cached_vps_len + dec->cached_sps_len + dec->cached_pps_len) > 0U) {
+        uint8_t csd0[ZbAndroidDecoder::kMaxVpsBytes + ZbAndroidDecoder::kMaxSpsBytes +
+                     ZbAndroidDecoder::kMaxPpsBytes];
+        size_t pos = 0U;
+        if (dec->cached_vps_len > 0U) {
+            std::memcpy(csd0 + pos, dec->cached_vps, dec->cached_vps_len);
+            pos += dec->cached_vps_len;
+        }
+        if (dec->cached_sps_len > 0U) {
+            std::memcpy(csd0 + pos, dec->cached_sps, dec->cached_sps_len);
+            pos += dec->cached_sps_len;
+        }
+        if (dec->cached_pps_len > 0U) {
+            std::memcpy(csd0 + pos, dec->cached_pps, dec->cached_pps_len);
+            pos += dec->cached_pps_len;
+        }
+        AMediaFormat_setBuffer(fmt, kKeyCsd0, csd0, pos);
+    }
 
     if (include_rt_hints) {
         AMediaFormat_setInt32(fmt, kKeyOperatingRate, 240);
@@ -444,7 +619,9 @@ AMediaCodec* create_hardware_decoder_by_type(const char* mime_type) noexcept {
     return codec;
 }
 
-bool recreate_codec_instance(ZbAndroidDecoder* dec) noexcept {
+} // namespace
+
+bool zb_and_decoder_recreate_instance_locked(ZbAndroidDecoder* dec) noexcept {
     if (dec->codec != nullptr) {
         AMediaCodec_delete(dec->codec);
         dec->codec = nullptr;
@@ -460,8 +637,6 @@ bool recreate_codec_instance(ZbAndroidDecoder* dec) noexcept {
     }
     return true;
 }
-
-} // namespace
 
 void zb_and_decoder_wake_input_waiter(ZbAndroidDecoder* dec) noexcept {
     __atomic_fetch_add(&dec->input_futex, 1U, __ATOMIC_RELEASE);
@@ -491,7 +666,7 @@ ZbAndroidStatus zb_and_decoder_configure_and_start_locked(ZbAndroidDecoder* dec)
     if (dec == nullptr || dec->window == nullptr) {
         return ZB_AND_ERR_SURFACE_LOST;
     }
-    if (dec->codec == nullptr && !recreate_codec_instance(dec)) {
+    if (dec->codec == nullptr && !zb_and_decoder_recreate_instance_locked(dec)) {
         return ZB_AND_ERR_CODEC_FAILED;
     }
 
@@ -506,36 +681,10 @@ ZbAndroidStatus zb_and_decoder_configure_and_start_locked(ZbAndroidDecoder* dec)
     const ConfigAttempt attempts[] = {
         {true, true, true},
         {true, false, true},
+        {true, false, false},
         {false, false, true},
         {false, false, false},
     };
-
-    media_status_t cfg_status = AMEDIA_ERROR_UNKNOWN;
-    for (const ConfigAttempt& attempt : attempts) {
-        AMediaFormat* fmt = build_configure_format(dec, api_level, vendor, attempt.std_low_latency,
-                                                   attempt.vendor_keys, attempt.rt_hints);
-        if (fmt == nullptr) {
-            return ZB_AND_ERR_INTERNAL;
-        }
-        cfg_status = AMediaCodec_configure(dec->codec, fmt, dec->window, nullptr, 0);
-        AMediaFormat_delete(fmt);
-        if (cfg_status == AMEDIA_OK) {
-            break;
-        }
-        __android_log_print(
-            ANDROID_LOG_WARN, kLogTag,
-            "AMediaCodec_configure failed (%d) with std_ll=%d vendor=%d rt=%d, retrying fallback",
-            static_cast<int>(cfg_status), attempt.std_low_latency ? 1 : 0,
-            attempt.vendor_keys ? 1 : 0, attempt.rt_hints ? 1 : 0);
-        // Reset codec instance to guarantee clean Uninitialized state before next configure.
-        if (!recreate_codec_instance(dec)) {
-            return ZB_AND_ERR_CODEC_FAILED;
-        }
-    }
-
-    if (cfg_status != AMEDIA_OK) {
-        return ZB_AND_ERR_CODEC_FAILED;
-    }
 
     zb_and_apply_surface_dataspace(
         dec->window,
@@ -543,22 +692,58 @@ ZbAndroidStatus zb_and_decoder_configure_and_start_locked(ZbAndroidDecoder* dec)
         dec->full_range.load(std::memory_order_acquire));
     dec->dataspace_dirty.store(false, std::memory_order_release);
 
-    // Block concurrent submit_au via surface_active=false, reset queues, and clear flushing=false
-    // BEFORE AMediaCodec_start() so all newly dispatched on_async_input_available callbacks enqueue.
-    dec->surface_active.store(false, std::memory_order_seq_cst);
-    zb_and_decoder_reset_queues_locked(dec);
-    dec->flushing.store(false, std::memory_order_seq_cst);
+    media_status_t last_status = AMEDIA_ERROR_UNKNOWN;
+    for (const ConfigAttempt& attempt : attempts) {
+        AMediaFormat* fmt = build_configure_format(dec, api_level, vendor, attempt.std_low_latency,
+                                                   attempt.vendor_keys, attempt.rt_hints);
+        if (fmt == nullptr) {
+            return ZB_AND_ERR_INTERNAL;
+        }
+        const media_status_t cfg_status =
+            AMediaCodec_configure(dec->codec, fmt, dec->window, nullptr, 0);
+        AMediaFormat_delete(fmt);
 
-    const media_status_t start_st = AMediaCodec_start(dec->codec);
-    if (start_st != AMEDIA_OK) {
-        dec->configured = false;
-        dec->codec_error.store(static_cast<int32_t>(start_st), std::memory_order_release);
-        return ZB_AND_ERR_CODEC_FAILED;
+        if (cfg_status == AMEDIA_OK) {
+            // Block concurrent submit_au via surface_active=false, reset queues, and clear
+            // flushing=false BEFORE AMediaCodec_start() so newly dispatched input callbacks enqueue.
+            dec->surface_active.store(false, std::memory_order_seq_cst);
+            zb_and_decoder_reset_queues_locked(dec);
+            dec->flushing.store(false, std::memory_order_seq_cst);
+
+            const media_status_t start_st = AMediaCodec_start(dec->codec);
+            if (start_st == AMEDIA_OK) {
+                dec->configured = true;
+                dec->waiting_for_idr.store(dec->codec_type != ZB_AND_CODEC_AV1,
+                                           std::memory_order_release);
+                dec->surface_active.store(true, std::memory_order_release);
+                return ZB_AND_OK;
+            }
+            last_status = start_st;
+            __android_log_print(
+                ANDROID_LOG_WARN, kLogTag,
+                "AMediaCodec_start failed (%d) with std_ll=%d vendor=%d rt=%d, retrying fallback",
+                static_cast<int>(start_st), attempt.std_low_latency ? 1 : 0,
+                attempt.vendor_keys ? 1 : 0, attempt.rt_hints ? 1 : 0);
+        } else {
+            last_status = cfg_status;
+            __android_log_print(
+                ANDROID_LOG_WARN, kLogTag,
+                "AMediaCodec_configure failed (%d) with std_ll=%d vendor=%d rt=%d, retrying fallback",
+                static_cast<int>(cfg_status), attempt.std_low_latency ? 1 : 0,
+                attempt.vendor_keys ? 1 : 0, attempt.rt_hints ? 1 : 0);
+        }
+
+        // Reset codec instance to guarantee clean Uninitialized state before next fallback attempt.
+        if (!zb_and_decoder_recreate_instance_locked(dec)) {
+            dec->configured = false;
+            dec->codec_error.store(static_cast<int32_t>(last_status), std::memory_order_release);
+            return ZB_AND_ERR_CODEC_FAILED;
+        }
     }
 
-    dec->configured = true;
-    dec->surface_active.store(true, std::memory_order_release);
-    return ZB_AND_OK;
+    dec->configured = false;
+    dec->codec_error.store(static_cast<int32_t>(last_status), std::memory_order_release);
+    return ZB_AND_ERR_CODEC_FAILED;
 }
 
 ZbAndroidStatus zb_and_decoder_hot_recover_locked(ZbAndroidDecoder* dec) noexcept {
@@ -582,7 +767,7 @@ ZbAndroidStatus zb_and_decoder_hot_recover_locked(ZbAndroidDecoder* dec) noexcep
         AMediaCodec_delete(dec->codec);
         dec->codec = nullptr;
     }
-    if (!recreate_codec_instance(dec)) {
+    if (!zb_and_decoder_recreate_instance_locked(dec)) {
         dec->codec_error.store(static_cast<int32_t>(AMEDIA_ERROR_UNKNOWN), std::memory_order_release);
         dec->flushing.store(false, std::memory_order_release);
         return ZB_AND_ERR_CODEC_FAILED;
@@ -626,15 +811,9 @@ ZbAndroidStatus zb_and_decoder_create(
     dec->width = width;
     dec->height = height;
     dec->mime_type = mime;
+    dec->waiting_for_idr.store(codec != ZB_AND_CODEC_AV1, std::memory_order_release);
 
-    dec->codec = zb::android::av::create_hardware_decoder_by_type(mime);
-    if (dec->codec == nullptr) {
-        delete dec;
-        return ZB_AND_ERR_CODEC_FAILED;
-    }
-
-    if (zb::android::av::register_async_callbacks(dec->codec, dec) != AMEDIA_OK) {
-        AMediaCodec_delete(dec->codec);
+    if (!zb::android::av::zb_and_decoder_recreate_instance_locked(dec)) {
         delete dec;
         return ZB_AND_ERR_CODEC_FAILED;
     }
@@ -680,9 +859,38 @@ ZbAndroidStatus zb_and_decoder_submit_au(
 
     auto* dec = static_cast<zb::android::av::ZbAndroidDecoder*>(handle);
 
-    // Apply negotiated HDR10/BT.709 dataspace or hot-recover faulted MediaCodec BEFORE
-    // incrementing active_submits so lifecycle_mu + quiesce can never deadlock.
-    if (dec->dataspace_dirty.load(std::memory_order_acquire) ||
+    // Parse Annex-B NALs (zero heap allocation) BEFORE surface/codec checks so VPS/SPS/PPS
+    // are cached even if the Surface is temporarily detached during rotation or backgrounding.
+    const zb::android::av::AnnexBAuInfo au_info =
+        zb::android::av::parse_annexb_au(dec->codec_type, au_data, au_len);
+
+    bool params_changed = false;
+    if (au_info.vps_nal != nullptr || au_info.sps_nal != nullptr || au_info.pps_nal != nullptr) {
+        std::lock_guard<std::mutex> lock(dec->lifecycle_mu);
+        if (dec->stopping.load(std::memory_order_acquire)) {
+            return ZB_AND_ERR_INTERNAL;
+        }
+        const bool had_prior_params = (dec->cached_sps_len > 0U && dec->cached_pps_len > 0U);
+        const bool vps_chg = zb::android::av::store_cached_nal(
+            dec->cached_vps, zb::android::av::ZbAndroidDecoder::kMaxVpsBytes, dec->cached_vps_len,
+            au_info.vps_nal, au_info.vps_nal_len);
+        const bool sps_chg = zb::android::av::store_cached_nal(
+            dec->cached_sps, zb::android::av::ZbAndroidDecoder::kMaxSpsBytes, dec->cached_sps_len,
+            au_info.sps_nal, au_info.sps_nal_len);
+        const bool pps_chg = zb::android::av::store_cached_nal(
+            dec->cached_pps, zb::android::av::ZbAndroidDecoder::kMaxPpsBytes, dec->cached_pps_len,
+            au_info.pps_nal, au_info.pps_nal_len);
+        // Reconfigure codec if parameter sets changed mid-stream (e.g. host resolution change)
+        // OR if this is the first time SPS/PPS arrived after an earlier CSD-less start.
+        params_changed = (vps_chg || sps_chg || pps_chg) &&
+                         dec->configured && dec->window != nullptr &&
+                         (had_prior_params || dec->frames_completed.load(std::memory_order_acquire) == 0ULL);
+    }
+
+    // Apply negotiated HDR10/BT.709 dataspace, parameter-set reconfigure, or hot-recover faulted
+    // MediaCodec BEFORE incrementing active_submits so lifecycle_mu + quiesce can never deadlock.
+    if (params_changed ||
+        dec->dataspace_dirty.load(std::memory_order_acquire) ||
         dec->codec_error.load(std::memory_order_acquire) != AMEDIA_OK) {
         std::lock_guard<std::mutex> lock(dec->lifecycle_mu);
         if (dec->stopping.load(std::memory_order_acquire)) {
@@ -694,6 +902,24 @@ ZbAndroidStatus zb_and_decoder_submit_au(
                 dec->window,
                 dec->is_hdr10_pq.load(std::memory_order_acquire),
                 dec->full_range.load(std::memory_order_acquire));
+        }
+        if (params_changed && dec->window != nullptr) {
+            dec->flushing.store(true, std::memory_order_seq_cst);
+            zb::android::av::zb_and_decoder_quiesce_submits_locked(dec);
+            dec->surface_active.store(false, std::memory_order_seq_cst);
+            if (dec->codec != nullptr) {
+                if (dec->configured) {
+                    AMediaCodec_stop(dec->codec);
+                    dec->configured = false;
+                }
+                AMediaCodec_delete(dec->codec);
+                dec->codec = nullptr;
+            }
+            const ZbAndroidStatus re_st = zb::android::av::zb_and_decoder_configure_and_start_locked(dec);
+            dec->flushing.store(false, std::memory_order_release);
+            if (re_st != ZB_AND_OK) {
+                return re_st;
+            }
         }
         if (dec->codec_error.load(std::memory_order_acquire) != AMEDIA_OK) {
             dec->flushing.store(true, std::memory_order_seq_cst);
@@ -721,14 +947,28 @@ ZbAndroidStatus zb_and_decoder_submit_au(
         return ZB_AND_ERR_CODEC_FAILED;
     }
 
+    // Parameter-set-only AU (no VCL slice): already applied to CSD caches above.
+    if (!au_info.has_vcl_slice) {
+        return ZB_AND_OK;
+    }
+
+    // Gate initial post-start/post-reconfigure frames on an actual IDR/IRAP slice so P-frames
+    // never stall or corrupt the hardware decoder.
+    const bool waiting_idr = dec->waiting_for_idr.load(std::memory_order_acquire);
+    if (waiting_idr && !au_info.is_idr) {
+        return ZB_AND_OK;
+    }
+
     const uint32_t current_epoch = dec->flush_epoch.load(std::memory_order_acquire);
     int32_t buf_idx = -1;
     if (dec->stashed_input_idx >= 0 && dec->stashed_epoch == current_epoch) {
         buf_idx = dec->stashed_input_idx;
         dec->stashed_input_idx = -1;
     } else if (!dec->input_free_indices.try_pop(buf_idx)) {
-        // Rare cold-start or temporary burst: bounded wait without heap allocation or mutex.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+        // Allow slightly longer bounded wait for IDR keyframes right after codec start.
+        const auto wait_ms = au_info.is_idr ? std::chrono::milliseconds(40)
+                                            : std::chrono::milliseconds(8);
+        const auto deadline = std::chrono::steady_clock::now() + wait_ms;
         for (;;) {
             if (dec->stopping.load(std::memory_order_acquire)) {
                 return ZB_AND_ERR_INTERNAL;
@@ -765,26 +1005,59 @@ ZbAndroidStatus zb_and_decoder_submit_au(
     if (input_ptr == nullptr) {
         return ZB_AND_ERR_CODEC_FAILED;
     }
-    if (au_len > input_cap) {
+
+    // If an IDR arrives without inline parameter sets, prepend cached VPS/SPS/PPS in-place.
+    size_t prefix_len = 0U;
+    const bool need_prepend_params =
+        au_info.is_idr && (au_info.sps_nal == nullptr) && (dec->cached_sps_len > 0U);
+    if (need_prepend_params) {
+        if (dec->codec_type == ZB_AND_CODEC_HEVC) {
+            prefix_len = dec->cached_vps_len + dec->cached_sps_len + dec->cached_pps_len;
+        } else if (dec->codec_type == ZB_AND_CODEC_H264) {
+            prefix_len = dec->cached_sps_len + dec->cached_pps_len;
+        }
+    }
+    const size_t total_len = prefix_len + au_len;
+    if (total_len > input_cap) {
         // Keep index on consumer side so SPSC single-producer invariant holds.
         dec->stashed_input_idx = buf_idx;
         dec->stashed_epoch = current_epoch;
         return ZB_AND_ERR_INVALID_ARG;
     }
 
-    std::memcpy(input_ptr, au_data, au_len);
+    size_t write_pos = 0U;
+    if (need_prepend_params && prefix_len > 0U) {
+        if (dec->codec_type == ZB_AND_CODEC_HEVC && dec->cached_vps_len > 0U) {
+            std::memcpy(input_ptr + write_pos, dec->cached_vps, dec->cached_vps_len);
+            write_pos += dec->cached_vps_len;
+        }
+        if (dec->cached_sps_len > 0U) {
+            std::memcpy(input_ptr + write_pos, dec->cached_sps, dec->cached_sps_len);
+            write_pos += dec->cached_sps_len;
+        }
+        if (dec->cached_pps_len > 0U) {
+            std::memcpy(input_ptr + write_pos, dec->cached_pps, dec->cached_pps_len);
+            write_pos += dec->cached_pps_len;
+        }
+    }
+    std::memcpy(input_ptr + write_pos, au_data, au_len);
 
     const uint64_t submit_us = zb::android::av::monotonic_time_us();
     zb::android::av::record_submit_stamp(dec, pts_us, frame_seq, submit_us);
     const uint64_t submitted =
         dec->frames_submitted.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
 
+    const uint32_t q_flags = au_info.is_idr ? zb::android::av::kBufferFlagKeyFrame : 0U;
     const media_status_t q_status = AMediaCodec_queueInputBuffer(
-        dec->codec, static_cast<size_t>(buf_idx), 0, au_len, pts_us, 0);
+        dec->codec, static_cast<size_t>(buf_idx), 0, total_len, pts_us, q_flags);
     if (q_status != AMEDIA_OK) {
         dec->frames_submitted.fetch_sub(1ULL, std::memory_order_acq_rel);
         dec->codec_error.store(static_cast<int32_t>(q_status), std::memory_order_release);
+        dec->waiting_for_idr.store(true, std::memory_order_release);
         return ZB_AND_ERR_CODEC_FAILED;
+    }
+    if (au_info.is_idr) {
+        dec->waiting_for_idr.store(false, std::memory_order_release);
     }
     dec->recovery_attempts.store(0U, std::memory_order_release);
 
@@ -817,6 +1090,7 @@ ZbAndroidStatus zb_and_decoder_flush(void* handle) {
 
     dec->surface_active.store(false, std::memory_order_seq_cst);
     dec->flushing.store(true, std::memory_order_seq_cst);
+    dec->waiting_for_idr.store(dec->codec_type != ZB_AND_CODEC_AV1, std::memory_order_release);
     zb::android::av::zb_and_decoder_quiesce_submits_locked(dec);
 
     if (dec->codec == nullptr || !dec->configured) {

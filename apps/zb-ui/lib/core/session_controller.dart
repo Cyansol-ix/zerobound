@@ -24,6 +24,7 @@ import 'package:path/path.dart' as p;
 import 'cloud_signal_client.dart';
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
+import 'hud_profile_store.dart';
 import 'ipc_client.dart';
 import 'p2p_ffi.dart';
 import 'viewer_prefs.dart';
@@ -196,6 +197,8 @@ class SessionController extends ChangeNotifier {
           onWindowClosing: () {
             unawaited(handleDesktopWindowClose());
           },
+          onNativeIdrRequested: _handleNativeIdrRequested,
+          onSurfaceLifecycleChanged: _handleSurfaceLifecycleChanged,
         );
     _cloudSignal = CloudSignalClient(
       localCodeProvider: () => _localDaemonStatus?.deviceCode9 ?? 0,
@@ -240,6 +243,10 @@ class SessionController extends ChangeNotifier {
       useVirtualMonitor: prefs.superScreenEnabled,
       audioEnabled: prefs.remoteAudioEnabled,
     );
+    final hudLib = HudProfileStore.instance.loadSync();
+    _hudProfiles = List<HudLayoutProfile>.of(hudLib.profiles);
+    _activeHudProfileId = hudLib.activeProfileId;
+    _activeHudProfile = hudLib.activeProfile;
   }
 
   void _persistViewerPrefs() {
@@ -368,6 +375,8 @@ class SessionController extends ChangeNotifier {
       : TouchInteractionMode.directTouch;
   ZbModifierMappingProfile _modifierProfile = ZbModifierMappingProfile.cmdToAltSwap;
   String _remoteOsHint = '';
+  List<HudLayoutProfile> _hudProfiles = HudLayoutProfile.builtInPresets();
+  String _activeHudProfileId = HudLayoutProfile.presetFpsShooter().profileId;
   HudLayoutProfile _activeHudProfile = HudLayoutProfile.presetFpsShooter();
   GyroAimSettings _gyroSettings = const GyroAimSettings();
 
@@ -797,6 +806,8 @@ class SessionController extends ChangeNotifier {
   bool get hudVisible => _hudVisible;
   TouchInteractionMode get touchMode => _touchMode;
   ZbModifierMappingProfile get modifierProfile => _modifierProfile;
+  List<HudLayoutProfile> get hudProfiles => List<HudLayoutProfile>.unmodifiable(_hudProfiles);
+  String get activeHudProfileId => _activeHudProfileId;
   HudLayoutProfile get activeHudProfile => _activeHudProfile;
   GyroAimSettings get gyroSettings => _gyroSettings;
   List<DiscoveredHost> get discoveredHosts => List<DiscoveredHost>.unmodifiable(_discoveredHosts);
@@ -1915,8 +1926,83 @@ class SessionController extends ChangeNotifier {
 
   void setActiveHudProfile(HudLayoutProfile profile) {
     profile.validate();
-    _activeHudProfile = profile;
+    final updated = HudProfileStore.instance.upsertProfile(profile, activate: true);
+    _hudProfiles = List<HudLayoutProfile>.of(updated.profiles);
+    _activeHudProfileId = updated.activeProfileId;
+    _activeHudProfile = updated.activeProfile;
     notifyListeners();
+  }
+
+  void selectHudProfile(String profileId) {
+    final updated = HudProfileStore.instance.setActiveProfileId(profileId);
+    _hudProfiles = List<HudLayoutProfile>.of(updated.profiles);
+    _activeHudProfileId = updated.activeProfileId;
+    _activeHudProfile = updated.activeProfile;
+    notifyListeners();
+  }
+
+  void saveHudProfiles(List<HudLayoutProfile> profiles, String activeProfileId) {
+    final updated = HudProfileStore.instance.saveSync(profiles, activeProfileId);
+    _hudProfiles = List<HudLayoutProfile>.of(updated.profiles);
+    _activeHudProfileId = updated.activeProfileId;
+    _activeHudProfile = updated.activeProfile;
+    notifyListeners();
+  }
+
+  void resetBuiltInHudPresets({bool keepCustomProfiles = true}) {
+    final updated = HudProfileStore.instance.resetBuiltInPresets(
+      keepCustomProfiles: keepCustomProfiles,
+    );
+    _hudProfiles = List<HudLayoutProfile>.of(updated.profiles);
+    _activeHudProfileId = updated.activeProfileId;
+    _activeHudProfile = updated.activeProfile;
+    notifyListeners();
+  }
+
+  void _handleNativeIdrRequested(String reason) {
+    if (_disposed || !isStreaming) return;
+    if (_hasLiveTransport) {
+      _sendLiveInput(7, 0, 0);
+    }
+  }
+
+  void _handleSurfaceLifecycleChanged(String state, int width, int height, bool valid) {
+    if (_disposed || !isStreaming || !valid) return;
+    if (state == 'created' || state == 'changed' || state == 'resumed') {
+      requestKeyframe();
+    }
+  }
+
+  /// Requests an immediate IDR keyframe refresh across the active live transport & Android surface.
+  void requestKeyframe() {
+    if (_disposed || !isStreaming) return;
+    if (_hasLiveTransport) {
+      _sendLiveInput(7, 0, 0);
+    }
+    if (Platform.isAndroid) {
+      unawaited(_surfaceChannel.requestSurfaceIdr());
+    }
+  }
+
+  /// Shows the Android native IME proxy (`EditText` + `InputConnectionWrapper`) for Chinese / CJK input.
+  Future<bool> showAndroidNativeIme({bool directSend = false}) {
+    return _surfaceChannel.showNativeIme(directSend: directSend);
+  }
+
+  /// Hides the Android native IME proxy and dismisses the soft keyboard.
+  Future<void> hideAndroidNativeIme() {
+    return _surfaceChannel.hideNativeIme();
+  }
+
+  /// Registers or clears Android native IME commit/special-key callbacks.
+  void setAndroidImeCallback({
+    void Function(String text, bool handledNatively)? onCommitText,
+    void Function(String key, int hidCode, int repeat, bool handledNatively)? onSpecialKey,
+  }) {
+    _surfaceChannel.setImeCallback(
+      onCommitText: onCommitText,
+      onSpecialKey: onSpecialKey,
+    );
   }
 
   void setGyroSettings(GyroAimSettings settings) {
@@ -2364,6 +2450,8 @@ class SessionController extends ChangeNotifier {
               ),
             );
           }
+          unawaited(_surfaceChannel.setStreamActive(true));
+          _sendLiveInput(7, 0, 0); // Request immediate first-frame IDR keyframe
           notifyListeners();
           return true;
         }
@@ -2944,6 +3032,7 @@ class SessionController extends ChangeNotifier {
 
     final wasLiveTcp = _hasLiveTransport;
     releaseAllKeys();
+    await _surfaceChannel.hideNativeIme();
     await _closeLiveSocket();
     await setRelativePointerLock(false);
     await _surfaceChannel.setAndroidGyroAim(enabled: false);
@@ -3079,6 +3168,28 @@ class SessionController extends ChangeNotifier {
       _ffi.pushKey(_activeSessionId, hidScancode, pressed, modifiers: modifiers);
     } else {
       _sendLiveInput(4, hidScancode, pressed ? 1 : 0);
+    }
+  }
+
+  /// Sends a committed Unicode string (Chinese, CJK, full-width punctuation, emoji, or ASCII)
+  /// to the remote host via the backward-compatible `kind == 12` live Unicode text channel.
+  void sendUnicodeText(String text) {
+    if (!isStreaming || _viewOnlyMode || text.isEmpty) return;
+    if (Platform.isAndroid && _nativeAndroidVideoActive) {
+      unawaited(_surfaceChannel.sendAndroidLiveUnicodeText(text));
+      return;
+    }
+    if (!_hasLiveTransport) return;
+    for (final rune in text.runes) {
+      if (rune == 0x0A || rune == 0x0D) {
+        sendKey(HidKey.enter, true);
+        sendKey(HidKey.enter, false);
+      } else if (rune == 0x09) {
+        sendKey(HidKey.tab, true);
+        sendKey(HidKey.tab, false);
+      } else if (rune > 0 && rune <= 0x10FFFF) {
+        _sendLiveInput(12, rune, 0);
+      }
     }
   }
 

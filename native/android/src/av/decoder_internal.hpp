@@ -89,6 +89,9 @@ struct LatestDecodeSnapshot {
 struct ZbAndroidDecoder {
     static constexpr size_t kInputQueueCap = 64;
     static constexpr size_t kStampRingCap = 64;
+    static constexpr size_t kMaxVpsBytes = 256;
+    static constexpr size_t kMaxSpsBytes = 512;
+    static constexpr size_t kMaxPpsBytes = 256;
 
     uint8_t codec_type{0};
     uint32_t width{0};
@@ -109,7 +112,19 @@ struct ZbAndroidDecoder {
     std::atomic<bool> full_range{false};
     std::atomic<bool> dataspace_dirty{false};
     std::atomic<uint32_t> recovery_attempts{0};
+    std::atomic<bool> waiting_for_idr{true};
+    std::atomic<uint32_t> output_width{0};
+    std::atomic<uint32_t> output_height{0};
     float target_fps{0.0f};
+
+    // Fixed-capacity inline Annex-B parameter set caches (zero heap allocation on hot path).
+    // Protected by lifecycle_mu during configure/reconfigure; updated on submit thread.
+    uint8_t cached_vps[kMaxVpsBytes]{};
+    size_t cached_vps_len{0};
+    uint8_t cached_sps[kMaxSpsBytes]{};
+    size_t cached_sps_len{0};
+    uint8_t cached_pps[kMaxPpsBytes]{};
+    size_t cached_pps_len{0};
 
     // Consumer-owned stash if an input buffer index could not be used immediately.
     int32_t stashed_input_idx{-1};
@@ -140,6 +155,9 @@ void zb_and_decoder_wake_input_waiter(ZbAndroidDecoder* dec) noexcept;
 
 /// Waits until all in-flight submit_au calls exit after flushing/stopping is set (must hold lifecycle_mu).
 void zb_and_decoder_quiesce_submits_locked(ZbAndroidDecoder* dec) noexcept;
+
+/// Recreates dec->codec cleanly in Uninitialized state with async callbacks (must hold lifecycle_mu).
+bool zb_and_decoder_recreate_instance_locked(ZbAndroidDecoder* dec) noexcept;
 
 /// Configures and starts dec->codec using dec->window (must be held under lifecycle_mu).
 ZbAndroidStatus zb_and_decoder_configure_and_start_locked(ZbAndroidDecoder* dec) noexcept;

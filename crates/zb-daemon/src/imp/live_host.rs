@@ -109,6 +109,22 @@ const INPUT_MOUSE_WHEEL: u8 = 3;
 const INPUT_KEY: u8 = 4;
 #[cfg(target_os = "windows")]
 const INPUT_SYNC_LOCK_STATE: u8 = 10;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const INPUT_UNICODE_CHAR: u8 = 12;
+
+/// Encodes a wire Unicode scalar value (`u32`) into 1 or 2 UTF-16 code units for OS-level
+/// Unicode text injection (`SendInput(KEYEVENTF_UNICODE)` / `CGEventKeyboardSetUnicodeString`).
+/// Rejects invalid Unicode scalars, surrogates, and NUL.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn encode_unicode_scalar_utf16_pure(raw_scalar: u32) -> Option<([u16; 2], usize)> {
+    if raw_scalar == 0 {
+        return None;
+    }
+    let ch = char::from_u32(raw_scalar)?;
+    let mut buf = [0u16; 2];
+    let len = ch.encode_utf16(&mut buf).len();
+    Some((buf, len))
+}
 
 #[cfg(target_os = "windows")]
 const HOST_OS_NAME: &str = "windows";
@@ -1742,6 +1758,11 @@ mod platform {
             virtual_key: u16,
             key_down: bool,
         ) -> CGEventRef;
+        fn CGEventKeyboardSetUnicodeString(
+            event: CGEventRef,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
         fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
@@ -2087,6 +2108,22 @@ mod platform {
                         if !ev.is_null() {
                             CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                             CFRelease(ev);
+                        }
+                    }
+                }
+                INPUT_UNICODE_CHAR => {
+                    if let Some((utf16, len)) = encode_unicode_scalar_utf16_pure(a as u32) {
+                        let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
+                        if !down.is_null() {
+                            CGEventKeyboardSetUnicodeString(down, len, utf16.as_ptr());
+                            CGEventPost(K_CG_SESSION_EVENT_TAP, down);
+                            CFRelease(down);
+                        }
+                        let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+                        if !up.is_null() {
+                            CGEventKeyboardSetUnicodeString(up, len, utf16.as_ptr());
+                            CGEventPost(K_CG_SESSION_EVENT_TAP, up);
+                            CFRelease(up);
                         }
                     }
                 }
@@ -3143,6 +3180,61 @@ mod platform {
                 }
                 return;
             }
+            INPUT_UNICODE_CHAR => {
+                const INPUT_KEYBOARD: u32 = 1;
+                const KEYEVENTF_KEYUP: u32 = 0x0002;
+                const KEYEVENTF_UNICODE: u32 = 0x0004;
+                let Some((utf16, len)) = encode_unicode_scalar_utf16_pure(a as u32) else {
+                    return;
+                };
+                let make_unicode_key = |unit: u16, key_up: bool| -> WinInput {
+                    WinInput {
+                        r#type: INPUT_KEYBOARD,
+                        u: InputUnion {
+                            ki: std::mem::ManuallyDrop::new(KeybdInput {
+                                w_vk: 0,
+                                w_scan: unit,
+                                dw_flags: if key_up {
+                                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                                } else {
+                                    KEYEVENTF_UNICODE
+                                },
+                                time: 0,
+                                dw_extra_info: 0,
+                            }),
+                        },
+                    }
+                };
+                let cb_size = std::mem::size_of::<WinInput>() as i32;
+                if len == 1 {
+                    let inputs = [
+                        make_unicode_key(utf16[0], false),
+                        make_unicode_key(utf16[0], true),
+                    ];
+                    // SAFETY: `inputs` is a 2-element initialized Win32 `INPUT` array.
+                    unsafe {
+                        if SendInput(2, inputs.as_ptr(), cb_size) == 0 {
+                            sync_thread_to_input_desktop();
+                            let _ = SendInput(2, inputs.as_ptr(), cb_size);
+                        }
+                    }
+                } else {
+                    let inputs = [
+                        make_unicode_key(utf16[0], false),
+                        make_unicode_key(utf16[1], false),
+                        make_unicode_key(utf16[0], true),
+                        make_unicode_key(utf16[1], true),
+                    ];
+                    // SAFETY: `inputs` is a 4-element initialized Win32 `INPUT` array for a UTF-16 surrogate pair.
+                    unsafe {
+                        if SendInput(4, inputs.as_ptr(), cb_size) == 0 {
+                            sync_thread_to_input_desktop();
+                            let _ = SendInput(4, inputs.as_ptr(), cb_size);
+                        }
+                    }
+                }
+                return;
+            }
             _ => return,
         };
         // SAFETY: `inp` is a properly initialized Win32 `INPUT` struct.
@@ -4091,5 +4183,28 @@ mod file_transfer_tests {
         // 3. After 4s idle (no buttons down), probes Tier 0 again so transient UIPI self-heals!
         let (healed_tier, _) = t.evaluate_before_input(Some((450, 450)), 5_000_000, false);
         assert_eq!(healed_tier, WinMouseMoveTier::SendInputPrimary);
+    }
+
+    #[test]
+    fn unicode_scalar_utf16_encoding_handles_cjk_punctuation_and_emoji() {
+        // BMP Chinese character '你' (U+4F60)
+        assert_eq!(
+            encode_unicode_scalar_utf16_pure('你' as u32),
+            Some(([0x4F60, 0], 1))
+        );
+        // Full-width Chinese punctuation '，' (U+FF0C)
+        assert_eq!(
+            encode_unicode_scalar_utf16_pure('，' as u32),
+            Some(([0xFF0C, 0], 1))
+        );
+        // Supplementary plane emoji '😀' (U+1F600 -> surrogate pair D83D DE00)
+        assert_eq!(
+            encode_unicode_scalar_utf16_pure('😀' as u32),
+            Some(([0xD83D, 0xDE00], 2))
+        );
+        // Reject NUL, lone surrogates, and out-of-range scalars
+        assert_eq!(encode_unicode_scalar_utf16_pure(0), None);
+        assert_eq!(encode_unicode_scalar_utf16_pure(0xD800), None);
+        assert_eq!(encode_unicode_scalar_utf16_pure(0x11_0000), None);
     }
 }

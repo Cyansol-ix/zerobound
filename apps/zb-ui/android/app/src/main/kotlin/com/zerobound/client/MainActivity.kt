@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.ColorDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -21,9 +23,11 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.InputDevice
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -34,11 +38,18 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterActivityLaunchConfigs.BackgroundMode
 import io.flutter.embedding.android.FlutterSurfaceView
 import io.flutter.embedding.android.RenderMode
 import io.flutter.embedding.android.TransparencyMode
@@ -55,9 +66,11 @@ import kotlin.math.roundToInt
  *
  * View hierarchy inside root [FrameLayout]:
  * 1. Bottom full-screen native [SurfaceView]: its [Surface] (`ANativeWindow*`) is bound directly
- *    to NDK `AMediaCodec` (`KEY_LOW_LATENCY = 1`) via JNI for SurfaceFlinger/HWC zero-copy display.
+ *    to hardware `MediaCodec` / NDK `AMediaCodec` (`KEY_LOW_LATENCY = 1`) for SurfaceFlinger/HWC
+ *    zero-copy display.
  * 2. Top transparent [FlutterSurfaceView] (`setZOrderMediaOverlay(true)`, `PixelFormat.TRANSLUCENT`):
  *    renders purely the `alpha = 0` floating HUD, controls, and link-topology badge.
+ * 3. Lightweight 1px native IME proxy [EditText] for full Chinese / CJK / emoji IME composition.
  */
 class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListener {
 
@@ -109,6 +122,8 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var videoSurfaceView: SurfaceView
+    private var imeProxyEditText: NativeImeProxyEditText? = null
+    private var imeDirectSendToLiveClient: Boolean = false
 
     private var surfaceChannel: MethodChannel? = null
     private var peripheralsChannel: MethodChannel? = null
@@ -127,10 +142,13 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
     private var pendingMicEnableAfterGrant: Boolean = false
 
     private var currentSurface: Surface? = null
+    private var currentSurfaceWidth: Int = 0
+    private var currentSurfaceHeight: Int = 0
     private var boundRuntimePtr: Long = 0L
     private var boundSessionId: Long = 0L
     private var targetStreamFps: Float = 60.0f
     private var pointerCaptured: Boolean = false
+    private var streamActiveFlag: Boolean = false
 
     private var wifiLowLatencyLock: WifiManager.WifiLock? = null
     private var sensorManager: SensorManager? = null
@@ -151,10 +169,19 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
     override fun getRenderMode(): RenderMode = RenderMode.surface
 
+    override fun getBackgroundMode(): BackgroundMode = BackgroundMode.transparent
+
     override fun getTransparencyMode(): TransparencyMode = TransparencyMode.transparent
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        try {
+            window.setFormat(PixelFormat.TRANSLUCENT)
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        } catch (t: Throwable) {
+            Log.w("ZeroBound", "Translucent window format setup skipped", t)
+        }
 
         try {
             sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -189,7 +216,11 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER
             )
+            setZOrderOnTop(false)
+            setZOrderMediaOverlay(false)
+            holder.setFormat(PixelFormat.OPAQUE)
             holder.addCallback(this@MainActivity)
+            visibility = View.GONE
             setOnCapturedPointerListener { _, event ->
                 handleCapturedPointerEvent(event)
             }
@@ -205,9 +236,31 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
         if (existingFlutterHost != null) {
             contentRoot.removeView(existingFlutterHost)
+            existingFlutterHost.setBackgroundColor(Color.TRANSPARENT)
             configureTransparentFlutterSurface(existingFlutterHost)
+            if (existingFlutterHost is ViewGroup) {
+                existingFlutterHost.setOnHierarchyChangeListener(
+                    object : ViewGroup.OnHierarchyChangeListener {
+                        override fun onChildViewAdded(parent: View?, child: View?) {
+                            if (child != null) {
+                                configureTransparentFlutterSurface(child)
+                            }
+                        }
+
+                        override fun onChildViewRemoved(parent: View?, child: View?) {}
+                    }
+                )
+            }
             rootFrame.addView(existingFlutterHost)
         }
+
+        // Install lightweight 1px native IME proxy for reliable Chinese / CJK / emoji composition.
+        val imeView = NativeImeProxyEditText(this).apply {
+            layoutParams = FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START)
+            visibility = View.GONE
+        }
+        imeProxyEditText = imeView
+        rootFrame.addView(imeView)
 
         contentRoot.addView(rootFrame)
     }
@@ -223,6 +276,46 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
             for (i in 0 until view.childCount) {
                 configureTransparentFlutterSurface(view.getChildAt(i))
             }
+        }
+    }
+
+    private fun setVideoSurfaceVisible(visible: Boolean) {
+        if (!::rootFrame.isInitialized || !::videoSurfaceView.isInitialized) return
+        if (visible) {
+            rootFrame.setBackgroundColor(Color.BLACK)
+            if (videoSurfaceView.visibility != View.VISIBLE) {
+                videoSurfaceView.visibility = View.VISIBLE
+            }
+            updateVideoSurfaceBounds()
+        } else {
+            hideNativeIme()
+            if (videoSurfaceView.visibility != View.GONE) {
+                videoSurfaceView.visibility = View.GONE
+            }
+            rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
+        }
+    }
+
+    private fun notifySurfaceLifecycle(state: String, width: Int, height: Int, valid: Boolean) {
+        mainHandler.post {
+            surfaceChannel?.invokeMethod(
+                "onSurfaceLifecycleChanged",
+                mapOf(
+                    "state" to state,
+                    "width" to width,
+                    "height" to height,
+                    "valid" to valid
+                )
+            )
+        }
+    }
+
+    private fun notifyNativeIdrRequested(reason: String) {
+        mainHandler.post {
+            surfaceChannel?.invokeMethod(
+                "onNativeIdrRequested",
+                mapOf("reason" to reason)
+            )
         }
     }
 
@@ -282,11 +375,10 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 videoFillViewport = fill
                 liveClient?.stop()
                 liveClient = null
+                streamActiveFlag = true
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 setImmersiveSystemBars(true)
-                if (::rootFrame.isInitialized) {
-                    rootFrame.setBackgroundColor(android.graphics.Color.BLACK)
-                }
+                setVideoSurfaceVisible(true)
                 acquireWifiLowLatencyLock()
                 if (landscape) {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -334,6 +426,9 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                                 mapOf("reason" to (reason ?: ""))
                             )
                         }
+                    },
+                    onIdrRequested = { reason ->
+                        notifyNativeIdrRequested(reason)
                     }
                 )
                 liveClient = client
@@ -345,7 +440,10 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                             videoRemoteH = res.height
                             targetStreamFps = fps.toFloat().coerceIn(30.0f, 240.0f)
                             currentSurface?.let { s ->
-                                if (s.isValid) applySurfaceFrameRateHint(s, targetStreamFps)
+                                if (s.isValid) {
+                                    applySurfaceFrameRateHint(s, targetStreamFps)
+                                    client.onSurfaceAvailable(s)
+                                }
                             }
                             updateVideoSurfaceBounds()
                             result.success(
@@ -360,13 +458,12 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                             if (liveClient === client) {
                                 liveClient = null
                             }
+                            streamActiveFlag = false
                             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             setImmersiveSystemBars(false)
                             videoRightInsetPx = 0
                             videoBottomInsetPx = 0
-                            if (::rootFrame.isInitialized) {
-                                rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
-                            }
+                            setVideoSurfaceVisible(false)
                             releaseWifiLowLatencyLock()
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             result.success(
@@ -383,15 +480,14 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
             "stop" -> {
                 val c = liveClient
                 liveClient = null
+                streamActiveFlag = false
                 pendingMicEnableAfterGrant = false
                 ioExecutor.execute { c?.stop() }
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 setImmersiveSystemBars(false)
                 videoRightInsetPx = 0
                 videoBottomInsetPx = 0
-                if (::rootFrame.isInitialized) {
-                    rootFrame.setBackgroundColor(0xFFF5F6FA.toInt())
-                }
+                setVideoSurfaceVisible(false)
                 releaseWifiLowLatencyLock()
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 updateVideoSurfaceBounds()
@@ -403,6 +499,19 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 val a = (call.argument<Number>("a"))?.toInt() ?: 0
                 val b = (call.argument<Number>("b"))?.toInt() ?: 0
                 liveClient?.sendInput(kind, a, b)
+                result.success(null)
+            }
+
+            "sendUnicodeText" -> {
+                val text = call.argument<String>("text") ?: ""
+                if (text.isNotEmpty()) {
+                    liveClient?.sendUnicodeText(text)
+                }
+                result.success(null)
+            }
+
+            "requestIdr" -> {
+                liveClient?.requestIdr("dart_request", force = true)
                 result.success(null)
             }
 
@@ -442,6 +551,9 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
             "setViewOnly" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: false
                 liveClient?.setViewOnly(enabled)
+                if (enabled) {
+                    hideNativeIme()
+                }
                 result.success(null)
             }
 
@@ -644,11 +756,14 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
                 boundRuntimePtr = runtimeAddr
                 boundSessionId = sessionId
                 targetStreamFps = fps.coerceIn(30.0f, 240.0f)
+                streamActiveFlag = true
+                setVideoSurfaceVisible(true)
 
                 val surface = currentSurface
                 if (surface != null && surface.isValid && boundRuntimePtr != 0L && boundSessionId != 0L) {
                     applySurfaceFrameRateHint(surface, targetStreamFps)
                     val status = safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
+                    notifyNativeIdrRequested("attach_surface")
                     result.success(status)
                 } else {
                     result.success(0)
@@ -656,9 +771,13 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
             }
 
             "detachNativeSurface" -> {
-                val status = detachCurrentSurface()
+                val status = detachCurrentSurface(clearBinding = true)
                 setPointerCaptureEnabled(false)
                 setGyroAimActive(false)
+                if (liveClient == null) {
+                    streamActiveFlag = false
+                    setVideoSurfaceVisible(false)
+                }
                 result.success(status)
             }
 
@@ -681,11 +800,33 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
 
             "setStreamActive" -> {
                 val active = call.argument<Boolean>("active") ?: false
+                streamActiveFlag = active
                 if (active) {
+                    setVideoSurfaceVisible(true)
                     acquireWifiLowLatencyLock()
                 } else {
+                    if (liveClient == null) {
+                        setVideoSurfaceVisible(false)
+                    }
                     releaseWifiLowLatencyLock()
                 }
+                result.success(null)
+            }
+
+            "showNativeIme" -> {
+                val directSend = call.argument<Boolean>("directSend") ?: false
+                val ok = showNativeIme(directSend)
+                result.success(ok)
+            }
+
+            "hideNativeIme" -> {
+                hideNativeIme()
+                result.success(null)
+            }
+
+            "requestSurfaceIdr" -> {
+                liveClient?.requestIdr("dart_surface_request", force = true)
+                notifyNativeIdrRequested("dart_surface_request")
                 result.success(null)
             }
 
@@ -717,34 +858,300 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         }
     }
 
+    // --- Native Chinese / CJK / Emoji IME Proxy ---
+
+    private fun showNativeIme(directSend: Boolean): Boolean {
+        val imeView = imeProxyEditText ?: return false
+        imeDirectSendToLiveClient = directSend
+        imeView.resetCleanBuffer()
+        imeView.visibility = View.VISIBLE
+        imeView.isFocusable = true
+        imeView.isFocusableInTouchMode = true
+        imeView.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return false
+        imeView.post {
+            if (imeView.visibility == View.VISIBLE) {
+                imeView.requestFocus()
+                imm.showSoftInput(imeView, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        return true
+    }
+
+    private fun hideNativeIme() {
+        val imeView = imeProxyEditText ?: return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(imeView.windowToken, 0)
+        imeView.clearFocus()
+        imeView.isFocusable = false
+        imeView.isFocusableInTouchMode = false
+        imeView.visibility = View.GONE
+        imeDirectSendToLiveClient = false
+    }
+
+    private fun emitImeCommitText(text: String) {
+        if (text.isEmpty()) return
+        val handledNatively = imeDirectSendToLiveClient && liveClient != null
+        if (handledNatively) {
+            liveClient?.sendUnicodeText(text)
+        }
+        mainHandler.post {
+            surfaceChannel?.invokeMethod(
+                "onImeCommitText",
+                mapOf(
+                    "text" to text,
+                    "handledNatively" to handledNatively
+                )
+            )
+        }
+    }
+
+    private fun emitImeSpecialKey(keyName: String, hidCode: Int, repeat: Int = 1) {
+        val count = repeat.coerceIn(1, 16)
+        val handledNatively = imeDirectSendToLiveClient && liveClient != null
+        if (handledNatively) {
+            for (i in 0 until count) {
+                liveClient?.sendInput(4, hidCode, 1)
+                liveClient?.sendInput(4, hidCode, 0)
+            }
+        }
+        mainHandler.post {
+            surfaceChannel?.invokeMethod(
+                "onImeSpecialKey",
+                mapOf(
+                    "key" to keyName,
+                    "hid" to hidCode,
+                    "repeat" to count,
+                    "handledNatively" to handledNatively
+                )
+            )
+        }
+    }
+
+    private inner class NativeImeProxyEditText(context: Context) : EditText(context) {
+        init {
+            setBackgroundColor(Color.TRANSPARENT)
+            setTextColor(Color.TRANSPARENT)
+            highlightColor = Color.TRANSPARENT
+            isCursorVisible = false
+            alpha = 0.0f
+            isFocusable = false
+            isFocusableInTouchMode = false
+            // Never set VISIBLE_PASSWORD or NO_SUGGESTIONS: Chinese Pinyin IMEs require normal text class.
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
+                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+                EditorInfo.IME_ACTION_NONE
+        }
+
+        fun resetCleanBuffer() {
+            val ed = text
+            if (ed != null && ed.isNotEmpty()) {
+                ed.clear()
+            }
+        }
+
+        override fun onCheckIsTextEditor(): Boolean = visibility == View.VISIBLE
+
+        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
+                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+                EditorInfo.IME_ACTION_NONE
+            val base = super.onCreateInputConnection(outAttrs) ?: return null
+            return ProxyInputConnection(base)
+        }
+
+        private inner class ProxyInputConnection(
+            target: InputConnection
+        ) : InputConnectionWrapper(target, true) {
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                // Keep composing text strictly local so Pinyin/Wubi/Cangjie candidate bars work
+                // natively without leaking raw Pinyin letters to the remote host.
+                return super.setComposingText(text, newCursorPosition)
+            }
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val committed = text?.toString() ?: ""
+                val ok = super.commitText(text, newCursorPosition)
+                if (committed.isNotEmpty()) {
+                    emitImeCommitText(committed)
+                }
+                trimBufferIfIdle()
+                return ok
+            }
+
+            override fun finishComposingText(): Boolean {
+                // Some Chinese IMEs (e.g. Huawei Celia / Sogou / Xiaomi) commit active composing
+                // text via finishComposingText() without invoking commitText(). Capture it before
+                // super clears the composing span.
+                val ed = editableText
+                var pendingComposing = ""
+                if (ed != null) {
+                    val start = BaseInputConnection.getComposingSpanStart(ed)
+                    val end = BaseInputConnection.getComposingSpanEnd(ed)
+                    if (start >= 0 && end > start && end <= ed.length) {
+                        pendingComposing = ed.subSequence(start, end).toString()
+                    }
+                }
+                val ok = super.finishComposingText()
+                if (pendingComposing.isNotEmpty()) {
+                    emitImeCommitText(pendingComposing)
+                }
+                trimBufferIfIdle()
+                return ok
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0) {
+                    emitImeSpecialKey("backspace", 0x2A, beforeLength)
+                }
+                if (afterLength > 0) {
+                    emitImeSpecialKey("delete", 0x4C, afterLength)
+                }
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0) {
+                    emitImeSpecialKey("backspace", 0x2A, beforeLength)
+                }
+                if (afterLength > 0) {
+                    emitImeSpecialKey("delete", 0x4C, afterLength)
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
+
+            override fun performEditorAction(editorAction: Int): Boolean {
+                if (editorAction != EditorInfo.IME_ACTION_NONE) {
+                    emitImeSpecialKey("enter", 0x28, 1)
+                    return true
+                }
+                return super.performEditorAction(editorAction)
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.action == KeyEvent.ACTION_MULTIPLE) {
+                    @Suppress("DEPRECATION")
+                    val chars = event.characters
+                    if (!chars.isNullOrEmpty()) {
+                        emitImeCommitText(chars)
+                        return true
+                    }
+                }
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_DEL -> {
+                            emitImeSpecialKey("backspace", 0x2A, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_FORWARD_DEL -> {
+                            emitImeSpecialKey("delete", 0x4C, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                            emitImeSpecialKey("enter", 0x28, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_TAB -> {
+                            emitImeSpecialKey("tab", 0x2B, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_ESCAPE -> {
+                            emitImeSpecialKey("escape", 0x29, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            emitImeSpecialKey("up", 0x52, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            emitImeSpecialKey("down", 0x51, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            emitImeSpecialKey("left", 0x50, 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            emitImeSpecialKey("right", 0x4F, 1)
+                            return true
+                        }
+                        else -> {
+                            val cp = event.unicodeChar
+                            if (cp != 0 && (cp and KeyCharacterMap.COMBINING_ACCENT) == 0 && !Character.isISOControl(cp)) {
+                                emitImeCommitText(String(Character.toChars(cp)))
+                                return true
+                            }
+                        }
+                    }
+                }
+                return super.sendKeyEvent(event)
+            }
+
+            private fun trimBufferIfIdle() {
+                val ed = editableText ?: return
+                val compStart = BaseInputConnection.getComposingSpanStart(ed)
+                if (compStart >= 0) return
+                if (ed.length > 64) {
+                    beginBatchEdit()
+                    ed.delete(0, ed.length - 16)
+                    endBatchEdit()
+                }
+            }
+        }
+    }
+
     // --- SurfaceHolder.Callback (zero-copy ANativeWindow lifecycle) ---
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val surface = holder.surface
         currentSurface = surface
-        if (surface.isValid) {
+        val frame = holder.surfaceFrame
+        currentSurfaceWidth = frame?.width() ?: videoSurfaceView.width
+        currentSurfaceHeight = frame?.height() ?: videoSurfaceView.height
+        val valid = surface.isValid
+        if (valid) {
             if (liveClient != null || boundSessionId != 0L) {
                 applySurfaceFrameRateHint(surface, targetStreamFps)
             }
             if (boundRuntimePtr != 0L && boundSessionId != 0L) {
                 safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
+                notifyNativeIdrRequested("surface_created")
             }
             liveClient?.onSurfaceAvailable(surface)
         }
+        notifySurfaceLifecycle("created", currentSurfaceWidth, currentSurfaceHeight, valid)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val surface = holder.surface
         currentSurface = surface
-        if (surface.isValid && (liveClient != null || boundSessionId != 0L)) {
+        currentSurfaceWidth = width
+        currentSurfaceHeight = height
+        val valid = surface.isValid
+        if (valid && (liveClient != null || boundSessionId != 0L)) {
             applySurfaceFrameRateHint(surface, targetStreamFps)
+            if (boundRuntimePtr != 0L && boundSessionId != 0L) {
+                safeNativeAttach(boundRuntimePtr, boundSessionId, surface, targetStreamFps)
+                notifyNativeIdrRequested("surface_changed")
+            }
+            liveClient?.onSurfaceChanged(surface)
         }
+        notifySurfaceLifecycle("changed", width, height, valid)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         liveClient?.onSurfaceDestroyed()
-        detachCurrentSurface()
+        // Detach native window while preserving boundRuntimePtr/boundSessionId so returning
+        // from background or rotation seamlessly re-attaches on the next surfaceCreated().
+        detachCurrentSurface(clearBinding = false)
         currentSurface = null
+        currentSurfaceWidth = 0
+        currentSurfaceHeight = 0
+        notifySurfaceLifecycle("destroyed", 0, 0, false)
     }
 
     private fun applySurfaceFrameRateHint(surface: Surface, fps: Float) {
@@ -779,11 +1186,13 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         }
     }
 
-    private fun detachCurrentSurface(): Int {
+    private fun detachCurrentSurface(clearBinding: Boolean): Int {
         val runtimePtr = boundRuntimePtr
         val sessionId = boundSessionId
-        boundRuntimePtr = 0L
-        boundSessionId = 0L
+        if (clearBinding) {
+            boundRuntimePtr = 0L
+            boundSessionId = 0L
+        }
         gamepadButtonMask = 0
         lastGamepadLt = 0
         lastGamepadRt = 0
@@ -1042,21 +1451,48 @@ class MainActivity : FlutterActivity(), SurfaceHolder.Callback, SensorEventListe
         // Sensor accuracy notifications do not require state mutation.
     }
 
+    override fun onResume() {
+        super.onResume()
+        val active = streamActiveFlag || liveClient != null || boundSessionId != 0L
+        if (active) {
+            setVideoSurfaceVisible(true)
+            setImmersiveSystemBars(true)
+            val surf = currentSurface
+            if (surf != null && surf.isValid) {
+                applySurfaceFrameRateHint(surf, targetStreamFps)
+                if (boundRuntimePtr != 0L && boundSessionId != 0L) {
+                    safeNativeAttach(boundRuntimePtr, boundSessionId, surf, targetStreamFps)
+                    notifyNativeIdrRequested("resume")
+                }
+            }
+            liveClient?.onActivityResumed(surf)
+            notifySurfaceLifecycle(
+                "resumed",
+                currentSurfaceWidth,
+                currentSurfaceHeight,
+                surf != null && surf.isValid
+            )
+        }
+    }
+
     override fun onPause() {
         super.onPause()
+        hideNativeIme()
         setPointerCaptureEnabled(false)
         setGyroAimActive(false)
         surfaceChannel?.invokeMethod("onFocusLostReleaseKeys", null)
     }
 
     override fun onDestroy() {
+        hideNativeIme()
         val c = liveClient
         liveClient = null
+        streamActiveFlag = false
         c?.stop()
         ioExecutor.shutdownNow()
         setGyroAimActive(false)
         releaseWifiLowLatencyLock()
-        detachCurrentSurface()
+        detachCurrentSurface(clearBinding = true)
         super.onDestroy()
     }
 }
