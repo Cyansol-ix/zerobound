@@ -462,7 +462,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     // Exact macOS CGKeyCode -> USB HID Usage Page 0x07 table so ALL physical keys (A-Z, 0-9,
     // modifiers, Ctrl/Alt/Cmd combos, F1-F15, arrows, navigation, Numpad, punctuation) reach
     // the remote host with ZERO local macOS Chinese IME interception or Flutter Focus loss!
-    fileprivate static func macKeyCodeToHid(_ keyCode: UInt16) -> UInt16 {
+    fileprivate nonisolated static func macKeyCodeToHid(_ keyCode: UInt16) -> UInt16 {
         switch keyCode {
         case 0x00: return 0x04 // A
         case 0x0B: return 0x05 // B
@@ -688,54 +688,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                 place: .headInsertEventTap,
                 options: .defaultTap,
                 eventsOfInterest: mask,
-                callback: { _, type, event, refcon in
-                    guard let refcon = refcon else {
-                        return Unmanaged.passUnretained(event)
-                    }
-                    let win = Unmanaged<MainFlutterWindow>.fromOpaque(refcon).takeUnretainedValue()
-                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                        if let t = win.kbdEventTap {
-                            CGEvent.tapEnable(tap: t, enable: true)
-                        }
-                        return Unmanaged.passUnretained(event)
-                    }
-                    guard win.shouldInterceptKeyboardNow() else {
-                        return Unmanaged.passUnretained(event)
-                    }
-                    let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode) & 0xFFFF)
-                    let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-                    let flags = event.flags.rawValue
-                    let consumed: Bool
-                    switch type {
-                    case .keyDown:
-                        consumed = win.handleKeyboardEventCore(
-                            isFlagsChanged: false,
-                            keyCode: keyCode,
-                            pressed: true,
-                            isRepeat: isRepeat,
-                            modifierFlags: flags
-                        )
-                    case .keyUp:
-                        consumed = win.handleKeyboardEventCore(
-                            isFlagsChanged: false,
-                            keyCode: keyCode,
-                            pressed: false,
-                            isRepeat: false,
-                            modifierFlags: flags
-                        )
-                    case .flagsChanged:
-                        consumed = win.handleKeyboardEventCore(
-                            isFlagsChanged: true,
-                            keyCode: keyCode,
-                            pressed: false,
-                            isRepeat: false,
-                            modifierFlags: flags
-                        )
-                    default:
-                        consumed = false
-                    }
-                    return consumed ? nil : Unmanaged.passUnretained(event)
-                },
+                callback: zbViewerKeyTapCallback,
                 userInfo: userInfo
             ) {
                 let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
@@ -1519,6 +1472,51 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         return true
     }
 
+    fileprivate func handleViewerTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let t = kbdEventTap {
+                CGEvent.tapEnable(tap: t, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        guard shouldInterceptKeyboardNow() else {
+            return Unmanaged.passUnretained(event)
+        }
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode) & 0xFFFF)
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let flags = event.flags.rawValue
+        let consumed: Bool
+        switch type {
+        case .keyDown:
+            consumed = handleKeyboardEventCore(
+                isFlagsChanged: false,
+                keyCode: keyCode,
+                pressed: true,
+                isRepeat: isRepeat,
+                modifierFlags: flags
+            )
+        case .keyUp:
+            consumed = handleKeyboardEventCore(
+                isFlagsChanged: false,
+                keyCode: keyCode,
+                pressed: false,
+                isRepeat: false,
+                modifierFlags: flags
+            )
+        case .flagsChanged:
+            consumed = handleKeyboardEventCore(
+                isFlagsChanged: true,
+                keyCode: keyCode,
+                pressed: false,
+                isRepeat: false,
+                modifierFlags: flags
+            )
+        default:
+            consumed = false
+        }
+        return consumed ? nil : Unmanaged.passUnretained(event)
+    }
+
     func windowWillClose(_ notification: Notification) {
         scheduleSaveWindowState(immediate: true)
         releaseNativePressedKeys()
@@ -1526,9 +1524,22 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         liveClient?.stop()
         liveClient = nil
     }
+}
 
-    deinit {
-        teardownViewerKeyboardInterceptors()
+/// Top-level `@convention(c)` CGEventTap callback (bound to `CFRunLoopGetMain()`), avoiding
+/// Swift 6 `@MainActor` closure conversion errors inside `MainFlutterWindow`.
+private func zbViewerKeyTapCallback(
+    _ proxy: CGEventTapProxy,
+    _ type: CGEventType,
+    _ event: CGEvent,
+    _ refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let refcon = refcon else {
+        return Unmanaged.passUnretained(event)
+    }
+    return MainActor.assumeIsolated {
+        let win = Unmanaged<MainFlutterWindow>.fromOpaque(refcon).takeUnretainedValue()
+        return win.handleViewerTapEvent(type: type, event: event)
     }
 }
 
@@ -1546,11 +1557,21 @@ private final class ZBVideoHostView: NSView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         var tb: CMTimebase?
-        if CMTimebaseCreateWithSourceClock(
-            allocator: kCFAllocatorDefault,
-            sourceClock: CMClockGetHostTimeClock(),
-            timebaseOut: &tb
-        ) == noErr, let timebase = tb {
+        let tbStatus: OSStatus
+        if #available(macOS 12.0, *) {
+            tbStatus = CMTimebaseCreateWithSourceClock(
+                allocator: kCFAllocatorDefault,
+                sourceClock: CMClockGetHostTimeClock(),
+                timebaseOut: &tb
+            )
+        } else {
+            tbStatus = CMTimebaseCreateWithMasterClock(
+                allocator: kCFAllocatorDefault,
+                masterClock: CMClockGetHostTimeClock(),
+                timebaseOut: &tb
+            )
+        }
+        if tbStatus == noErr, let timebase = tb {
             CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
             CMTimebaseSetRate(timebase, rate: 1.0)
             displayLayer.controlTimebase = timebase
@@ -2745,7 +2766,12 @@ private final class ZBMacLiveClient {
                 while !self.isStopped() {
                     let chunk: Data?
                     do {
-                        chunk = try fh.read(upToCount: chunkSize)
+                        if #available(macOS 10.15.4, *) {
+                            chunk = try fh.read(upToCount: chunkSize)
+                        } else {
+                            let d = fh.readData(ofLength: chunkSize)
+                            chunk = d.isEmpty ? nil : d
+                        }
                     } catch {
                         writeFailed = true
                         break
@@ -3130,7 +3156,11 @@ private final class ZBMacLiveClient {
             }
             do {
                 if !chunk.isEmpty {
-                    try cur.handle?.write(contentsOf: chunk)
+                    if #available(macOS 10.15.4, *) {
+                        try cur.handle?.write(contentsOf: chunk)
+                    } else {
+                        cur.handle?.write(chunk)
+                    }
                 }
                 cur.received = nextTotal
                 let now = CFAbsoluteTimeGetCurrent()

@@ -4245,16 +4245,28 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
 /// - Mode 2 (`Screensaver`): preserves brightness + renders preset theme or custom NSImage curtain.
 /// - Guarantees `<= 500ms` physical restoration on 5s heartbeat timeout, screen lock, `Ctrl+Opt+P`,
 ///   `Cmd+Opt+Ctrl+Esc`, or session disconnect.
+private final class ZBPrivacyTapCallbackBox {
+    weak var manager: MacLivePrivacyManager?
+    init(_ manager: MacLivePrivacyManager) {
+        self.manager = manager
+    }
+}
+
+private func zbPrivacyTapCallback(
+    _ proxy: CGEventTapProxy,
+    _ type: CGEventType,
+    _ event: CGEvent,
+    _ userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
+    let cbBox = Unmanaged<ZBPrivacyTapCallbackBox>.fromOpaque(userInfo).takeUnretainedValue()
+    guard let mgr = cbBox.manager else { return Unmanaged.passUnretained(event) }
+    return mgr.handleTapEvent(type: type, event: event)
+}
+
 private final class MacLivePrivacyManager {
     private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias SetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
-
-    private final class TapCallbackBox {
-        weak var manager: MacLivePrivacyManager?
-        init(_ manager: MacLivePrivacyManager) {
-            self.manager = manager
-        }
-    }
 
     private let stateLock = NSLock()
     private let watchdogQueue = DispatchQueue(label: "com.zerobound.mac.privacy.watchdog", qos: .userInteractive)
@@ -4638,7 +4650,7 @@ private final class MacLivePrivacyManager {
     }
 
     private func runEventTapLoop(exitSem: DispatchSemaphore) {
-        let box = TapCallbackBox(self)
+        let box = ZBPrivacyTapCallbackBox(self)
         let retainedBox = Unmanaged.passRetained(box)
         var createdTap: CFMachPort? = nil
         var createdSource: CFRunLoopSource? = nil
@@ -4681,12 +4693,7 @@ private final class MacLivePrivacyManager {
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
-            callback: { _, type, event, userInfo in
-                guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
-                let cbBox = Unmanaged<TapCallbackBox>.fromOpaque(userInfo).takeUnretainedValue()
-                guard let mgr = cbBox.manager else { return Unmanaged.passUnretained(event) }
-                return mgr.handleTapEvent(type: type, event: event)
-            },
+            callback: zbPrivacyTapCallback,
             userInfo: refcon
         ) else {
             return
@@ -4715,7 +4722,7 @@ private final class MacLivePrivacyManager {
         }
     }
 
-    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    fileprivate func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             stateLock.lock()
             let tap = eventTap

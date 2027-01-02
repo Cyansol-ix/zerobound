@@ -91,6 +91,14 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :com.apple.security.app-sandbox false" "${WORK_DIR}/macos/Runner/Release.entitlements" || true
           /usr/libexec/PlistBuddy -c "Set :com.apple.security.app-sandbox false" "${WORK_DIR}/macos/Runner/DebugProfile.entitlements" || true
 
+          # Align Flutter generated macOS deployment target to 12.0 (ZeroBound targets macOS 13.0+)
+          if [ -f "${WORK_DIR}/macos/Runner.xcodeproj/project.pbxproj" ]; then
+            sed -i '' 's/MACOSX_DEPLOYMENT_TARGET = 10\.[0-9][0-9]*;/MACOSX_DEPLOYMENT_TARGET = 12.0;/g; s/MACOSX_DEPLOYMENT_TARGET = 11\.[0-9][0-9]*;/MACOSX_DEPLOYMENT_TARGET = 12.0;/g' "${WORK_DIR}/macos/Runner.xcodeproj/project.pbxproj"
+          fi
+          if [ -f "${WORK_DIR}/macos/Podfile" ]; then
+            sed -i '' "s/platform :osx, '10\.[0-9][0-9]*'/platform :osx, '12.0'/g; s/platform :osx, '11\.[0-9][0-9]*'/platform :osx, '12.0'/g" "${WORK_DIR}/macos/Podfile"
+          fi
+
           pushd "${WORK_DIR}"
           flutter config --enable-macos-desktop
           flutter pub get
@@ -173,6 +181,9 @@ jobs:
           else
             echo "MACOS_CERT_P12 secret not set; falling back to ad-hoc signing (-)."
           fi
+
+          # Strip macOS 15 provenance/quarantine xattrs before strict codesign verification
+          xattr -cr dist/macos/stage/ZeroBound.app || true
 
           # Sign embedded universal binaries before outer .app bundle
           # shellcheck disable=SC2086

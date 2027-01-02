@@ -62,6 +62,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -3821,6 +3822,9 @@ namespace {
 
 static constexpr DWORD kZbAudClntAutoConvertPcm = 0x80000000u;
 static constexpr DWORD kZbAudClntSrcDefaultQuality = 0x08000000u;
+static constexpr GUID kZbSubformatIeeeFloat = {
+    0x00000003u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}
+};
 static constexpr PROPERTYKEY kZbPkeyDeviceFriendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
     14
@@ -4169,7 +4173,7 @@ struct ZbWasapiPcmPlayer {
             if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
             if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
                 const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
-                return IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0;
+                return IsEqualGUID(ext->SubFormat, kZbSubformatIeeeFloat) != 0;
             }
             return false;
         };
@@ -4678,7 +4682,7 @@ struct ZbWasapiMicCapture {
                     cap_float32 = (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
                     if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix_fmt->cbSize >= 22) {
                         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt);
-                        cap_float32 = IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0;
+                        cap_float32 = IsEqualGUID(ext->SubFormat, kZbSubformatIeeeFloat) != 0;
                     }
                     hr_init = client->Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
@@ -8921,26 +8925,38 @@ private:
         auto fn_gb = reinterpret_cast<PfnGetB>(GetProcAddress(dxva2_mod_, "GetMonitorBrightness"));
         auto fn_sb = reinterpret_cast<PfnSetB>(GetProcAddress(dxva2_mod_, "SetMonitorBrightness"));
         if (!fn_cnt || !fn_get || !fn_des || !fn_gb || !fn_sb) return;
-        struct Ctx {
+        struct DimCtx {
             ZbWinLivePrivacyController* self;
             PfnCnt fn_cnt; PfnGet fn_get; PfnDes fn_des; PfnGetB fn_gb; PfnSetB fn_sb;
         } ctx{this, fn_cnt, fn_get, fn_des, fn_gb, fn_sb};
-        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<Ctx*>(lp);
-            DWORD n = 0;
-            if (!c->fn_cnt(hm, &n) || n == 0) return TRUE;
-            std::vector<PhysMon> pm(n);
-            if (!c->fn_get(hm, n, pm.data())) return TRUE;
-            for (DWORD i = 0; i < n; ++i) {
-                DWORD mn = 0, cur = 0, mx = 0;
-                if (c->fn_gb(pm[i].h, &mn, &cur, &mx) && c->fn_sb(pm[i].h, mn)) {
-                    c->self->dimmed_.push_back({pm[i].h, cur});
-                } else {
-                    c->fn_des(1, &pm[i]);
-                }
+        EnumDisplayMonitors(nullptr, nullptr, &ZbWinLivePrivacyController::EnumMonDim, reinterpret_cast<LPARAM>(&ctx));
+    }
+
+    static BOOL CALLBACK EnumMonDim(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
+        struct PhysMon { HANDLE h; wchar_t desc[128]; };
+        using PfnCnt = BOOL(WINAPI*)(HMONITOR, LPDWORD);
+        using PfnGet = BOOL(WINAPI*)(HMONITOR, DWORD, PhysMon*);
+        using PfnDes = BOOL(WINAPI*)(DWORD, PhysMon*);
+        using PfnGetB = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+        using PfnSetB = BOOL(WINAPI*)(HANDLE, DWORD);
+        struct DimCtx {
+            ZbWinLivePrivacyController* self;
+            PfnCnt fn_cnt; PfnGet fn_get; PfnDes fn_des; PfnGetB fn_gb; PfnSetB fn_sb;
+        };
+        auto* c = reinterpret_cast<DimCtx*>(lp);
+        DWORD n = 0;
+        if (!c->fn_cnt(hm, &n) || n == 0) return TRUE;
+        std::vector<PhysMon> pm(n);
+        if (!c->fn_get(hm, n, pm.data())) return TRUE;
+        for (DWORD i = 0; i < n; ++i) {
+            DWORD mn = 0, cur = 0, mx = 0;
+            if (c->fn_gb(pm[i].h, &mn, &cur, &mx) && c->fn_sb(pm[i].h, mn)) {
+                c->self->dimmed_.push_back({pm[i].h, cur});
+            } else {
+                c->fn_des(1, &pm[i]);
             }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
+        }
+        return TRUE;
     }
 
     void RestorePhysicalMonitors() {
