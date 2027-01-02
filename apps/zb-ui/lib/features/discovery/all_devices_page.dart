@@ -3,7 +3,9 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
+import '../../core/device_platform.dart';
 import '../../core/session_controller.dart';
+import '../mobile/mobile_shell_page.dart';
 
 /// Dedicated "全部设备" (All Devices Hub) page displaying a compact local readiness strip
 /// and a clean visual card grid of discovered LAN hosts, completely distinct from the
@@ -43,7 +45,12 @@ class AllDevicesPage extends StatelessWidget {
       builder: (BuildContext context, _) {
         final ctrl = controller;
         final hosts = ctrl.discoveredHosts;
-        final onlineCount = hosts.where((DiscoveredHost h) => h.isOnline).length;
+        final onlineLanCount =
+            hosts.where((DiscoveredHost h) => h.isOnline && !h.isCloudPeer).length;
+        final onlineWanCount =
+            hosts.where((DiscoveredHost h) => h.isOnline && h.isCloudPeer).length;
+        final offlineCount = hosts.where((DiscoveredHost h) => !h.isOnline).length;
+        final onlineCount = onlineLanCount + onlineWanCount;
         final connecting = ctrl.lifecycle == SessionLifecycleState.connecting;
         final ready = ctrl.daemonConnected;
 
@@ -67,40 +74,49 @@ class AllDevicesPage extends StatelessWidget {
                       color: Color(0xFF0F172A),
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: onlineCount > 0
-                          ? const Color(0xFFECFDF5)
-                          : const Color(0xFFF1F5F9),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Container(
-                          width: 6.5,
-                          height: 6.5,
-                          decoration: BoxDecoration(
-                            color: onlineCount > 0
-                                ? const Color(0xFF16A34A)
-                                : const Color(0xFF94A3B8),
-                            shape: BoxShape.circle,
-                          ),
+                  const SizedBox(width: 12),
+                  Tooltip(
+                    message:
+                        '绿点 LAN 局域网直连：$onlineLanCount 台 · 蓝点公网 P2P：$onlineWanCount 台 · 灰点离线：$offlineCount 台',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
+                      decoration: BoxDecoration(
+                        color: onlineCount > 0
+                            ? const Color(0xFFECFDF5)
+                            : const Color(0xFFF1F5F9),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: onlineCount > 0
+                              ? const Color(0xFFA7F3D0)
+                              : const Color(0xFFE2E8F0),
                         ),
-                        const SizedBox(width: 5),
-                        Text(
-                          '在线 $onlineCount 台',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: onlineCount > 0
-                                ? const Color(0xFF15803D)
-                                : const Color(0xFF64748B),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Container(
+                            width: 6.5,
+                            height: 6.5,
+                            decoration: BoxDecoration(
+                              color: onlineCount > 0
+                                  ? const Color(0xFF16A34A)
+                                  : const Color(0xFF94A3B8),
+                              shape: BoxShape.circle,
+                            ),
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 6),
+                          Text(
+                            '在线 $onlineCount 台',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: onlineCount > 0
+                                  ? const Color(0xFF15803D)
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   Expanded(
@@ -328,6 +344,7 @@ class AllDevicesPage extends StatelessWidget {
                                 SizedBox(
                                   width: cardWidth,
                                   child: _DeviceGridCard(
+                                    controller: ctrl,
                                     host: host,
                                     connecting: connecting,
                                     onConnect: () => unawaited(onConnectHost(host)),
@@ -422,6 +439,7 @@ class AllDevicesPage extends StatelessWidget {
 
 class _DeviceGridCard extends StatelessWidget {
   const _DeviceGridCard({
+    required this.controller,
     required this.host,
     required this.connecting,
     required this.onConnect,
@@ -429,6 +447,7 @@ class _DeviceGridCard extends StatelessWidget {
     required this.onInspect,
   });
 
+  final SessionController controller;
   final DiscoveredHost host;
   final bool connecting;
   final VoidCallback onConnect;
@@ -437,10 +456,16 @@ class _DeviceGridCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isMac = host.osTag.toLowerCase().contains('mac');
-    final gradientColors = isMac
-        ? const <Color>[Color(0xFF475569), Color(0xFF334155), Color(0xFF1E293B)]
-        : const <Color>[Color(0xFF60A5FA), Color(0xFF2563EB), Color(0xFF1D4ED8)];
+    final platformInfo = devicePlatformInfoFor(host.osTag, deviceName: host.displayName);
+    final guide = hostConnectionGuideFor(
+      isOnline: host.isOnline,
+      isCloudPeer: host.isCloudPeer,
+    );
+    final isMobileClientOnly = isNonControllableMobileHost(host, controller);
+    final note = controller.deviceNoteForHost(host);
+    final title = note ?? host.displayName;
+    final rttMs = controller.effectiveRttMsForHost(host);
+    final rttLabel = formatHostLatencyLabel(isOnline: host.isOnline, rttHintMs: rttMs);
 
     return Container(
       decoration: BoxDecoration(
@@ -455,9 +480,9 @@ class _DeviceGridCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          // Visual Desktop Preview Header (click to immediately enter desktop)
+          // Visual Desktop/Device Preview Header
           InkWell(
-            onTap: connecting ? null : onConnect,
+            onTap: (connecting || !host.isOnline || isMobileClientOnly) ? onInspect : onConnect,
             child: Container(
               height: 118,
               width: double.infinity,
@@ -465,7 +490,7 @@ class _DeviceGridCard extends StatelessWidget {
                 gradient: LinearGradient(
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
-                  colors: gradientColors,
+                  colors: platformInfo.heroGradient,
                 ),
               ),
               child: Stack(
@@ -477,7 +502,7 @@ class _DeviceGridCard extends StatelessWidget {
                           center: const Alignment(0.65, -0.45),
                           radius: 0.9,
                           colors: <Color>[
-                            Colors.white.withAlpha(42),
+                            Colors.white.withValues(alpha: 0.16),
                             Colors.transparent,
                           ],
                         ),
@@ -488,87 +513,122 @@ class _DeviceGridCard extends StatelessWidget {
                   Positioned(
                     top: 10,
                     left: 12,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withAlpha(55),
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            isMac ? Icons.laptop_mac_rounded : Icons.window_rounded,
-                            size: 12.5,
-                            color: Colors.white,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            host.osTag,
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
+                    child: Tooltip(
+                      message: '设备系统平台：${platformInfo.label}',
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.24),
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              platformInfo.badgeIcon,
+                              size: 12.5,
                               color: Colors.white,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 5),
+                            Text(
+                              platformInfo.label,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                  // Top-right online / cross-network P2P badge
+                  // Top-right online / cross-network P2P badge with Tooltip guidance
                   Positioned(
                     top: 10,
                     right: 12,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withAlpha(65),
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.circle,
-                            size: 6.5,
-                            color: !host.isOnline
-                                ? const Color(0xFF94A3B8)
-                                : (host.isCloudPeer
-                                    ? const Color(0xFF38BDF8)
-                                    : const Color(0xFF4ADE80)),
-                          ),
-                          const SizedBox(width: 4.5),
-                          Text(
-                            !host.isOnline
-                                ? '离线'
-                                : (host.isCloudPeer ? '跨网 P2P' : 'LAN 在线'),
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white,
+                    child: Tooltip(
+                      message: guide.tooltip,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.28),
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.circle,
+                              size: 6.5,
+                              color: guide.darkSurfaceDotColor,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 4.5),
+                            Text(
+                              guide.shortLabel,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                  // Center sleek monitor emblem
+                  // Center sleek device emblem
                   Center(
                     child: Container(
                       width: 48,
                       height: 48,
                       decoration: BoxDecoration(
-                        color: Colors.white.withAlpha(32),
+                        color: Colors.white.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: Colors.white.withAlpha(55)),
+                        border: Border.all(color: Colors.white.withValues(alpha: 0.24)),
                       ),
                       child: Icon(
-                        isMac ? Icons.laptop_mac_rounded : Icons.desktop_windows_rounded,
+                        platformInfo.previewIcon,
                         size: 25,
                         color: Colors.white,
                       ),
                     ),
                   ),
+                  // Bottom-right live latency indicator
+                  if (host.isOnline)
+                    Positioned(
+                      bottom: 8,
+                      right: 12,
+                      child: Tooltip(
+                        message: '参考延迟：$rttLabel（${hostLatencyQualityLabel(isOnline: host.isOnline, rttHintMs: rttMs)}）',
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.26),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              const Icon(
+                                Icons.speed_rounded,
+                                size: 11,
+                                color: Colors.white,
+                              ),
+                              const SizedBox(width: 3.5),
+                              Text(
+                                rttLabel,
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -580,15 +640,35 @@ class _DeviceGridCard extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(
-                  host.displayName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF0F172A),
-                  ),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                    if (note != null) ...<Widget>[
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          host.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFF94A3B8),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
                 const SizedBox(height: 3),
                 Text(
@@ -600,62 +680,116 @@ class _DeviceGridCard extends StatelessWidget {
                   style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                 ),
                 const SizedBox(height: 13),
-                Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFF1677FF),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          shape: RoundedRectangleBorder(
+                if (isMobileClientOnly)
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF1F5F9),
                             borderRadius: BorderRadius.circular(9),
                           ),
-                        ),
-                        onPressed: (connecting || !host.isOnline) ? null : onConnect,
-                        icon: Icon(
-                          host.isOnline ? Icons.play_arrow_rounded : Icons.cloud_off_rounded,
-                          size: 17,
-                        ),
-                        label: Text(
-                          host.isOnline ? '进入桌面' : '设备离线',
-                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.smartphone_rounded,
+                                size: 14,
+                                color: Color(0xFF64748B),
+                              ),
+                              SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  '移动控制端（仅控电脑）',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: Color(0xFF475569),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Tooltip(
-                      message: '纯观看模式（仅看画面不操控）',
-                      child: OutlinedButton.icon(
+                      const SizedBox(width: 6),
+                      OutlinedButton(
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFF0F766E),
-                          side: const BorderSide(color: Color(0xFF99F6E4)),
-                          backgroundColor: const Color(0xFFF0FDFA),
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                          foregroundColor: const Color(0xFF475569),
+                          side: const BorderSide(color: Color(0xFFE2E8F0)),
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(9),
                           ),
                         ),
-                        onPressed: (connecting || !host.isOnline) ? null : onWatchOnly,
-                        icon: const Icon(Icons.visibility_outlined, size: 15),
-                        label: const Text('观看', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                        onPressed: onInspect,
+                        child: const Text('详情', style: TextStyle(fontSize: 12.5)),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF475569),
-                        side: const BorderSide(color: Color(0xFFE2E8F0)),
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(9),
+                    ],
+                  )
+                else
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFF1677FF),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(9),
+                            ),
+                          ),
+                          onPressed: (connecting || !host.isOnline) ? null : onConnect,
+                          icon: Icon(
+                            host.isOnline ? Icons.play_arrow_rounded : Icons.cloud_off_rounded,
+                            size: 17,
+                          ),
+                          label: Text(
+                            host.isOnline ? '进入桌面' : '设备离线',
+                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
                         ),
                       ),
-                      onPressed: onInspect,
-                      child: const Text('详情', style: TextStyle(fontSize: 12.5)),
-                    ),
-                  ],
-                ),
+                      const SizedBox(width: 6),
+                      Tooltip(
+                        message: '纯观看模式（仅看画面不操控）',
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF0F766E),
+                            side: const BorderSide(color: Color(0xFF99F6E4)),
+                            backgroundColor: const Color(0xFFF0FDFA),
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(9),
+                            ),
+                          ),
+                          onPressed: (connecting || !host.isOnline) ? null : onWatchOnly,
+                          icon: const Icon(Icons.visibility_outlined, size: 15),
+                          label: const Text(
+                            '观看',
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF475569),
+                          side: const BorderSide(color: Color(0xFFE2E8F0)),
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                        ),
+                        onPressed: onInspect,
+                        child: const Text('详情', style: TextStyle(fontSize: 12.5)),
+                      ),
+                    ],
+                  ),
               ],
             ),
           ),

@@ -47,7 +47,9 @@ class RecentConnectionEntry {
     return RecentConnectionEntry(
       targetKey: key,
       displayName: name,
-      osTag: (raw['osTag'] as String?) ?? 'Desktop',
+      osTag: ((raw['osTag'] as String?)?.trim().isNotEmpty ?? false)
+          ? (raw['osTag'] as String).trim()
+          : 'Unknown',
       address: (raw['address'] as String?) ?? '',
       port: (raw['port'] as num?)?.toInt() ?? 47990,
       deviceCode9: (raw['deviceCode9'] as num?)?.toInt() ?? 0,
@@ -128,6 +130,60 @@ class ViewerPrefs {
         flush: true,
       );
       tmp.renameSync(file.path);
+    } on Object {
+      // Non-fatal in read-only sandboxes.
+    }
+  }
+
+  static Map<String, String> loadDeviceNotesSync() {
+    try {
+      final base = resolveAppDataDir();
+      if (base == null) return <String, String>{};
+      final file = File(p.join(base, 'device_notes.json'));
+      if (!file.existsSync()) return <String, String>{};
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! Map<Object?, Object?>) return <String, String>{};
+      final result = <String, String>{};
+      decoded.forEach((Object? key, Object? value) {
+        final k = key?.toString().trim() ?? '';
+        final v = value is String ? value.trim() : '';
+        if (k.isNotEmpty && v.isNotEmpty) {
+          result[k] = v;
+        }
+      });
+      return result;
+    } on Object {
+      return <String, String>{};
+    }
+  }
+
+  static void saveDeviceNotesSync(Map<String, String> notes) {
+    try {
+      final base = resolveAppDataDir();
+      if (base == null) return;
+      final dir = Directory(base);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      final file = File(p.join(base, 'device_notes.json'));
+      final tmp = File('${file.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}');
+      final sanitized = <String, String>{};
+      notes.forEach((String k, String v) {
+        final ck = k.trim();
+        final cv = v.trim();
+        if (ck.isNotEmpty && cv.isNotEmpty) {
+          sanitized[ck] = cv;
+        }
+      });
+      try {
+        tmp.writeAsStringSync(jsonEncode(sanitized), flush: true);
+        tmp.renameSync(file.path);
+      } on Object {
+        try {
+          if (tmp.existsSync()) tmp.deleteSync();
+        } on Object {
+          // Best-effort cleanup of temp file.
+        }
+        rethrow;
+      }
     } on Object {
       // Non-fatal in read-only sandboxes.
     }

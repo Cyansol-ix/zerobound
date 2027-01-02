@@ -152,18 +152,46 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
-                    decoration: BoxDecoration(
+                  Tooltip(
+                    message: '本机局域网直连地址（点击复制到剪贴板）',
+                    child: Material(
                       color: const Color(0xFFF1F5F9),
                       borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Text(
-                      '本机 IP: ${ctrl.localLanIp}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: Color(0xFF475569),
-                        fontWeight: FontWeight.w500,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: () {
+                          unawaited(
+                            Clipboard.setData(ClipboardData(text: '${ctrl.localLanIp}:47990')),
+                          );
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('已复制本机直连地址 ${ctrl.localLanIp}:47990'),
+                              duration: const Duration(seconds: 2),
+                            ),
+                          );
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              const Icon(
+                                Icons.lan_outlined,
+                                size: 13,
+                                color: Color(0xFF475569),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                '本机 IP: ${ctrl.localLanIp}',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Color(0xFF475569),
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),

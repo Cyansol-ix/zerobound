@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/app_updater.dart';
 import '../../core/app_version.dart';
+import '../../core/device_platform.dart';
 import '../../core/session_controller.dart';
 import '../../core/update_widgets.dart';
 import '../../core/viewer_prefs.dart';
@@ -13,15 +14,8 @@ import 'liquid_glass_nav_bar.dart';
 
 /// Returns true when [osTag] identifies a mobile OS endpoint that acts solely
 /// as a controller client and cannot be remotely controlled as a desktop host.
-bool isNonControllableMobileOsTag(String osTag) {
-  final lower = osTag.trim().toLowerCase();
-  return lower.contains('android') ||
-      lower.contains('ios') ||
-      lower.contains('iphone') ||
-      lower.contains('ipad') ||
-      lower.contains('mobile') ||
-      lower.contains('phone') ||
-      lower.contains('harmony');
+bool isNonControllableMobileOsTag(String osTag, {String? deviceName}) {
+  return devicePlatformInfoFor(osTag, deviceName: deviceName).isNonControllableMobile;
 }
 
 /// Returns true when [host] is a non-controllable mobile endpoint (either by OS
@@ -30,7 +24,7 @@ bool isNonControllableMobileHost(
   DiscoveredHost host,
   SessionController controller,
 ) {
-  if (isNonControllableMobileOsTag(host.osTag)) {
+  if (isNonControllableMobileOsTag(host.osTag, deviceName: host.displayName)) {
     return true;
   }
   if (Platform.isAndroid || Platform.isIOS) {
@@ -182,7 +176,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
                 const SizedBox(height: 16),
                 Row(
                   children: <Widget>[
-                    _buildDeviceAvatar(host.osTag, host.isOnline),
+                    _buildDeviceAvatar(host.osTag, host.isOnline, deviceName: host.displayName),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
@@ -618,7 +612,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
         decoration: _whiteCardDecoration(),
         child: Row(
           children: <Widget>[
-            _buildDeviceAvatar(host.osTag, true),
+            _buildDeviceAvatar(host.osTag, true, deviceName: host.displayName),
             const SizedBox(width: 13),
             Expanded(
               child: Column(
@@ -638,7 +632,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
                   Row(
                     children: <Widget>[
                       Icon(
-                        _smallOsIcon(host.osTag),
+                        _smallOsIcon(host.osTag, deviceName: host.displayName),
                         size: 13,
                         color: const Color(0xFF94A3B8),
                       ),
@@ -690,7 +684,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
         decoration: _whiteCardDecoration(),
         child: Row(
           children: <Widget>[
-            _buildDeviceAvatar(host.osTag, false),
+            _buildDeviceAvatar(host.osTag, false, deviceName: host.displayName),
             const SizedBox(width: 13),
             Expanded(
               child: Column(
@@ -710,7 +704,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
                   Row(
                     children: <Widget>[
                       Icon(
-                        _smallOsIcon(host.osTag),
+                        _smallOsIcon(host.osTag, deviceName: host.displayName),
                         size: 13,
                         color: const Color(0xFF94A3B8),
                       ),
@@ -1388,20 +1382,12 @@ class _MobileShellPageState extends State<MobileShellPage> {
     );
   }
 
-  Widget _buildDeviceAvatar(String osTag, bool online) {
+  Widget _buildDeviceAvatar(String osTag, bool online, {String? deviceName}) {
     final lower = osTag.toLowerCase();
-    final IconData iconData;
-    if (lower.contains('mac')) {
-      iconData = Icons.laptop_mac_rounded;
-    } else if (lower.contains('ipad') || lower.contains('tablet')) {
-      iconData = Icons.tablet_android_rounded;
-    } else if (isNonControllableMobileOsTag(osTag)) {
-      iconData = Icons.smartphone_rounded;
-    } else if (lower.contains('linux')) {
-      iconData = Icons.computer_rounded;
-    } else {
-      iconData = Icons.desktop_windows_rounded;
-    }
+    final platformInfo = devicePlatformInfoFor(osTag, deviceName: deviceName);
+    final IconData iconData = (lower.contains('ipad') || lower.contains('tablet'))
+        ? Icons.tablet_android_rounded
+        : platformInfo.previewIcon;
     return Stack(
       clipBehavior: Clip.none,
       children: <Widget>[
@@ -1435,19 +1421,7 @@ class _MobileShellPageState extends State<MobileShellPage> {
     );
   }
 
-  IconData _smallOsIcon(String osTag) {
-    final lower = osTag.toLowerCase();
-    if (lower.contains('mac') ||
-        lower.contains('ios') ||
-        lower.contains('iphone') ||
-        lower.contains('ipad')) {
-      return Icons.apple_rounded;
-    }
-    if (lower.contains('android')) return Icons.android_rounded;
-    if (lower.contains('phone') || lower.contains('mobile')) {
-      return Icons.smartphone_rounded;
-    }
-    if (lower.contains('linux')) return Icons.terminal_rounded;
-    return Icons.window_rounded;
+  IconData _smallOsIcon(String osTag, {String? deviceName}) {
+    return devicePlatformInfoFor(osTag, deviceName: deviceName).smallOsIcon;
   }
 }

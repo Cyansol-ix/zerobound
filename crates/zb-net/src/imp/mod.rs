@@ -62,12 +62,13 @@ pub use migration::{
 };
 pub use discovery::{
     CODEC_MASK_AV1, CODEC_MASK_H264, CODEC_MASK_HEVC, DISCOVER_MAGIC, DISCOVER_REQ_MIN_BYTES,
-    DISCOVER_RESP_BYTES, DiscoveryRateLimiter, InterfaceKind, LanDiscoverRequest,
-    LanDiscoverResponse, LanDiscoveryEngine, MDNS_MULTICAST_V4, MDNS_UDP_PORT, MdnsServiceRecord,
-    OsTag, WOL_BURST_COUNT, WOL_MAGIC_PACKET_BYTES, build_wol_magic_packet, crc32c,
-    decode_discover_request, decode_discover_response, decode_mdns_query, decode_mdns_response,
-    encode_discover_request, encode_discover_response, encode_mdns_ptr_query, encode_mdns_response,
-    format_codec_mask, interface_penalty_us, is_excluded_virtual_interface, parse_codec_mask,
+    DISCOVER_RESP_BYTES, DiscoveredPeerMetadata, DiscoveryRateLimiter, InterfaceKind,
+    LanDiscoverRequest, LanDiscoverResponse, LanDiscoveryEngine, MDNS_MULTICAST_V4, MDNS_UDP_PORT,
+    MdnsServiceRecord, OsTag, WOL_BURST_COUNT, WOL_MAGIC_PACKET_BYTES, build_wol_magic_packet,
+    crc32c, decode_discover_request, decode_discover_response, decode_mdns_query,
+    decode_mdns_response, encode_discover_request, encode_discover_response, encode_mdns_ptr_query,
+    encode_mdns_response, format_codec_mask, interface_penalty_us, is_excluded_virtual_interface,
+    parse_codec_mask,
 };
 pub use mux::{DscpClass, MuxCryptoSession, MuxError, MuxEvent, SinglePortMux};
 pub use p2p_tunnel::{

@@ -280,6 +280,91 @@ async fn wol_fires_three_magic_packets_and_lan_scan_fallback_works() {
     assert_eq!(found[0].candidates[0].addr.port(), 47995);
 }
 
+#[tokio::test]
+async fn discovery_preserves_android_and_unknown_os_tags_without_windows_fallback() {
+    // 1. TXT and binary OsTag decoding must distinguish Android/iOS/macOS/Windows/Linux/Unknown.
+    assert_eq!(OsTag::from_txt_str("and"), Some(OsTag::Android));
+    assert_eq!(OsTag::from_txt_str("Android"), Some(OsTag::Android));
+    assert_eq!(OsTag::from_txt_str("harmonyos"), Some(OsTag::Android));
+    assert_eq!(OsTag::from_txt_str("macOS"), Some(OsTag::MacOs));
+    assert_eq!(OsTag::from_txt_str("Windows"), Some(OsTag::Windows));
+    assert_eq!(OsTag::from_txt_str("iOS"), Some(OsTag::Ios));
+    assert_eq!(OsTag::from_txt_str("unknown"), Some(OsTag::Unknown));
+    assert_eq!(OsTag::from_txt_str("unrecognized-os"), None);
+    assert_eq!(OsTag::Android.canonical_label(), "Android");
+    assert_eq!(OsTag::Unknown.canonical_label(), "Unknown");
+
+    // 2. Unrecognized binary OS byte in UDP 47988 must decode to OsTag::Unknown, not Windows/Linux.
+    let mut raw_resp = [0u8; DISCOVER_RESP_BYTES];
+    let sample_resp = LanDiscoverResponse {
+        os_tag: OsTag::Android,
+        caps_flags: CODEC_MASK_H264,
+        service_port: 47990,
+        nonce: [0x42; 16],
+        device_id: DeviceId([0x66; 16]),
+        pubkey_fingerprint16: [0x12; 16],
+        device_name: "Xiaomi 23116PN5BC".to_string(),
+    };
+    encode_discover_response(&sample_resp, &mut raw_resp);
+    let decoded_android =
+        decode_discover_response(&raw_resp, Some(&sample_resp.nonce)).expect("decode android");
+    assert_eq!(decoded_android.os_tag, OsTag::Android);
+    assert_eq!(decoded_android.device_name, "Xiaomi 23116PN5BC");
+
+    // Mutate os_tag byte to an unknown value (0xFE) and recompute CRC32C.
+    raw_resp[6] = 0xFE;
+    let crc = zb_net::crc32c(&raw_resp[0..124]);
+    raw_resp[124..128].copy_from_slice(&crc.to_le_bytes());
+    let decoded_unknown =
+        decode_discover_response(&raw_resp, Some(&sample_resp.nonce)).expect("decode unknown");
+    assert_eq!(decoded_unknown.os_tag, OsTag::Unknown);
+
+    // 3. scan_lan_detailed preserves Android platform metadata & device_name end-to-end.
+    let silent_mdns = UdpSocket::bind("127.0.0.1:0").await.expect("bind silent mdns");
+    let fallback_responder = UdpSocket::bind("127.0.0.1:0").await.expect("bind android mock");
+    let fallback_addr = fallback_responder.local_addr().expect("fallback addr");
+
+    let android_id = DeviceId([0xA7; 16]);
+    let responder_task = tokio::spawn(async move {
+        let mut rl = DiscoveryRateLimiter::new();
+        let host_profile = LanDiscoverResponse {
+            os_tag: OsTag::Android,
+            caps_flags: CODEC_MASK_H264 | CODEC_MASK_HEVC,
+            service_port: 47990,
+            nonce: [0u8; 16],
+            device_id: android_id,
+            pubkey_fingerprint16: [0x9B; 16],
+            device_name: "Xiaomi 23116PN5BC".to_string(),
+        };
+        let mut rx = [0u8; 512];
+        if let Ok(Ok((n, src))) =
+            tokio::time::timeout(Duration::from_secs(2), fallback_responder.recv_from(&mut rx)).await
+        {
+            if let Some(reply) =
+                LanDiscoveryEngine::handle_discover_request(&rx[..n], src.ip(), &mut rl, &host_profile)
+            {
+                let _ = fallback_responder.send_to(&reply, src).await;
+            }
+        }
+    });
+
+    let scanner = LanDiscoveryEngine::with_endpoints(
+        DeviceId([0x09; 16]),
+        OsTag::MacOs,
+        CODEC_MASK_H264,
+        silent_mdns.local_addr().expect("silent addr"),
+        fallback_addr,
+        40,
+    );
+    let detailed = scanner.scan_lan_detailed(200).await.expect("scan_lan_detailed");
+    responder_task.await.expect("responder join");
+
+    assert_eq!(detailed.len(), 1);
+    assert_eq!(detailed[0].profile.device_id, android_id);
+    assert_eq!(detailed[0].os_tag, OsTag::Android);
+    assert_eq!(detailed[0].device_name, "Xiaomi 23116PN5BC");
+}
+
 // ============================================================================
 // 2. SinglePortMux: Port Stepping, 5-Channel Encrypted Loopback, Anti-Replay,
 //    Forged Packet Rejection & 0-RTT Migration

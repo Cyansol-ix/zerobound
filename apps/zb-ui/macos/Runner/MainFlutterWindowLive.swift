@@ -1180,6 +1180,12 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             }
             result(true)
 
+        case "hideToTray":
+            if !self.isViewerWindow {
+                AppDelegate.hideToTray(window: self)
+            }
+            result(true)
+
         case "setViewOnly":
             let enabled = (args["enabled"] as? Bool) ?? false
             self.viewOnlyMode = enabled

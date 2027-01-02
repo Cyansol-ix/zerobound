@@ -22,6 +22,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import 'cloud_signal_client.dart';
+import 'device_platform.dart';
 import 'ffi_bridge.dart';
 import 'hud_models.dart';
 import 'hud_profile_store.dart';
@@ -222,6 +223,7 @@ class SessionController extends ChangeNotifier {
     _recentConnections = List<RecentConnectionEntry>.of(
       ViewerPrefs.loadRecentConnectionsSync(),
     );
+    _deviceNotes = ViewerPrefs.loadDeviceNotesSync();
     _followHostResolution = prefs.followHostResolution;
     _jpegQuality = prefs.quality;
     _fillViewport = prefs.fillViewport;
@@ -298,6 +300,7 @@ class SessionController extends ChangeNotifier {
   String? _lastError;
   RawDatagramSocket? _lanSocket;
   Timer? _lanScanTimer;
+  int _lastLanScanSentUs = 0;
   final Map<String, int> _lanPeerLastSeenMs = <String, int>{};
   final Map<String, CloudAccountDevice> _latestCloudDevicesById = <String, CloudAccountDevice>{};
 
@@ -381,6 +384,7 @@ class SessionController extends ChangeNotifier {
   GyroAimSettings _gyroSettings = const GyroAimSettings();
 
   final List<DiscoveredHost> _discoveredHosts = <DiscoveredHost>[];
+  Map<String, String> _deviceNotes = <String, String>{};
   final List<FileTransferItem> _transfers = <FileTransferItem>[];
   ClipboardSyncState _clipboardState = const ClipboardSyncState();
 
@@ -419,6 +423,68 @@ class SessionController extends ChangeNotifier {
   String get inWindowP2pStatus => _inWindowP2pStatus;
   List<RecentConnectionEntry> get recentConnections =>
       List<RecentConnectionEntry>.unmodifiable(_recentConnections);
+
+  /// Computes all stable lookup/storage keys for [host]'s persistent remark.
+  /// Strictly excludes the sentinel placeholder `deviceCode9 == 100000000` so multiple
+  /// codeless LAN hosts never collide on the same remark key.
+  static List<String> candidateNoteKeysForHost(DiscoveredHost host) {
+    final keys = <String>[];
+    final cid = host.cloudDeviceId?.trim() ?? '';
+    if (cid.isNotEmpty) {
+      keys.add('cloud:$cid');
+    }
+    if (host.deviceCode9 > 100000000) {
+      keys.add('code:${host.deviceCode9}');
+    }
+    final hid = host.hostId.trim();
+    if (hid.isNotEmpty) {
+      keys.add('host:$hid');
+    }
+    return keys;
+  }
+
+  /// Returns the user-customized alias/remark for [host], or `null` when unset.
+  String? deviceNoteForHost(DiscoveredHost host) {
+    for (final key in candidateNoteKeysForHost(host)) {
+      final val = _deviceNotes[key];
+      if (val != null && val.trim().isNotEmpty) {
+        return val.trim();
+      }
+    }
+    return null;
+  }
+
+  /// Returns the custom remark when set, otherwise falls back to [host.displayName].
+  String resolvedDisplayName(DiscoveredHost host) {
+    return deviceNoteForHost(host) ?? host.displayName;
+  }
+
+  /// Persists or clears a custom device remark name for [host] across all stable keys
+  /// so remarks survive restarts and Cloud <-> LAN discovery transitions.
+  void setDeviceNoteForHost(DiscoveredHost host, String rawNote) {
+    final keys = candidateNoteKeysForHost(host);
+    if (keys.isEmpty) return;
+    final cleaned = rawNote.trim();
+    for (final k in keys) {
+      if (cleaned.isEmpty) {
+        _deviceNotes.remove(k);
+      } else {
+        _deviceNotes[k] = cleaned;
+      }
+    }
+    ViewerPrefs.saveDeviceNotesSync(_deviceNotes);
+    notifyListeners();
+  }
+
+  /// Returns live reference latency in milliseconds for [host] (measured LAN RTT or live signal RTT).
+  double effectiveRttMsForHost(DiscoveredHost host) {
+    if (!host.isOnline) return 0.0;
+    if (host.isCloudPeer) {
+      final sigRtt = _cloudSignal.signalRttMs;
+      if (sigRtt > 0) return sigRtt.toDouble();
+    }
+    return host.rttHintMs;
+  }
 
   void recordRecentConnection({
     required String targetKey,
@@ -609,6 +675,20 @@ class SessionController extends ChangeNotifier {
     _persistViewerPrefs();
     await _applyCloseBehaviorNative(closeToTray: enabled, startHidden: false);
     notifyListeners();
+  }
+
+  /// Hides the desktop main window into the macOS menu bar or Windows system tray
+  /// while keeping unattended host services running in the background.
+  Future<void> hideDesktopWindowToTray() async {
+    if (Platform.isWindows) {
+      WinNativeViewer.configureTray(closeToTray: true, startHidden: true);
+    } else if (Platform.isMacOS) {
+      try {
+        await _macSystemChannel.invokeMethod<bool>('hideToTray');
+      } on Object {
+        await _applyCloseBehaviorNative(closeToTray: true, startHidden: true);
+      }
+    }
   }
 
   Future<void> _applyCloseBehaviorNative({
@@ -1474,7 +1554,7 @@ class SessionController extends ChangeNotifier {
               port: 47990,
               osTag: cloudDev.osTag,
               deviceCode9: cloudDev.deviceCode9 >= 100000000 ? cloudDev.deviceCode9 : h.deviceCode9,
-              rttHintMs: 25.0,
+              rttHintMs: _cloudSignal.signalRttMs.toDouble(),
               hasIpv6: h.hasIpv6,
               isOnline: cloudDev.online,
               isCloudPeer: true,
@@ -1516,6 +1596,7 @@ class SessionController extends ChangeNotifier {
   void triggerLanScan() {
     final socket = _lanSocket;
     if (socket == null || _disposed) return;
+    _lastLanScanSentUs = DateTime.now().microsecondsSinceEpoch;
     final payload = utf8.encode(_buildLanPacket('ZB_DISCOVER'));
     final targets = <String>{'255.255.255.255'};
     for (final ip in _localPhysicalIps) {
@@ -1533,10 +1614,10 @@ class SessionController extends ChangeNotifier {
 
   String _buildLanPacket(String kind) {
     final code = _localDaemonStatus?.deviceCode9 ?? 0;
-    final osTag = Platform.isMacOS
-        ? 'macOS'
-        : (Platform.isWindows ? 'Windows' : (Platform.isAndroid ? 'Android' : 'Linux'));
-    final hostName = Platform.localHostname.replaceAll('|', '_');
+    final osTag = currentLocalOsTag();
+    final preferredName = _cloudSignal.localDisplayName.trim();
+    final rawName = preferredName.isNotEmpty ? preferredName : Platform.localHostname;
+    final hostName = rawName.replaceAll('|', '_');
     return '$kind|$hostName|$osTag|$code|47990';
   }
 
@@ -1576,20 +1657,20 @@ class SessionController extends ChangeNotifier {
     if (kind != 'ZB_DISCOVER' && kind != 'ZB_ANNOUNCE') return;
 
     final hostName = parts[1].isEmpty ? src.address : parts[1];
-    final osTag = parts[2].isEmpty ? 'Desktop' : parts[2];
+    final osTag = parts[2].trim().isEmpty ? 'Unknown' : parts[2].trim();
     final code = int.tryParse(parts[3]) ?? 0;
     final mediaPort = int.tryParse(parts[4]) ?? 47990;
 
     // Ignore packets from our own hostname + OS arriving over an undetected secondary/virtual NIC
     final localHostNorm = Platform.localHostname.trim().toLowerCase();
-    final localOsTag = Platform.isMacOS
-        ? 'macos'
-        : (Platform.isWindows ? 'windows' : (Platform.isAndroid ? 'android' : 'linux'));
+    final localDisplayNorm = _cloudSignal.localDisplayName.trim().toLowerCase();
+    final localOsTag = currentLocalOsTag().toLowerCase();
     final localCode = _localDaemonStatus?.deviceCode9 ?? 0;
+    final incomingNameNorm = hostName.trim().toLowerCase();
     if ((localCode > 100000000 && code == localCode) ||
-        (localHostNorm.isNotEmpty &&
-            hostName.trim().toLowerCase() == localHostNorm &&
-            osTag.trim().toLowerCase() == localOsTag)) {
+        (osTag.toLowerCase() == localOsTag &&
+            ((localHostNorm.isNotEmpty && incomingNameNorm == localHostNorm) ||
+                (localDisplayNorm.isNotEmpty && incomingNameNorm == localDisplayNorm)))) {
       return;
     }
 
@@ -1600,6 +1681,14 @@ class SessionController extends ChangeNotifier {
       address: src.address,
     );
 
+    double measuredRttMs = 0.8;
+    if (kind == 'ZB_ANNOUNCE' && _lastLanScanSentUs > 0) {
+      final deltaUs = DateTime.now().microsecondsSinceEpoch - _lastLanScanSentUs;
+      if (deltaUs > 0 && deltaUs <= 2000000) {
+        measuredRttMs = (deltaUs / 1000.0).clamp(0.3, 199.9);
+      }
+    }
+
     upsertDiscoveredHost(
       DiscoveredHost(
         hostId: canonicalId,
@@ -1608,7 +1697,7 @@ class SessionController extends ChangeNotifier {
         port: mediaPort,
         osTag: osTag,
         deviceCode9: code >= 100000000 ? code : 100000000,
-        rttHintMs: 0.8,
+        rttHintMs: measuredRttMs,
       ),
     );
 
@@ -1695,15 +1784,19 @@ class SessionController extends ChangeNotifier {
           ? host.deviceCode9
           : existing.deviceCode9;
       final bestName = hasRealName ? host.displayName : existing.displayName;
+      final mergedOsTag = mergeOsTags(host.osTag, existing.osTag, deviceName: bestName);
+      final smoothedRtt = (!host.isCloudPeer && !existing.isCloudPeer && existing.rttHintMs > 0)
+          ? (existing.rttHintMs * 0.6 + host.rttHintMs * 0.4)
+          : host.rttHintMs;
       // Preserve existing.hostId when merging so sidebar selection stays stable across packets.
       _discoveredHosts[idx] = DiscoveredHost(
         hostId: existing.hostId,
         displayName: bestName,
         address: useIncomingAddr ? host.address : existing.address,
         port: useIncomingAddr ? host.port : existing.port,
-        osTag: host.osTag.isNotEmpty ? host.osTag : existing.osTag,
+        osTag: mergedOsTag,
         deviceCode9: bestCode,
-        rttHintMs: host.rttHintMs,
+        rttHintMs: smoothedRtt,
         hasIpv6: host.hasIpv6 || existing.hasIpv6,
         isOnline: host.isOnline || (!existing.isCloudPeer && existing.isOnline),
         isCloudPeer: existing.isCloudPeer && host.isCloudPeer,
@@ -1762,7 +1855,7 @@ class SessionController extends ChangeNotifier {
             displayName: existing.displayName,
             address: existing.address,
             port: existing.port,
-            osTag: existing.osTag,
+            osTag: mergeOsTags(existing.osTag, dev.osTag, deviceName: existing.displayName),
             deviceCode9: dev.deviceCode9 > 100000000 ? dev.deviceCode9 : existing.deviceCode9,
             rttHintMs: existing.rttHintMs,
             hasIpv6: existing.hasIpv6,
@@ -1779,9 +1872,9 @@ class SessionController extends ChangeNotifier {
             displayName: dev.hostname,
             address: dev.online ? '跨网 P2P' : '离线',
             port: 47990,
-            osTag: dev.osTag,
+            osTag: mergeOsTags(dev.osTag, existing.osTag, deviceName: dev.hostname),
             deviceCode9: dev.deviceCode9 > 100000000 ? dev.deviceCode9 : existing.deviceCode9,
-            rttHintMs: 25.0,
+            rttHintMs: _cloudSignal.signalRttMs.toDouble(),
             hasIpv6: existing.hasIpv6,
             isOnline: dev.online,
             isCloudPeer: true,
@@ -1799,7 +1892,7 @@ class SessionController extends ChangeNotifier {
             port: 47990,
             osTag: dev.osTag,
             deviceCode9: dev.deviceCode9 >= 100000000 ? dev.deviceCode9 : 100000000,
-            rttHintMs: 25.0,
+            rttHintMs: _cloudSignal.signalRttMs.toDouble(),
             isOnline: dev.online,
             isCloudPeer: true,
             cloudDeviceId: dev.deviceId,
@@ -2089,10 +2182,18 @@ class SessionController extends ChangeNotifier {
         return false;
       }
       updateExternalP2pTelemetry(tunnel.linkBadge, tunnel.rttMs);
+      String peerOsTag = 'Unknown';
+      for (final h in _discoveredHosts) {
+        if ((targetDeviceId.isNotEmpty && h.cloudDeviceId == targetDeviceId) ||
+            (targetCode9 >= 100000000 && h.deviceCode9 == targetCode9)) {
+          peerOsTag = h.osTag;
+          break;
+        }
+      }
       recordRecentConnection(
         targetKey: targetDeviceId.isNotEmpty ? 'cloud-$targetDeviceId' : 'code-$targetCode9',
         displayName: tunnel.peerDisplayName,
-        osTag: 'Desktop',
+        osTag: peerOsTag,
         address: '跨网 P2P',
         deviceCode9: targetCode9,
         isCloudPeer: true,

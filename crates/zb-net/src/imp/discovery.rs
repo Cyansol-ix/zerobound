@@ -156,38 +156,57 @@ pub fn crc32c(data: &[u8]) -> u32 {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsTag {
+    Unknown = 0,
     Windows = 1,
     MacOs = 2,
     Android = 3,
     Linux = 4,
+    Ios = 5,
 }
 
 impl OsTag {
     pub const fn as_txt_str(self) -> &'static str {
         match self {
+            Self::Unknown => "unk",
             Self::Windows => "win",
             Self::MacOs => "mac",
             Self::Android => "and",
             Self::Linux => "lin",
+            Self::Ios => "ios",
+        }
+    }
+
+    pub const fn canonical_label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Windows => "Windows",
+            Self::MacOs => "macOS",
+            Self::Android => "Android",
+            Self::Linux => "Linux",
+            Self::Ios => "iOS",
         }
     }
 
     pub fn from_txt_str(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "win" | "windows" => Some(Self::Windows),
-            "mac" | "macos" | "darwin" => Some(Self::MacOs),
-            "and" | "android" => Some(Self::Android),
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unk" | "unknown" => Some(Self::Unknown),
+            "win" | "windows" | "win32" | "win64" => Some(Self::Windows),
+            "mac" | "macos" | "darwin" | "osx" => Some(Self::MacOs),
+            "and" | "android" | "harmony" | "harmonyos" => Some(Self::Android),
             "lin" | "linux" => Some(Self::Linux),
+            "ios" | "iphone" | "ipad" | "ipados" => Some(Self::Ios),
             _ => None,
         }
     }
 
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
+            0 => Some(Self::Unknown),
             1 => Some(Self::Windows),
             2 => Some(Self::MacOs),
             3 => Some(Self::Android),
             4 => Some(Self::Linux),
+            5 => Some(Self::Ios),
             _ => None,
         }
     }
@@ -708,7 +727,7 @@ pub fn decode_mdns_response(packet: &[u8]) -> Result<Option<MdnsServiceRecord>, 
         host_name: host,
         device_id: dev_id,
         fingerprint8: fp8,
-        os_tag: os_tag.unwrap_or(OsTag::Linux),
+        os_tag: os_tag.unwrap_or(OsTag::Unknown),
         codec_mask,
         media_port,
         device_name,
@@ -794,7 +813,7 @@ pub fn decode_discover_request(buf: &[u8]) -> Result<LanDiscoverRequest, NetErro
         ));
     }
 
-    let os_tag = OsTag::from_u8(buf[6]).unwrap_or(OsTag::Linux);
+    let os_tag = OsTag::from_u8(buf[6]).unwrap_or(OsTag::Unknown);
     let caps_flags = buf[7];
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&buf[12..28]);
@@ -871,7 +890,7 @@ pub fn decode_discover_response(
         }
     }
 
-    let os_tag = OsTag::from_u8(buf[6]).unwrap_or(OsTag::Linux);
+    let os_tag = OsTag::from_u8(buf[6]).unwrap_or(OsTag::Unknown);
     let caps_flags = buf[7];
     let service_port = u16::from_le_bytes([buf[8], buf[9]]);
     let name_len = (buf[10] as usize).min(64);
@@ -1044,6 +1063,115 @@ impl LanDiscoveryEngine {
         encode_discover_response(&resp, &mut out);
         Some(out)
     }
+
+    /// Runs mDNS + UDP `47988` fallback discovery and retains peer OS platform metadata
+    /// (`os_tag`, `device_name`, `codec_mask`) alongside `LocalEndpointProfile`.
+    pub async fn scan_lan_detailed(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Vec<DiscoveredPeerMetadata>, NetError> {
+        let total_dur = Duration::from_millis(timeout_ms.max(10));
+        let deadline = tokio::time::Instant::now() + total_dur;
+
+        let sock = bind_ephemeral_udp(self.mdns_target.is_ipv6(), true)?;
+
+        // Phase 1: Send pure-Rust mDNS PTR query for `_zerobound._udp.local.`
+        let mut query_buf = [0u8; 128];
+        let query_len = encode_mdns_ptr_query(MDNS_SERVICE_TYPE, &mut query_buf)?;
+        if let Err(err) = sock.send_to(&query_buf[..query_len], self.mdns_target).await {
+            tracing::debug!(error = %err, target = %self.mdns_target, "mDNS PTR send failed");
+        }
+
+        // Prepare UDP 47988 fallback broadcast request with random 16B nonce.
+        let mut nonce = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let req = LanDiscoverRequest {
+            os_tag: self.local_os_tag,
+            caps_flags: self.local_caps_flags,
+            nonce,
+            client_device_id: self.local_device_id,
+        };
+        let mut req_buf = [0u8; DISCOVER_REQ_MIN_BYTES];
+        encode_discover_request(&req, &mut req_buf);
+
+        let fallback_delay = Duration::from_millis(self.fallback_delay_ms.min(timeout_ms / 2));
+        let fallback_at = tokio::time::Instant::now() + fallback_delay;
+        let mut fallback_sent = false;
+        let mut saw_mdns_response = false;
+
+        let mut discovered: HashMap<DeviceId, DiscoveredPeerMetadata> = HashMap::new();
+        let mut rx_buf = [0u8; 1500];
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            if !fallback_sent && !saw_mdns_response && now >= fallback_at {
+                fallback_sent = true;
+                if let Err(err) = sock.send_to(&req_buf, self.broadcast_target).await {
+                    tracing::debug!(
+                        error = %err,
+                        target = %self.broadcast_target,
+                        "UDP 47988 fallback probe send failed"
+                    );
+                }
+            }
+
+            let next_wake = if !fallback_sent && !saw_mdns_response {
+                fallback_at.min(deadline)
+            } else {
+                deadline
+            };
+
+            match tokio::time::timeout_at(next_wake, sock.recv_from(&mut rx_buf)).await {
+                Ok(Ok((n, src))) => {
+                    let pkt = &rx_buf[..n];
+                    if n >= 4 && pkt[0..4] == DISCOVER_MAGIC {
+                        if let Ok(resp) = decode_discover_response(pkt, Some(&nonce)) {
+                            discovered
+                                .entry(resp.device_id)
+                                .or_insert_with(|| DiscoveredPeerMetadata {
+                                    profile: profile_from_discover_resp(&resp, src),
+                                    os_tag: resp.os_tag,
+                                    device_name: resp.device_name.clone(),
+                                    codec_mask: resp.caps_flags,
+                                });
+                        }
+                    } else if let Ok(Some(mdns_rec)) = decode_mdns_response(pkt) {
+                        saw_mdns_response = true;
+                        discovered
+                            .entry(mdns_rec.device_id)
+                            .or_insert_with(|| DiscoveredPeerMetadata {
+                                profile: profile_from_mdns(&mdns_rec, src),
+                                os_tag: mdns_rec.os_tag,
+                                device_name: mdns_rec.device_name.clone(),
+                                codec_mask: mdns_rec.codec_mask,
+                            });
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "LAN discovery recv error");
+                }
+                Err(_) => {
+                    // Timeout reached for either fallback trigger or overall scan deadline.
+                }
+            }
+        }
+
+        Ok(discovered.into_values().collect())
+    }
+}
+
+/// Extended LAN discovery result preserving peer OS platform and friendly device name
+/// without altering the locked `LocalEndpointProfile` contract struct.
+#[derive(Debug, Clone)]
+pub struct DiscoveredPeerMetadata {
+    pub profile: LocalEndpointProfile,
+    pub os_tag: OsTag,
+    pub device_name: String,
+    pub codec_mask: u8,
 }
 
 fn profile_from_mdns(rec: &MdnsServiceRecord, src_addr: SocketAddr) -> LocalEndpointProfile {
@@ -1131,87 +1259,8 @@ fn bind_ephemeral_udp(is_ipv6: bool, enable_broadcast: bool) -> Result<UdpSocket
 #[async_trait]
 impl DiscoveryService for LanDiscoveryEngine {
     async fn scan_lan(&self, timeout_ms: u64) -> Result<Vec<LocalEndpointProfile>, NetError> {
-        let total_dur = Duration::from_millis(timeout_ms.max(10));
-        let deadline = tokio::time::Instant::now() + total_dur;
-
-        let sock = bind_ephemeral_udp(self.mdns_target.is_ipv6(), true)?;
-
-        // Phase 1: Send pure-Rust mDNS PTR query for `_zerobound._udp.local.`
-        let mut query_buf = [0u8; 128];
-        let query_len = encode_mdns_ptr_query(MDNS_SERVICE_TYPE, &mut query_buf)?;
-        if let Err(err) = sock.send_to(&query_buf[..query_len], self.mdns_target).await {
-            tracing::debug!(error = %err, target = %self.mdns_target, "mDNS PTR send failed");
-        }
-
-        // Prepare UDP 47988 fallback broadcast request with random 16B nonce.
-        let mut nonce = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let req = LanDiscoverRequest {
-            os_tag: self.local_os_tag,
-            caps_flags: self.local_caps_flags,
-            nonce,
-            client_device_id: self.local_device_id,
-        };
-        let mut req_buf = [0u8; DISCOVER_REQ_MIN_BYTES];
-        encode_discover_request(&req, &mut req_buf);
-
-        let fallback_delay = Duration::from_millis(self.fallback_delay_ms.min(timeout_ms / 2));
-        let fallback_at = tokio::time::Instant::now() + fallback_delay;
-        let mut fallback_sent = false;
-        let mut saw_mdns_response = false;
-
-        let mut discovered: HashMap<DeviceId, LocalEndpointProfile> = HashMap::new();
-        let mut rx_buf = [0u8; 1500];
-
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-
-            if !fallback_sent && !saw_mdns_response && now >= fallback_at {
-                fallback_sent = true;
-                if let Err(err) = sock.send_to(&req_buf, self.broadcast_target).await {
-                    tracing::debug!(
-                        error = %err,
-                        target = %self.broadcast_target,
-                        "UDP 47988 fallback probe send failed"
-                    );
-                }
-            }
-
-            let next_wake = if !fallback_sent && !saw_mdns_response {
-                fallback_at.min(deadline)
-            } else {
-                deadline
-            };
-
-            match tokio::time::timeout_at(next_wake, sock.recv_from(&mut rx_buf)).await {
-                Ok(Ok((n, src))) => {
-                    let pkt = &rx_buf[..n];
-                    if n >= 4 && pkt[0..4] == DISCOVER_MAGIC {
-                        if let Ok(resp) = decode_discover_response(pkt, Some(&nonce)) {
-                            discovered
-                                .entry(resp.device_id)
-                                .or_insert_with(|| profile_from_discover_resp(&resp, src));
-                        }
-                    } else if let Ok(Some(mdns_rec)) = decode_mdns_response(pkt) {
-                        saw_mdns_response = true;
-                        discovered
-                            .entry(mdns_rec.device_id)
-                            .or_insert_with(|| profile_from_mdns(&mdns_rec, src));
-                    }
-                }
-                Ok(Err(err)) => {
-                    tracing::debug!(error = %err, "LAN discovery recv error");
-                }
-                Err(_) => {
-                    // Timeout reached for either fallback trigger or overall scan deadline.
-                }
-            }
-        }
-
-        Ok(discovered.into_values().collect())
+        let detailed = self.scan_lan_detailed(timeout_ms).await?;
+        Ok(detailed.into_iter().map(|item| item.profile).collect())
     }
 
     fn send_wol(&self, mac: [u8; 6], broadcast_addr: SocketAddr) -> Result<(), NetError> {

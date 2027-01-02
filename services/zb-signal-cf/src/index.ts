@@ -1907,13 +1907,19 @@ export class SignalHub implements DurableObject {
     const natStats: Record<string, number> = {};
 
     for (const d of allDevices) {
-      const osNorm = /mac/i.test(d.osTag)
+      const osNorm = /mac|darwin/i.test(d.osTag)
         ? 'macOS'
         : /win/i.test(d.osTag)
           ? 'Windows'
-          : /android/i.test(d.osTag)
+          : /android|harmony/i.test(d.osTag)
             ? 'Android'
-            : d.osTag || 'Other';
+            : /ios|iphone|ipad/i.test(d.osTag)
+              ? 'iOS'
+              : /linux/i.test(d.osTag)
+                ? 'Linux'
+                : d.osTag && d.osTag !== 'Desktop'
+                  ? d.osTag
+                  : 'Unknown';
       osStats[osNorm] = (osStats[osNorm] ?? 0) + 1;
       const natKey = d.natType || 'unknown';
       natStats[natKey] = (natStats[natKey] ?? 0) + 1;
@@ -2321,7 +2327,8 @@ export class SignalHub implements DurableObject {
       0,
       MAX_HOSTNAME_LEN,
     );
-    const osTag = (typeof msg.osTag === 'string' ? msg.osTag.trim() : 'Desktop').slice(0, 24);
+    const rawOsTag = typeof msg.osTag === 'string' ? msg.osTag.trim() : '';
+    const osTag = (rawOsTag.length > 0 ? rawOsTag : 'Unknown').slice(0, 24);
     const ed25519PubHex = typeof msg.ed25519PubHex === 'string' ? msg.ed25519PubHex.trim().slice(0, 128) : '';
     const x25519PubHex = typeof msg.x25519PubHex === 'string' ? msg.x25519PubHex.trim().slice(0, 128) : '';
     const lanIps = Array.isArray(msg.lanIps)

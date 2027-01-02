@@ -4162,6 +4162,14 @@ class AppDelegate: FlutterAppDelegate {
     }
   }
 
+  static func hideToTray(window: NSWindow?) {
+    if let w = window {
+      primaryMainWindow = w
+    }
+    ensureStatusItem()
+    primaryMainWindow?.orderOut(nil)
+  }
+
   private static func ensureStatusItem() {
     if statusItem != nil { return }
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

@@ -14,6 +14,7 @@ import 'dart:io'
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import 'device_platform.dart';
 import 'ffi_bridge.dart';
 import 'p2p_ffi.dart';
 import 'viewer_prefs.dart';
@@ -443,6 +444,7 @@ class CloudSignalClient extends ChangeNotifier {
   bool get connecting => _connecting;
   String? get lastError => _lastError;
   String get stunCsv => _stunServers.join(',');
+  int get signalRttMs => _signalRttMs;
   List<CloudAccountDevice> get accountDevices => _accountDevices;
   P2pIdentity? get identity => _identity ??= P2pFfi.getIdentity();
 
@@ -734,9 +736,7 @@ class CloudSignalClient extends ChangeNotifier {
     final effectiveCode = (code >= 100000000 && code <= 999999999)
         ? code
         : (100000000 + (hostName.hashCode.abs() % 900000000));
-    final osTag = Platform.isMacOS
-        ? 'macOS'
-        : (Platform.isWindows ? 'Windows' : (Platform.isAndroid ? 'Android' : 'Linux'));
+    final osTag = currentLocalOsTag();
     final deviceId = id?.deviceId ?? 'dev-$hostName-$osTag';
     final lanIps = localLanIpsProvider();
 
@@ -775,7 +775,11 @@ class CloudSignalClient extends ChangeNotifier {
       case 'pong':
         if (_lastPingSentMs > 0) {
           final rtt = DateTime.now().millisecondsSinceEpoch - _lastPingSentMs;
-          if (rtt > 0 && rtt < 2000) _signalRttMs = rtt;
+          if (rtt > 0 && rtt < 2000) {
+            final changed = (_signalRttMs - rtt).abs() >= 2;
+            _signalRttMs = rtt;
+            if (changed) notifyListeners();
+          }
         }
         return;
       case 'registered':
@@ -812,16 +816,15 @@ class CloudSignalClient extends ChangeNotifier {
     final myDeviceId = identity?.deviceId ?? '';
     final myCode = localCodeProvider();
     final myHostNorm = _localDisplayName.trim().toLowerCase();
-    final myOsNorm = Platform.isMacOS
-        ? 'macos'
-        : (Platform.isWindows ? 'windows' : (Platform.isAndroid ? 'android' : 'linux'));
+    final myOsNorm = currentLocalOsTag().toLowerCase();
     final parsed = <CloudAccountDevice>[];
     for (final item in rawList) {
       if (item is! Map<String, Object?>) continue;
       final devId = (item['deviceId'] as String?) ?? '';
       final code9 = (item['deviceCode9'] as num?)?.toInt() ?? 0;
       final hostname = (item['hostname'] as String?) ?? 'ZeroBound-Device';
-      final osTag = (item['osTag'] as String?) ?? 'Desktop';
+      final rawOsTag = (item['osTag'] as String?)?.trim() ?? '';
+      final osTag = rawOsTag.isNotEmpty ? rawOsTag : 'Unknown';
       if (devId.isEmpty) continue;
       if (myDeviceId.isNotEmpty && devId == myDeviceId) continue;
       if (myCode >= 100000000 && code9 == myCode) continue;
@@ -1196,9 +1199,7 @@ class CloudSignalClient extends ChangeNotifier {
       },
     );
 
-    final osTag = Platform.isMacOS
-        ? 'macOS'
-        : (Platform.isWindows ? 'Windows' : (Platform.isAndroid ? 'Android' : 'Linux'));
+    final osTag = currentLocalOsTag();
     final viewerCode = 100000000 + (DateTime.now().microsecondsSinceEpoch % 899999999);
     ws.add(jsonEncode(<String, Object?>{
       'type': 'register',
