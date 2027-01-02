@@ -4677,16 +4677,21 @@ private final class MacLivePrivacyManager {
             exitSem.signal()
         }
 
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.flagsChanged.rawValue) |
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.leftMouseUp.rawValue) |
-            (1 << CGEventType.rightMouseDown.rawValue) |
-            (1 << CGEventType.rightMouseUp.rawValue) |
-            (1 << CGEventType.mouseMoved.rawValue) |
-            (1 << CGEventType.scrollWheel.rawValue)
+        let eventTypes: [CGEventType] = [
+            .keyDown,
+            .keyUp,
+            .flagsChanged,
+            .leftMouseDown,
+            .leftMouseUp,
+            .rightMouseDown,
+            .rightMouseUp,
+            .mouseMoved,
+            .scrollWheel,
+        ]
+        var mask: CGEventMask = 0
+        for evType in eventTypes {
+            mask |= (CGEventMask(1) << CGEventMask(evType.rawValue))
+        }
         let refcon = retainedBox.toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cghidEventTap,

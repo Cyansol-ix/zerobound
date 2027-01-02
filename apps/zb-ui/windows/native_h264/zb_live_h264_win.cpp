@@ -3228,7 +3228,7 @@ struct ZbWinH264Enc {
             return PopPendingOutput(out_buf, out_cap);
         }
 
-        hr = mft->ProcessInput(0, in_sample.Get(), 0);
+        HRESULT hr = mft->ProcessInput(0, in_sample.Get(), 0);
         if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return 0;
         return DrainOutputSample(out_buf, out_cap);
     }
