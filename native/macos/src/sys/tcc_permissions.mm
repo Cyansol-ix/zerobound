@@ -54,6 +54,9 @@ ZbMacStatus zb_mac_tcc_open_privacy_pane(uint8_t pane_kind) {
             case 2u:
                 url_str = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
                 break;
+            case 3u:
+                url_str = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+                break;
             default:
                 return ZB_MAC_ERR_INVALID_ARG;
         }

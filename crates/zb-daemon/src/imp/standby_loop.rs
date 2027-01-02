@@ -798,8 +798,10 @@ impl StandbyDaemonController {
 
         // On macOS, ZeroBound.app runs ScreenCaptureKit + Metal + CGEventPost in-process
         // (`MacLiveHost.swift`) so TCC Screen Recording & Accessibility match the app bundle 100%.
-        // On Windows/Linux (or standalone macOS with ZB_STANDALONE_HOST=1), zb-agent hosts port 47990.
+        // On Windows/Linux, only interactive `UserAgent` hosts port 47990 — Session 0 `SystemService`
+        // must never fight `zb-agent` for port 47990 (it only serves `\\.\pipe\zerobound-svc-v1` + SAS).
         let run_daemon_live_host = !once
+            && !matches!(self.role, DaemonRole::SystemService)
             && (!cfg!(target_os = "macos")
                 || std::env::var("ZB_STANDALONE_HOST").as_deref() == Ok("1"));
         if run_daemon_live_host {

@@ -13,6 +13,7 @@
 //! - `zb-input` lock-free SPSC `0x03` input pipe + `CursorShapeCache` + `RelativeMouseHeuristic`
 //!   + `TouchArbitrator` / `HudRuntimeEngine` + anti-stuck-key `release_all_keys()` on disconnect.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -20,11 +21,12 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, O
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use zb_audio::{
-    unpack_audio_packet, AudioPathCoupler, NetworkPathEvent as AudioNetworkPathEvent,
-    OpusStreamCodec, WsolaSyncController, MAX_INTERLEAVED_SAMPLES,
+    unpack_audio_packet, AudioFrameDuration, AudioPathCoupler, AudioUplinkPipeline,
+    NetworkPathEvent as AudioNetworkPathEvent, OpusStreamCodec, WsolaSyncController,
+    MAX_INTERLEAVED_SAMPLES,
 };
 use zb_codec::{
     CodecNegotiator, MediaNegotiationRequest, NegotiatedMediaPlan, PeerMediaCapabilities,
@@ -48,8 +50,8 @@ use zb_proto::{
     parse_cursor_update, parse_outer_header, parse_telemetry_packet, parse_video_header,
     slot_payload_slice, write_outer_header, write_telemetry_packet, ArenaSlabPool, ChannelId,
     ColorSpace, EncodingProfileMode, FrameTimestamp, NetPathType, OuterFlags, OuterHeader,
-    PacketSlot, PathProfile, PixelFormat, VideoCodecType, DEFAULT_MEDIA_UDP_PORT,
-    MAX_MEDIA_UDP_PORT, RELAY_SILENT_UPGRADE_INTERVAL_SEC,
+    OwnedSpscConsumer, OwnedSpscProducer, PacketSlot, PathProfile, PixelFormat, SpscRingBuffer,
+    VideoCodecType, DEFAULT_MEDIA_UDP_PORT, MAX_MEDIA_UDP_PORT, RELAY_SILENT_UPGRADE_INTERVAL_SEC,
 };
 
 use crate::contract::{
@@ -69,6 +71,149 @@ pub const DEFAULT_HANDSHAKE_PROBE_MS: u64 = 1500;
 pub const TELEMETRY_TICK_INTERVAL_MS: u64 = 50;
 /// Maximum time allowed for the disconnect release-all flush packet.
 const DISCONNECT_FLUSH_TIMEOUT_MS: u64 = 100;
+/// SPSC ring capacity for Client -> Host 10ms microphone uplink frames (640 ms headroom).
+const MIC_SPSC_CAPACITY: usize = 64;
+/// Exact 10 ms frame size at 48 kHz mono (`480` samples) / stereo (`960` samples).
+const MIC_FRAME_SAMPLES_PER_CH: usize = 480;
+
+#[derive(Clone, Copy)]
+struct MicPcmFrame {
+    channels: u8,
+    sample_count: u16,
+    samples: [f32; MAX_INTERLEAVED_SAMPLES],
+}
+
+impl Default for MicPcmFrame {
+    fn default() -> Self {
+        Self {
+            channels: 1,
+            sample_count: 0,
+            samples: [0.0; MAX_INTERLEAVED_SAMPLES],
+        }
+    }
+}
+
+struct MicProducerGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> MicProducerGuard<'a> {
+    #[inline]
+    fn acquire(flag: &'a AtomicBool) -> Self {
+        while flag
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self { flag }
+    }
+}
+
+impl Drop for MicProducerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+struct SessionMicProducer {
+    producer: UnsafeCell<OwnedSpscProducer<MicPcmFrame, MIC_SPSC_CAPACITY>>,
+    lock_flag: AtomicBool,
+    notify: Arc<Notify>,
+    enabled: AtomicBool,
+}
+
+// SAFETY: Concurrent callers synchronize exclusive `&mut OwnedSpscProducer` access via
+// `MicProducerGuard` (`lock_flag`), while Producer <-> Consumer cross-thread safety is enforced
+// by `SpscRingBuffer`'s Acquire/Release atomics.
+unsafe impl Sync for SessionMicProducer {}
+
+impl SessionMicProducer {
+    fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn push_pcm_f32(&self, channels: u8, pcm: &[f32]) -> Result<usize, FfiError> {
+        if !self.is_enabled() || pcm.is_empty() {
+            return Ok(0);
+        }
+        if channels != 1 && channels != 2 {
+            return Err(FfiError::ConnectFailed("invalid mic channel count".into()));
+        }
+        let frame_samples = MIC_FRAME_SAMPLES_PER_CH * usize::from(channels);
+        if pcm.len() < frame_samples {
+            return Ok(0);
+        }
+        let mut pushed = 0usize;
+        {
+            let _guard = MicProducerGuard::acquire(&self.lock_flag);
+            // SAFETY: `MicProducerGuard` guarantees exclusive mutable access to `self.producer`.
+            let prod = unsafe { &mut *self.producer.get() };
+            for chunk in pcm.chunks_exact(frame_samples) {
+                let mut frame = MicPcmFrame {
+                    channels,
+                    sample_count: chunk.len() as u16,
+                    samples: [0.0; MAX_INTERLEAVED_SAMPLES],
+                };
+                frame.samples[..chunk.len()].copy_from_slice(chunk);
+                if prod.try_push(frame).is_ok() {
+                    pushed += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if pushed > 0 {
+            self.notify.notify_one();
+        }
+        Ok(pushed)
+    }
+}
+
+struct SessionMicConsumer {
+    consumer: OwnedSpscConsumer<MicPcmFrame, MIC_SPSC_CAPACITY>,
+    notify: Arc<Notify>,
+}
+
+impl SessionMicConsumer {
+    #[inline]
+    fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        !self.consumer.is_empty()
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<MicPcmFrame> {
+        self.consumer.try_pop()
+    }
+}
+
+fn create_session_mic_pipe() -> (Arc<SessionMicProducer>, SessionMicConsumer) {
+    let ring = SpscRingBuffer::<MicPcmFrame, MIC_SPSC_CAPACITY>::new();
+    let (prod, cons) = ring.split_owned();
+    let notify = Arc::new(Notify::new());
+    (
+        Arc::new(SessionMicProducer {
+            producer: UnsafeCell::new(prod),
+            lock_flag: AtomicBool::new(false),
+            notify: Arc::clone(&notify),
+            enabled: AtomicBool::new(false),
+        }),
+        SessionMicConsumer {
+            consumer: cons,
+            notify,
+        },
+    )
+}
 
 /// Configuration knobs for `ZbClientRuntime`.
 #[derive(Clone)]
@@ -241,9 +386,11 @@ struct ClientSessionEntry {
     spake2_initiated: bool,
     surface: Arc<SurfaceHandleBinding>,
     input_producer: Arc<SessionInputProducer>,
+    mic_producer: Arc<SessionMicProducer>,
     input_subsystem: RwLock<ClientInputSubsystem>,
     metrics: Arc<SessionMetricsAtomics>,
     input_sent_total: Arc<AtomicU64>,
+    audio_uplink_sent_total: Arc<AtomicU64>,
     release_all_sent: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     io_task: RwLock<Option<JoinHandle<()>>>,
@@ -503,6 +650,31 @@ impl ZbClientRuntime {
         Ok(released)
     }
 
+    /// Enables or disables Client -> Host `0x02` microphone uplink transmission on `session_id`.
+    pub fn set_mic_enabled(&self, session_id: u64, enabled: bool) -> Result<(), FfiError> {
+        let session = self.get_session(session_id)?;
+        session.mic_producer.set_enabled(enabled);
+        Ok(())
+    }
+
+    /// Pushes 48 kHz mono (`channels = 1`) or interleaved stereo (`channels = 2`) `f32` microphone
+    /// PCM samples into the session's lock-free SPSC `0x02` uplink ring buffer.
+    pub fn push_mic_pcm_f32(
+        &self,
+        session_id: u64,
+        channels: u8,
+        samples: &[f32],
+    ) -> Result<usize, FfiError> {
+        let session = self.get_session(session_id)?;
+        session.mic_producer.push_pcm_f32(channels, samples)
+    }
+
+    /// Returns total encrypted `0x02` microphone uplink packets transmitted on `session_id`.
+    pub fn audio_uplink_packets_sent(&self, session_id: u64) -> Result<u64, FfiError> {
+        let session = self.get_session(session_id)?;
+        Ok(session.audio_uplink_sent_total.load(Ordering::Acquire))
+    }
+
     /// Helper to attach a surface given a raw `usize` address (used by FRB v2).
     pub fn attach_native_surface_addr(
         &self,
@@ -635,6 +807,8 @@ impl ZbClientRuntime {
         let input_sent_total = Arc::new(AtomicU64::new(0));
         let (input_producer, input_consumer) =
             create_session_input_pipe(Arc::clone(&ack_cursor_hash), Arc::clone(&input_sent_total));
+        let (mic_producer, mic_consumer) = create_session_mic_pipe();
+        let audio_uplink_sent_total = Arc::new(AtomicU64::new(0));
         let metrics = Arc::new(SessionMetricsAtomics::new(
             session_id,
             link_badge,
@@ -656,19 +830,26 @@ impl ZbClientRuntime {
             spake2_initiated,
             surface: Arc::clone(&surface),
             input_producer: Arc::clone(&input_producer),
+            mic_producer: Arc::clone(&mic_producer),
             input_subsystem: RwLock::new(ClientInputSubsystem::new(config.width, config.height)),
             metrics: Arc::clone(&metrics),
             input_sent_total: Arc::clone(&input_sent_total),
+            audio_uplink_sent_total: Arc::clone(&audio_uplink_sent_total),
             release_all_sent: Arc::clone(&release_all_sent),
             shutdown_tx,
             io_task: RwLock::new(None),
         });
+
+        let audio_uplink = AudioUplinkPipeline::new(path_profile, AudioFrameDuration::Ms10)
+            .map_err(|e| FfiError::ConnectFailed(format!("audio uplink init failed: {e}")))?;
 
         let task_ctx = SessionIoTaskContext {
             entry: Arc::clone(&entry),
             mux,
             crypto_session,
             input_consumer,
+            mic_consumer,
+            audio_uplink,
             ack_cursor_hash,
             present_pipeline,
             audio_coupler,
@@ -793,6 +974,8 @@ struct SessionIoTaskContext {
     mux: Arc<SinglePortMux>,
     crypto_session: MuxCryptoSession,
     input_consumer: SessionInputConsumer,
+    mic_consumer: SessionMicConsumer,
+    audio_uplink: AudioUplinkPipeline,
     ack_cursor_hash: Arc<AtomicU16>,
     present_pipeline: ZeroCopyPresentPipeline,
     audio_coupler: AudioPathCoupler,
@@ -826,6 +1009,7 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
     let mut total_lost_frames = 0u64;
 
     let input_notify = ctx.input_consumer.notifier();
+    let mic_notify = ctx.mic_consumer.notifier();
     let mut telemetry_interval =
         tokio::time::interval(Duration::from_millis(TELEMETRY_TICK_INTERVAL_MS));
     telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -841,6 +1025,9 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
             flush_pending_input_batches(&mut ctx, &mut tx_pool, session_start).await;
             continue;
         }
+        if ctx.mic_consumer.has_pending() {
+            flush_pending_mic_uplink(&mut ctx, &mut tx_pool, session_start).await;
+        }
 
         tokio::select! {
             biased;
@@ -855,6 +1042,11 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
             // Priority 1: `0x03` Realtime input (highest network priority, urgent bypass).
             _ = input_notify.notified() => {
                 flush_pending_input_batches(&mut ctx, &mut tx_pool, session_start).await;
+            }
+
+            // Priority 1.5: `0x02` Client -> Host microphone voice uplink (zero-alloc AEAD TX).
+            _ = mic_notify.notified() => {
+                flush_pending_mic_uplink(&mut ctx, &mut tx_pool, session_start).await;
             }
 
             // Priority 2: Inbound single-port UDP `47990` datagrams (video/audio/cursor/telemetry).
@@ -996,6 +1188,51 @@ async fn run_session_io_loop(mut ctx: SessionIoTaskContext) {
     ctx.entry.release_all_sent.store(true, Ordering::Release);
 }
 
+async fn flush_pending_mic_uplink(
+    ctx: &mut SessionIoTaskContext,
+    tx_pool: &mut ArenaSlabPool,
+    session_start: Instant,
+) {
+    let peer = ctx.crypto_session.active_peer_addr();
+    while let Some(frame) = ctx.mic_consumer.pop() {
+        if !ctx.entry.mic_producer.is_enabled() {
+            continue;
+        }
+        let sample_len = usize::from(frame.sample_count).min(MAX_INTERLEAVED_SAMPLES);
+        let now_us = session_start.elapsed().as_micros() as u64;
+        let send_res = ctx
+            .mux
+            .send_encrypted_from_pool(
+                tx_pool,
+                &mut ctx.crypto_session,
+                ChannelId::AudioStream,
+                false,
+                peer,
+                |dst| {
+                    ctx.audio_uplink
+                        .encode_and_packetize_f32(
+                            frame.channels,
+                            &frame.samples[..sample_len],
+                            now_us,
+                            dst,
+                        )
+                        .map_err(|_| {
+                            MuxError::Proto(zb_proto::ProtoError::BufferTooSmall {
+                                expected: 32,
+                                actual: dst.len(),
+                            })
+                        })
+                },
+            )
+            .await;
+        if send_res.is_ok() {
+            ctx.entry
+                .audio_uplink_sent_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 async fn flush_pending_input_batches(
     ctx: &mut SessionIoTaskContext,
     tx_pool: &mut ArenaSlabPool,
@@ -1061,6 +1298,7 @@ fn handle_zero_rtt_migration(
             .audio_inband_fec_active
             .store(state.inband_fec_active, Ordering::Release);
     }
+    let _ = ctx.audio_uplink.apply_path_profile(new_profile);
     relay_upgrader.on_network_change();
 }
 
@@ -1217,6 +1455,7 @@ fn handle_inbound_telemetry(
             .audio_coupler
             .codec_mut()
             .update_loss_hint(pkt.loss_rate_permille);
+        let _ = ctx.audio_uplink.update_loss_hint(pkt.loss_rate_permille);
     }
 }
 

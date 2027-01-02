@@ -1926,3 +1926,113 @@ async fn p6_high_rtt_15s_cgnat_keepalive_and_zero_hijack() {
     assert_eq!(rejected_forged_count, 5);
     assert_eq!(host_sess.active_peer_addr(), client_mux.local_addr());
 }
+
+#[test]
+fn v014_120hz_gcc_lite_cruise_stability_zero_fps_guard_and_time_normalized_gradient() {
+    use zb_net::ClockSyncTracker;
+
+    // 1. Clean 120Hz Wi-Fi steady stream (~30 Mbps media on 50 Mbps link):
+    //    GCC-lite must settle smoothly in cruise band without sawtooth probing oscillation.
+    let profile = PathProfile::Lan { fec_ratio_pct: 6 };
+    let mut gcc = GccLiteController::new(GccLiteConfig {
+        initial_bitrate_bps: 35_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: 100_000_000,
+        profile,
+        is_wired_lan: false,
+        base_fps_cap: 120,
+    });
+    let mut bitrates = Vec::with_capacity(200);
+    for i in 0..200u64 {
+        let now_ms = i * 50; // 10 seconds at 50ms telemetry cadence
+        let s = CongestionSample {
+            now_ms,
+            owd_us: Some(1_800 + ((i % 4) as i64) * 80),
+            owd_gradient_us: 20,
+            rtt_us: 3_600,
+            rx_bitrate_bps: 30_000_000,
+            loss_rate_permille: 0,
+            burst_loss_x100: 100,
+            decode_p95_us: 1_500,
+            frame_interval_us: 8_333, // 120 Hz
+            data_shards: 10,
+            is_key_or_ltr_frame: false,
+            in_migration_protection: false,
+        };
+        let (dec, allocs) = count_allocs(|| gcc.on_telemetry(&s));
+        assert_eq!(allocs, 0, "GccLiteController::on_telemetry must remain zero-alloc");
+        bitrates.push(dec.target_bitrate_bps);
+        // Steady cruise pacing gain must stay <= 1.15x wire rate (not bursty 1.20x) once cruising.
+        if i >= 20 {
+            let max_expected_pace =
+                ((dec.target_bitrate_bps as f64) * (1.0 + dec.fec_parity_ratio) * 1.15) as u64
+                    + 10_000;
+            assert!(
+                dec.pacing_rate_bps <= max_expected_pace,
+                "120Hz steady cruise pacing too aggressive: pace={} target={}",
+                dec.pacing_rate_bps,
+                dec.target_bitrate_bps
+            );
+        }
+    }
+    let tail_min = *bitrates[20..].iter().min().unwrap();
+    let tail_max = *bitrates[20..].iter().max().unwrap();
+    assert!(
+        tail_max - tail_min <= 4_000_000,
+        "120Hz steady link must not sawtooth-oscillate (min={tail_min}, max={tail_max})"
+    );
+
+    // 2. 0fps / static screen low-motion jitter blip must NOT collapse bitrate to rx_bitrate_bps.
+    let mut idle_gcc = GccLiteController::new(GccLiteConfig {
+        initial_bitrate_bps: 40_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: 100_000_000,
+        profile,
+        is_wired_lan: false,
+        base_fps_cap: 120,
+    });
+    for i in 0..8u64 {
+        let s = CongestionSample {
+            now_ms: i * 50,
+            owd_us: Some(2_000 + (i as i64) * 1_500), // brief 10.5ms jitter ramp
+            owd_gradient_us: 1_500,
+            rtt_us: 12_000,
+            rx_bitrate_bps: 1_000_000, // 0fps static desktop media rate
+            loss_rate_permille: 0,
+            burst_loss_x100: 100,
+            decode_p95_us: 1_200,
+            frame_interval_us: 8_333,
+            data_shards: 4,
+            is_key_or_ltr_frame: false,
+            in_migration_protection: false,
+        };
+        let _ = idle_gcc.on_telemetry(&s);
+    }
+    assert!(
+        idle_gcc.current_target_bitrate_bps() >= 20_000_000,
+        "0fps low-motion jitter blip must not collapse bitrate to 1 Mbps (got {})",
+        idle_gcc.current_target_bitrate_bps()
+    );
+
+    // 3. Time-normalized OWD gradient: identical 20ms/s queue growth produces matching gradients
+    //    at 60Hz (16_667us step) and 120Hz (8_333us step) rather than 2x sensitivity at 120Hz.
+    let mut clk60 = ClockSyncTracker::new();
+    let mut clk120 = ClockSyncTracker::new();
+    let mut g60 = 0i32;
+    let mut g120 = 0i32;
+    for i in 0..10u64 {
+        let t60 = i * 16_667;
+        let q60 = (t60 * 20) / 1_000; // +20 ms per second = +1000 us per 50 ms
+        let (_, g) = clk60.record_owd_sample(t60, t60 + 2_000 + q60);
+        g60 = g;
+
+        let t120 = i * 8_333;
+        let q120 = (t120 * 20) / 1_000;
+        let (_, g2) = clk120.record_owd_sample(t120, t120 + 2_000 + q120);
+        g120 = g2;
+    }
+    assert!(
+        (g60 - g120).abs() <= 80 && (g120 - 2_000).abs() <= 80,
+        "60Hz ({g60}) and 120Hz ({g120}) OWD gradients must match ~2000us/100ms"
+    );
+}

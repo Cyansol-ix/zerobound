@@ -919,6 +919,15 @@ constexpr GUID kCodecApiAvEncCommonMaxBitRate = {
 constexpr GUID kCodecApiAvEncMpvDefaultBPictureCount = {
     0x8D390AAC, 0xDC5C, 0x4200, {0xB5, 0x7F, 0x81, 0x4D, 0x04, 0xBA, 0xBA, 0xB2}
 };
+constexpr GUID kCodecApiAvEncMpvGopSize = {
+    0x95F31B26, 0x95A4, 0x41AA, {0x93, 0x03, 0x24, 0x6A, 0x7F, 0xC6, 0xEE, 0xF1}
+};
+constexpr GUID kCodecApiAvEncCommonBufferSize = {
+    0x0DB96574, 0xB6A4, 0x4C8B, {0x81, 0x06, 0x37, 0x73, 0xDE, 0x03, 0x10, 0xCD}
+};
+constexpr GUID kCodecApiAvEncVideoGradualIntraRefresh = {
+    0x8F347DEE, 0xCB0D, 0x49BA, {0xB4, 0x62, 0xDB, 0x69, 0x27, 0xEE, 0x21, 0x01}
+};
 constexpr GUID kCodecApiAvEncVideoForceKeyFrame = {
     0x398C1B98, 0x8353, 0x475A, {0x9E, 0xF2, 0x8F, 0x26, 0x5D, 0x26, 0x03, 0x45}
 };
@@ -2349,6 +2358,7 @@ struct ZbWinEncoderContext {
                 L"IntraRefreshMBsNumberPerSlot",
                 AmfVarInt64(std::max<int64_t>(1, total_mbs / static_cast<int64_t>(ir_frames))));
             (void)amf_encoder->SetProperty(L"LowLatencyInternal", AmfVarBool(true));
+            (void)amf_encoder->SetProperty(L"IDRPeriod", AmfVarInt64(0));  // Infinite GOP; on-demand IDR only
             (void)amf_encoder->SetProperty(L"TargetBitrate", AmfVarInt64(avg_bps));
             (void)amf_encoder->SetProperty(L"PeakBitrate", AmfVarInt64(peak_bps));
             (void)amf_encoder->SetProperty(L"VBVBufferSize", AmfVarInt64(vbv_bits));
@@ -2363,6 +2373,7 @@ struct ZbWinEncoderContext {
             (void)amf_encoder->SetProperty(L"Av1MaxNumRefFrames", AmfVarInt64(cfg.enable_ltr ? 2 : 1));
             (void)amf_encoder->SetProperty(L"Av1ColorBitDepth", AmfVarInt64(is_10bit ? 10 : 8));
             (void)amf_encoder->SetProperty(L"Av1HeaderInsertionMode", AmfVarInt64(1));
+            (void)amf_encoder->SetProperty(L"Av1GopsPerIDR", AmfVarInt64(0));  // Infinite GOP; on-demand IDR only
             (void)amf_encoder->SetProperty(L"Av1TargetBitrate", AmfVarInt64(avg_bps));
             (void)amf_encoder->SetProperty(L"Av1PeakBitrate", AmfVarInt64(peak_bps));
             (void)amf_encoder->SetProperty(L"Av1VBVBufferSize", AmfVarInt64(vbv_bits));
@@ -2695,6 +2706,22 @@ struct ZbWinEncoderContext {
 
             v.ulVal = std::max(cfg.bitrate_kbps, cfg.max_bitrate_kbps) * 1000u;
             (void)mf_codec_api->SetValue(&kCodecApiAvEncCommonMaxBitRate, &v);
+
+            // Prevent MFT default 30-60 frame periodic IDR bursts (0.25-0.5s periodic stutter at 120Hz).
+            const uint32_t fps_clamped = std::max(15u, cfg.fps);
+            v.ulVal = fps_clamped * 300u;
+            (void)mf_codec_api->SetValue(&kCodecApiAvEncMpvGopSize, &v);
+
+            // Tight ~2-frame HRD/CPB buffer in bytes to eliminate micro-burst queue spikes.
+            const uint32_t cpb_bytes = std::max<uint32_t>(
+                (std::max(500u, cfg.bitrate_kbps) * 1000u) / (fps_clamped * 4u),
+                65536u);
+            v.ulVal = cpb_bytes;
+            (void)mf_codec_api->SetValue(&kCodecApiAvEncCommonBufferSize, &v);
+
+            // Best-effort Gradual Intra-Refresh so keyframe recovery avoids giant IDR spikes.
+            v.ulVal = std::max<uint32_t>(1u, cfg.intra_refresh_frames ? cfg.intra_refresh_frames : 10u);
+            (void)mf_codec_api->SetValue(&kCodecApiAvEncVideoGradualIntraRefresh, &v);
         }
 
         const UINT64 frame_size = (static_cast<UINT64>(cfg.width) << 32) | cfg.height;

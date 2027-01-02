@@ -26,6 +26,7 @@ const FRAME_TYPE_AUDIO_DOWN: u8 = 0x07;
 const FRAME_TYPE_AUDIO_UP: u8 = 0x08;
 
 const AUDIO_CODEC_PCM16: u8 = 1;
+const AUDIO_CODEC_ZB_LOWDELAY: u8 = 2;
 const AUDIO_FLAG_STATUS_JSON: u8 = 0x80;
 const MAX_AUDIO_UP_BYTES: usize = 16_384;
 
@@ -46,112 +47,18 @@ pub(crate) fn fnv1a_64_clip(kind: u8, data: &[u8]) -> u64 {
 
 /// Maps USB HID Usage Page 0x07 scancodes (including full Numpad, F1-F24, navigation, modifiers,
 /// and extended keys) to exact `(Windows VK, PS/2 Set-1 Hardware ScanCode, KEYEVENTF_EXTENDEDKEY)`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// Backed by `zb_input::hid_to_win_key` as the single cross-crate source of truth.
+#[cfg(test)]
 pub(crate) fn hid_to_win_vk_scan_pure(hid: u16) -> (u16, u16, bool) {
-    match hid {
-        0x04 => (0x41, 0x1E, false), // A
-        0x05 => (0x42, 0x30, false), // B
-        0x06 => (0x43, 0x2E, false), // C
-        0x07 => (0x44, 0x20, false), // D
-        0x08 => (0x45, 0x12, false), // E
-        0x09 => (0x46, 0x21, false), // F
-        0x0A => (0x47, 0x22, false), // G
-        0x0B => (0x48, 0x23, false), // H
-        0x0C => (0x49, 0x17, false), // I
-        0x0D => (0x4A, 0x24, false), // J
-        0x0E => (0x4B, 0x25, false), // K
-        0x0F => (0x4C, 0x26, false), // L
-        0x10 => (0x4D, 0x32, false), // M
-        0x11 => (0x4E, 0x31, false), // N
-        0x12 => (0x4F, 0x18, false), // O
-        0x13 => (0x50, 0x19, false), // P
-        0x14 => (0x51, 0x10, false), // Q
-        0x15 => (0x52, 0x13, false), // R
-        0x16 => (0x53, 0x1F, false), // S
-        0x17 => (0x54, 0x14, false), // T
-        0x18 => (0x55, 0x16, false), // U
-        0x19 => (0x56, 0x2F, false), // V
-        0x1A => (0x57, 0x11, false), // W
-        0x1B => (0x58, 0x2D, false), // X
-        0x1C => (0x59, 0x15, false), // Y
-        0x1D => (0x5A, 0x2C, false), // Z
-        0x1E => (0x31, 0x02, false), // 1
-        0x1F => (0x32, 0x03, false), // 2
-        0x20 => (0x33, 0x04, false), // 3
-        0x21 => (0x34, 0x05, false), // 4
-        0x22 => (0x35, 0x06, false), // 5
-        0x23 => (0x36, 0x07, false), // 6
-        0x24 => (0x37, 0x08, false), // 7
-        0x25 => (0x38, 0x09, false), // 8
-        0x26 => (0x39, 0x0A, false), // 9
-        0x27 => (0x30, 0x0B, false), // 0
-        0x28 => (0x0D, 0x1C, false), // Return
-        0x29 => (0x1B, 0x01, false), // Escape
-        0x2A => (0x08, 0x0E, false), // Backspace
-        0x2B => (0x09, 0x0F, false), // Tab
-        0x2C => (0x20, 0x39, false), // Space
-        0x2D => (0xBD, 0x0C, false), // -
-        0x2E => (0xBB, 0x0D, false), // =
-        0x2F => (0xDB, 0x1A, false), // [
-        0x30 => (0xDD, 0x1B, false), // ]
-        0x31 => (0xDC, 0x2B, false), // \
-        0x33 => (0xBA, 0x27, false), // ;
-        0x34 => (0xDE, 0x28, false), // '
-        0x35 => (0xC0, 0x29, false), // `
-        0x36 => (0xBC, 0x33, false), // ,
-        0x37 => (0xBE, 0x34, false), // .
-        0x38 => (0xBF, 0x35, false), // /
-        0x39 => (0x14, 0x3A, false), // CapsLock
-        0x3A..=0x43 => (0x70 + (hid - 0x3A), 0x3B + (hid - 0x3A), false), // F1-F10
-        0x44 => (0x7A, 0x57, false), // F11
-        0x45 => (0x7B, 0x58, false), // F12
-        0x46 => (0x2C, 0x37, true),  // PrintScreen (VK_SNAPSHOT)
-        0x47 => (0x91, 0x46, false), // ScrollLock (VK_SCROLL)
-        0x48 => (0x13, 0x45, false), // Pause (VK_PAUSE)
-        0x49 => (0x2D, 0x52, true),  // Insert
-        0x4A => (0x24, 0x47, true),  // Home
-        0x4B => (0x21, 0x49, true),  // PageUp (VK_PRIOR)
-        0x4C => (0x2E, 0x53, true),  // Delete
-        0x4D => (0x23, 0x4F, true),  // End
-        0x4E => (0x22, 0x51, true),  // PageDown (VK_NEXT)
-        0x4F => (0x27, 0x4D, true),  // Right Arrow
-        0x50 => (0x25, 0x4B, true),  // Left Arrow
-        0x51 => (0x28, 0x50, true),  // Down Arrow
-        0x52 => (0x26, 0x48, true),  // Up Arrow
-        0x53 => (0x90, 0x45, true),  // NumLock (VK_NUMLOCK)
-        0x54 => (0x6F, 0x35, true),  // Keypad / (VK_DIVIDE)
-        0x55 => (0x6A, 0x37, false), // Keypad * (VK_MULTIPLY)
-        0x56 => (0x6D, 0x4A, false), // Keypad - (VK_SUBTRACT)
-        0x57 => (0x6B, 0x4E, false), // Keypad + (VK_ADD)
-        0x58 => (0x0D, 0x1C, true),  // Keypad Enter (VK_RETURN + EXTENDED)
-        0x59 => (0x61, 0x4F, false), // Keypad 1
-        0x5A => (0x62, 0x50, false), // Keypad 2
-        0x5B => (0x63, 0x51, false), // Keypad 3
-        0x5C => (0x64, 0x4B, false), // Keypad 4
-        0x5D => (0x65, 0x4C, false), // Keypad 5
-        0x5E => (0x66, 0x4D, false), // Keypad 6
-        0x5F => (0x67, 0x47, false), // Keypad 7
-        0x60 => (0x68, 0x48, false), // Keypad 8
-        0x61 => (0x69, 0x49, false), // Keypad 9
-        0x62 => (0x60, 0x52, false), // Keypad 0
-        0x63 => (0x6E, 0x53, false), // Keypad .
-        0x64 => (0xE2, 0x56, false), // Non-US \ (VK_OEM_102)
-        0x65 => (0x5D, 0x5D, true),  // Application / Context Menu (VK_APPS)
-        0x67 => (0xBB, 0x59, false), // Keypad =
-        0x68..=0x73 => (0x7C + (hid - 0x68), 0x64 + (hid - 0x68), false), // F13-F24
-        0xE0 => (0xA2, 0x1D, false), // LCtrl
-        0xE1 => (0xA0, 0x2A, false), // LShift
-        0xE2 => (0xA4, 0x38, false), // LAlt
-        0xE3 => (0x5B, 0x5B, true),  // LWin
-        0xE4 => (0xA3, 0x1D, true),  // RCtrl
-        0xE5 => (0xA1, 0x36, false), // RShift
-        0xE6 => (0xA5, 0x38, true),  // RAlt
-        0xE7 => (0x5C, 0x5C, true),  // RWin
-        _ => (0, 0, false),
+    if hid > u16::from(u8::MAX) {
+        return (0, 0, false);
+    }
+    match zb_input::hid_to_win_key(zb_input::HidKeyCode(hid as u8)) {
+        Some(m) => (m.vk, m.scancode, m.extended),
+        None => (0, 0, false),
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[cfg(test)]
 pub(crate) fn hid_to_win_vk_pure(hid: u16) -> (u16, bool) {
     let (vk, _scan, ext) = hid_to_win_vk_scan_pure(hid);
@@ -159,117 +66,13 @@ pub(crate) fn hid_to_win_vk_pure(hid: u16) -> (u16, bool) {
 }
 
 /// Maps USB HID Usage Page 0x07 scancodes to macOS CoreGraphics virtual keycodes (`CGKeyCode`).
+/// Backed by `zb_input::hid_to_mac_keycode` as the single cross-crate source of truth.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn hid_to_mac_keycode_pure(hid: u16) -> Option<u16> {
-    let code = match hid {
-        0x04 => 0x00,
-        0x05 => 0x0B,
-        0x06 => 0x08,
-        0x07 => 0x02,
-        0x08 => 0x0E,
-        0x09 => 0x03,
-        0x0A => 0x05,
-        0x0B => 0x04,
-        0x0C => 0x22,
-        0x0D => 0x26,
-        0x0E => 0x28,
-        0x0F => 0x25,
-        0x10 => 0x2E,
-        0x11 => 0x2D,
-        0x12 => 0x1F,
-        0x13 => 0x23,
-        0x14 => 0x0C,
-        0x15 => 0x0F,
-        0x16 => 0x01,
-        0x17 => 0x11,
-        0x18 => 0x20,
-        0x19 => 0x09,
-        0x1A => 0x0D,
-        0x1B => 0x07,
-        0x1C => 0x10,
-        0x1D => 0x06,
-        0x1E => 0x12,
-        0x1F => 0x13,
-        0x20 => 0x14,
-        0x21 => 0x15,
-        0x22 => 0x17,
-        0x23 => 0x16,
-        0x24 => 0x1A,
-        0x25 => 0x1C,
-        0x26 => 0x19,
-        0x27 => 0x1D,
-        0x28 => 0x24,
-        0x29 => 0x35,
-        0x2A => 0x33,
-        0x2B => 0x30,
-        0x2C => 0x31,
-        0x2D => 0x1B,
-        0x2E => 0x18,
-        0x2F => 0x21,
-        0x30 => 0x1E,
-        0x31 => 0x2A,
-        0x33 => 0x29,
-        0x34 => 0x27,
-        0x35 => 0x32,
-        0x36 => 0x2B,
-        0x37 => 0x2F,
-        0x38 => 0x2C,
-        0x39 => 0x39,
-        0x3A => 0x7A,
-        0x3B => 0x78,
-        0x3C => 0x63,
-        0x3D => 0x76,
-        0x3E => 0x60,
-        0x3F => 0x61,
-        0x40 => 0x62,
-        0x41 => 0x64,
-        0x42 => 0x65,
-        0x43 => 0x6D,
-        0x44 => 0x67,
-        0x45 => 0x6F,
-        0x46 => 0x69,
-        0x47 => 0x6B,
-        0x48 => 0x71,
-        0x49 => 0x72,
-        0x4A => 0x73,
-        0x4B => 0x74,
-        0x4C => 0x75,
-        0x4D => 0x77,
-        0x4E => 0x79,
-        0x4F => 0x7C,
-        0x50 => 0x7B,
-        0x51 => 0x7D,
-        0x52 => 0x7E,
-        0x53 => 0x47,
-        0x54 => 0x4B,
-        0x55 => 0x43,
-        0x56 => 0x4E,
-        0x57 => 0x45,
-        0x58 => 0x4C,
-        0x59 => 0x53,
-        0x5A => 0x54,
-        0x5B => 0x55,
-        0x5C => 0x56,
-        0x5D => 0x57,
-        0x5E => 0x58,
-        0x5F => 0x59,
-        0x60 => 0x5B,
-        0x61 => 0x5C,
-        0x62 => 0x52,
-        0x63 => 0x41,
-        0x64 => 0x0A,
-        0x67 => 0x51,
-        0xE0 => 0x3B,
-        0xE1 => 0x38,
-        0xE2 => 0x3A,
-        0xE3 => 0x37,
-        0xE4 => 0x3E,
-        0xE5 => 0x3C,
-        0xE6 => 0x3D,
-        0xE7 => 0x36,
-        _ => return None,
-    };
-    Some(code)
+    if hid > u16::from(u8::MAX) {
+        return None;
+    }
+    zb_input::hid_to_mac_keycode(zb_input::HidKeyCode(hid as u8))
 }
 
 struct ClipboardAntiLoop {
@@ -304,6 +107,15 @@ const INPUT_MOUSE_BTN: u8 = 2;
 const INPUT_MOUSE_WHEEL: u8 = 3;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const INPUT_KEY: u8 = 4;
+#[cfg(target_os = "windows")]
+const INPUT_SYNC_LOCK_STATE: u8 = 10;
+
+#[cfg(target_os = "windows")]
+const HOST_OS_NAME: &str = "windows";
+#[cfg(target_os = "macos")]
+const HOST_OS_NAME: &str = "macos";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const HOST_OS_NAME: &str = "linux";
 /// Maps normalized `(0..=65535)` cursor coords on the captured monitor `(origin_x, origin_y,
 /// cap_w, cap_h)` into exact Windows `SendInput` `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
 /// `(0..=65535)` coordinates across virtual desktop `(vx, vy, vw, vh)`.
@@ -483,6 +295,7 @@ const INPUT_SET_QUALITY: u8 = 6;
 const INPUT_REQUEST_IDR: u8 = 7;
 const INPUT_SET_SUPER_SCREEN: u8 = 8;
 const INPUT_SET_AUDIO_CONFIG: u8 = 9;
+const INPUT_SEND_SAS: u8 = 11;
 
 /// Spawns the live host TCP listener on `0.0.0.0:<port>` until `shutdown_rx` signals exit.
 pub async fn run_live_host_listener(
@@ -507,6 +320,7 @@ pub async fn run_live_host_listener(
                 match accepted {
                     Ok((stream, peer)) => {
                         let _ = stream.set_nodelay(true);
+                        tune_live_tcp_send_buffer(&stream);
                         let ipc = Arc::clone(&ipc_server);
                         tokio::spawn(async move {
                             tracing::info!(%peer, "incoming live remote session");
@@ -525,6 +339,59 @@ pub async fn run_live_host_listener(
                 }
             }
         }
+    }
+}
+
+/// Enlarges the live TCP socket `SO_SNDBUF` to `2 MiB` so 120Hz/144Hz H.264 bursts never
+/// stall inside the default 64 KiB kernel send buffer and trigger IDR backpressure storms.
+fn tune_live_tcp_send_buffer(stream: &TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let snd_buf: libc::c_int = 2 * 1024 * 1024;
+        // SAFETY: `fd` is a valid live TCP socket and `snd_buf` points to an initialized `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&snd_buf as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+        }
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_SNDBUF: i32 = 0x1001;
+        let raw_sock = stream.as_raw_socket() as usize;
+        let snd_buf: i32 = 2 * 1024 * 1024;
+        // SAFETY: `raw_sock` is a live WinSock TCP handle and `snd_buf` is a 4-byte integer.
+        unsafe {
+            let _ = setsockopt(
+                raw_sock,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&snd_buf as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            );
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = stream;
     }
 }
 
@@ -607,6 +474,12 @@ async fn handle_live_client(
         let mut hdr = [0u8; 10];
         let mut active_file: Option<ActiveIncomingFile> = None;
         let mut file_buf: Vec<u8> = Vec::new();
+        let mut mic_lowdelay_rx = zb_audio::AudioUplinkReceiver::new(
+            zb_proto::PathProfile::default(),
+            zb_audio::AudioFrameDuration::Ms10,
+        )
+        .ok();
+        let mut mic_decode_stereo = [0.0f32; zb_audio::MAX_INTERLEAVED_SAMPLES];
         loop {
             if reader.read_exact(&mut hdr).await.is_err() {
                 break;
@@ -666,7 +539,8 @@ async fn handle_live_client(
                         tokio::task::spawn_blocking(move || {
                             let route = platform::mic_route_info();
                             let status_json = format!(
-                                "{{\"audioSupported\":{},\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                                "{{\"hostOs\":\"{}\",\"audioSupported\":{},\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                                HOST_OS_NAME,
                                 platform::audio_supported(),
                                 route.0,
                                 route.1.replace('\\', "\\\\").replace('"', "\\\"")
@@ -685,6 +559,10 @@ async fn handle_live_client(
                             status_pkt.extend_from_slice(status_json.as_bytes());
                             let _ = status_tx.try_send(status_pkt);
                         });
+                    } else if kind == INPUT_SEND_SAS {
+                        // Remote Ctrl+Alt+Del (SendSAS) penetration: execute on blocking pool
+                        // so input_task never stalls; delegates to Session 0 zb-service pipe if needed.
+                        tokio::task::spawn_blocking(platform::trigger_send_sas);
                     } else {
                         let (cur_w, cur_h) = platform::screen_dimensions();
                         platform::inject_input(kind, a, b, cur_w, cur_h);
@@ -807,11 +685,31 @@ async fn handle_live_client(
                     if reader.read_exact(&mut pcm_buf).await.is_err() {
                         break;
                     }
-                    if cfg_mic.load(std::sync::atomic::Ordering::Acquire)
-                        && (codec_ch & 0x0F) == AUDIO_CODEC_PCM16
-                    {
+                    if cfg_mic.load(std::sync::atomic::Ordering::Acquire) {
+                        let codec_id = codec_ch & 0x0F;
                         let channels = ((codec_ch >> 4) & 0x0F).clamp(1, 2);
-                        let _ = mic_up_tx.try_send((channels, pcm_buf));
+                        if codec_id == AUDIO_CODEC_PCM16 {
+                            let _ = mic_up_tx.try_send((channels, pcm_buf));
+                        } else if codec_id == AUDIO_CODEC_ZB_LOWDELAY {
+                            if let Some(ref mut dec) = mic_lowdelay_rx {
+                                if let Ok((n_stereo, _)) =
+                                    dec.decode_uplink_packet(&pcm_buf, false, &mut mic_decode_stereo)
+                                {
+                                    if n_stereo > 0 {
+                                        let out_bytes = (n_stereo / 2) * usize::from(channels) * 2;
+                                        let mut out_pcm = vec![0u8; out_bytes];
+                                        if let Ok(written) = zb_audio::f32_stereo_to_pcm16_le(
+                                            &mic_decode_stereo[..n_stereo],
+                                            channels,
+                                            &mut out_pcm,
+                                        ) {
+                                            out_pcm.truncate(written);
+                                            let _ = mic_up_tx.try_send((channels, out_pcm));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 FRAME_TYPE_PING => {
@@ -830,7 +728,9 @@ async fn handle_live_client(
     let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let next_tick_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u64, u8, Vec<u8>)>(4);
+    // Larger 12-frame buffer absorbs transient Wi-Fi micro-bursts at 120Hz without
+    // triggering self-sustaining IDR storms while preserving low-latency drop behavior.
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u64, u8, Vec<u8>)>(12);
     let session_start = Instant::now();
 
     let mut capture_handles = Vec::new();
@@ -2292,6 +2192,8 @@ mod platform {
     ) -> Option<std::thread::JoinHandle<()>> {
         None
     }
+
+    pub fn trigger_send_sas() {}
 }
 
 #[cfg(target_os = "windows")]
@@ -2342,7 +2244,10 @@ mod platform {
         fn GetSystemMetrics(index: i32) -> i32;
         fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
-        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+        fn GetKeyState(n_virt_key: i32) -> i16;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn mouse_event(dw_flags: u32, dx: i32, dy: i32, dw_data: u32, dw_extra_info: usize);
         fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
@@ -2513,6 +2418,10 @@ mod platform {
 
     pub fn capture_screen_frame(max_width: u32, quality_pct: u32) -> Option<Vec<u8>> {
         ensure_gdiplus();
+        // Bind calling thread to active WinSta0 input desktop (Winlogon/UAC or Default)
+        // so layered system dialogs and UAC secure desktops remain visible in GDI fallback.
+        sync_thread_to_input_desktop();
+        const SRCCOPY_CAPTUREBLT: u32 = 0x40CC_0020; // SRCCOPY | CAPTUREBLT for WS_EX_LAYERED popups
         const CLSID_JPEG: Guid = Guid {
             data1: 0x557C_F401,
             data2: 0x1A04,
@@ -2553,8 +2462,18 @@ mod platform {
             }
             let old = SelectObject(hdc_mem, hbm);
             if w == src_w && h == src_h {
-                // Fast 1:1 BitBlt avoids expensive HALFTONE resampling on full-res capture.
-                let _ = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, 0x00CC_0020);
+                // Fast 1:1 BitBlt + CAPTUREBLT captures layered system popups & UAC dimmers.
+                let _ = BitBlt(
+                    hdc_mem,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    hdc_screen,
+                    0,
+                    0,
+                    SRCCOPY_CAPTUREBLT,
+                );
             } else {
                 // COLORONCOLOR (3) is 3x faster than HALFTONE for real-time 60 FPS scaling.
                 let _ = SetStretchBltMode(hdc_mem, 3);
@@ -2569,7 +2488,7 @@ mod platform {
                     0,
                     src_w as i32,
                     src_h as i32,
-                    0x00CC_0020,
+                    SRCCOPY_CAPTUREBLT,
                 );
             }
             SelectObject(hdc_mem, old);
@@ -2739,15 +2658,63 @@ mod platform {
         }
     }
 
+    fn build_win_key_input(mapping: zb_input::WinKeyMapping, pressed: bool) -> WinInput {
+        const INPUT_KEYBOARD: u32 = 1;
+        const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+        const KEYEVENTF_SCANCODE: u32 = 0x0008;
+
+        let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
+        if mapping.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let (w_vk, w_scan) = if mapping.use_scancode && mapping.scancode != 0 {
+            flags |= KEYEVENTF_SCANCODE;
+            (0u16, mapping.scancode)
+        } else {
+            (mapping.vk, mapping.scancode)
+        };
+        WinInput {
+            r#type: INPUT_KEYBOARD,
+            u: InputUnion {
+                ki: std::mem::ManuallyDrop::new(KeybdInput {
+                    w_vk,
+                    w_scan,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                }),
+            },
+        }
+    }
+
+    fn query_win_caps_lock_on() -> bool {
+        const VK_CAPITAL: i32 = 0x14;
+        // SAFETY: Attaching briefly to the foreground window thread ensures `GetKeyState`
+        // reflects the live interactive CapsLock toggle bit even from a headless worker thread.
+        unsafe {
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let state = GetKeyState(VK_CAPITAL);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            (state & 0x0001) != 0
+        }
+    }
+
     pub fn release_held_inputs() {
         const INPUT_MOUSE: u32 = 0;
-        const INPUT_KEYBOARD: u32 = 1;
         const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
         const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
         const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
         const MOUSEEVENTF_XUP: u32 = 0x0100;
-        const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
-        const KEYEVENTF_KEYUP: u32 = 0x0002;
 
         let mask = HELD_MOUSE_MASK.swap(0, std::sync::atomic::Ordering::AcqRel);
         let btns: [(u8, u32, u32); 5] = [
@@ -2785,32 +2752,13 @@ mod platform {
             Err(_) => Vec::new(),
         };
         for hid in keys.into_iter().rev() {
-            let (vk, fixed_scan, is_extended) = hid_to_win_vk_scan_pure(hid);
-            if vk == 0 {
+            if hid > u16::from(u8::MAX) {
                 continue;
             }
-            let scan = if fixed_scan != 0 {
-                fixed_scan
-            } else {
-                // SAFETY: Pure read-only Win32 virtual-key lookup.
-                unsafe { MapVirtualKeyW(u32::from(vk), 0) as u16 }
+            let Some(mapping) = zb_input::hid_to_win_key(zb_input::HidKeyCode(hid as u8)) else {
+                continue;
             };
-            let mut flags = KEYEVENTF_KEYUP;
-            if is_extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            let inp = WinInput {
-                r#type: INPUT_KEYBOARD,
-                u: InputUnion {
-                    ki: std::mem::ManuallyDrop::new(KeybdInput {
-                        w_vk: vk,
-                        w_scan: scan,
-                        dw_flags: flags,
-                        time: 0,
-                        dw_extra_info: 0,
-                    }),
-                },
-            };
+            let inp = build_win_key_input(mapping, false);
             // SAFETY: Valid Win32 `INPUT` struct releasing a previously held key.
             unsafe {
                 let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
@@ -2835,7 +2783,6 @@ mod platform {
         };
 
         const INPUT_MOUSE: u32 = 0;
-        const INPUT_KEYBOARD: u32 = 1;
         const MOUSEEVENTF_MOVE: u32 = 0x0001;
         const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
         const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
@@ -2849,8 +2796,6 @@ mod platform {
         const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
         const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
         const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
-        const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
-        const KEYEVENTF_KEYUP: u32 = 0x0002;
         const SM_XVIRTUALSCREEN: i32 = 76;
         const SM_YVIRTUALSCREEN: i32 = 77;
         const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -3151,10 +3096,9 @@ mod platform {
             }
             INPUT_KEY => {
                 let hid = (a & 0xFF) as u16;
-                let (vk, fixed_scan, is_extended) = hid_to_win_vk_scan_pure(hid);
-                if vk == 0 {
+                let Some(mapping) = zb_input::hid_to_win_key(zb_input::HidKeyCode(hid as u8)) else {
                     return;
-                }
+                };
                 if let Ok(mut g) = HELD_KEY_HIDS.lock() {
                     if b != 0 {
                         if !g.contains(&hid) {
@@ -3164,28 +3108,40 @@ mod platform {
                         g.retain(|&k| k != hid);
                     }
                 }
-                let scan = if fixed_scan != 0 {
-                    fixed_scan
-                } else {
-                    // SAFETY: `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC=0)` is a pure read-only lookup.
-                    unsafe { MapVirtualKeyW(u32::from(vk), 0) as u16 }
-                };
-                let mut flags = if b == 0 { KEYEVENTF_KEYUP } else { 0 };
-                if is_extended {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
+                build_win_key_input(mapping, b != 0)
+            }
+            INPUT_SYNC_LOCK_STATE => {
+                let lock_bits = (a & 0xFF) as u8;
+                let valid_mask = (b & 0xFF) as u8;
+                if (valid_mask & zb_input::LOCK_KEY_CAPS_LOCK) != 0 {
+                    let desired_caps = (lock_bits & zb_input::LOCK_KEY_CAPS_LOCK) != 0;
+                    let host_caps = query_win_caps_lock_on();
+                    if let Some(pulse) = zb_input::reconcile_caps_lock_state(desired_caps, host_caps) {
+                        if let Some(caps_map) = zb_input::hid_to_win_key(zb_input::hid::CAPS_LOCK) {
+                            let inputs = [
+                                build_win_key_input(caps_map, pulse[0].pressed),
+                                build_win_key_input(caps_map, pulse[1].pressed),
+                            ];
+                            // SAFETY: `inputs` is a 2-element initialized Win32 `INPUT` array.
+                            unsafe {
+                                if SendInput(
+                                    2,
+                                    inputs.as_ptr(),
+                                    std::mem::size_of::<WinInput>() as i32,
+                                ) == 0
+                                {
+                                    sync_thread_to_input_desktop();
+                                    let _ = SendInput(
+                                        2,
+                                        inputs.as_ptr(),
+                                        std::mem::size_of::<WinInput>() as i32,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-                WinInput {
-                    r#type: INPUT_KEYBOARD,
-                    u: InputUnion {
-                        ki: std::mem::ManuallyDrop::new(KeybdInput {
-                            w_vk: vk,
-                            w_scan: scan,
-                            dw_flags: flags,
-                            time: 0,
-                            dw_extra_info: 0,
-                        }),
-                    },
-                }
+                return;
             }
             _ => return,
         };
@@ -3523,8 +3479,11 @@ mod platform {
                         let raw_len = route_buf.iter().position(|&b| b == 0).unwrap_or(route_buf.len());
                         let (rkind, rdev) =
                             parse_route_tag(std::str::from_utf8(&route_buf[..raw_len]).unwrap_or(""));
+                        let mic_active = rkind != "none";
                         let status_json = format!(
-                            "{{\"audioSupported\":true,\"micActive\":true,\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                            "{{\"hostOs\":\"{}\",\"audioSupported\":true,\"micRequested\":true,\"micActive\":{},\"micRoute\":\"{}\",\"micDevice\":\"{}\"}}",
+                            HOST_OS_NAME,
+                            mic_active,
                             rkind,
                             rdev.replace('\\', "\\\\").replace('"', "\\\"")
                         );
@@ -3662,6 +3621,41 @@ mod platform {
                 let mut cur_br = init_br;
                 let mut cur_super = init_super;
                 let mut out_buf = vec![0u8; 4 * 1024 * 1024];
+                let mut last_drop_idr = Instant::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or_else(Instant::now);
+                let mut waiting_for_recovery_idr = false;
+                let mut pending_deferred_idr = false;
+                let pace_epoch = Instant::now();
+                let mut next_deadline_ns: u64 = 0;
+                let mut fps_rem_acc: u64 = 0;
+
+                // Zero-allocation Annex-B scanner checking for IDR slice (NAL type 5) or SPS (7).
+                let is_annexb_idr = |buf: &[u8]| -> bool {
+                    let mut i = 0usize;
+                    while i + 4 <= buf.len() {
+                        if buf[i] == 0 && buf[i + 1] == 0 {
+                            let nal_idx = if buf[i + 2] == 1 {
+                                i + 3
+                            } else if i + 4 < buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                                i + 4
+                            } else {
+                                i += 1;
+                                continue;
+                            };
+                            if nal_idx < buf.len() {
+                                let nal_type = buf[nal_idx] & 0x1F;
+                                if nal_type == 5 || nal_type == 7 {
+                                    return true;
+                                }
+                                i = nal_idx + 1;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                    false
+                };
 
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let frame_start = Instant::now();
@@ -3711,6 +3705,11 @@ mod platform {
                         cur_br = want_br;
                     }
 
+                    if pending_deferred_idr && last_drop_idr.elapsed() >= Duration::from_secs(1) {
+                        pending_deferred_idr = false;
+                        last_drop_idr = Instant::now();
+                        force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let need_idr = force_idr.swap(false, std::sync::atomic::Ordering::Relaxed);
                     let timeout_ms = (1000 / cur_fps).clamp(4, 33);
                     // SAFETY: `enc` is non-null and `out_buf` has `out_buf.len()` writable bytes.
@@ -3724,26 +3723,71 @@ mod platform {
                         )
                     };
                     if n > 0 {
-                        let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        let payload = out_buf[..n as usize].to_vec();
-                        match tx.try_send((seq, FRAME_TYPE_H264, payload)) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                // Never let a dropped P-frame corrupt the next 10s GOP!
+                        let frame_slice = &out_buf[..n as usize];
+                        let frame_is_idr = need_idr || is_annexb_idr(frame_slice);
+                        if waiting_for_recovery_idr && !frame_is_idr {
+                            // Never forward orphaned P-frames after a queue drop against a 5-min GOP;
+                            // wait cleanly until the debounced recovery IDR is produced.
+                            if !pending_deferred_idr && last_drop_idr.elapsed() >= Duration::from_secs(1) {
+                                last_drop_idr = Instant::now();
                                 force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                        let target_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
-                        if let Some(remaining) = target_interval.checked_sub(frame_start.elapsed()) {
-                            let rem_us = remaining.as_micros().min(50_000) as i64;
-                            if let Some(pace_fn) = pace_us_fn {
-                                // SAFETY: High-resolution waitable timer avoids Win11 15.6ms Sleep stall.
-                                unsafe {
-                                    pace_fn(rem_us);
+                        } else {
+                            let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            let payload = frame_slice.to_vec();
+                            match tx.try_send((seq, FRAME_TYPE_H264, payload)) {
+                                Ok(()) => {
+                                    if frame_is_idr {
+                                        waiting_for_recovery_idr = false;
+                                        pending_deferred_idr = false;
+                                    }
                                 }
-                            } else {
-                                std::thread::sleep(remaining);
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                    // Always gate subsequent P-frames until a recovery IDR succeeds,
+                                    // while debouncing IDR emission to >= 1.0s to prevent stutter storms.
+                                    waiting_for_recovery_idr = true;
+                                    if last_drop_idr.elapsed() >= Duration::from_secs(1) {
+                                        last_drop_idr = Instant::now();
+                                        pending_deferred_idr = false;
+                                        force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    } else {
+                                        pending_deferred_idr = true;
+                                    }
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
+                        // Exact Bresenham nanosecond cadence (e.g. 8_333_333.33 ns at 120Hz)
+                        // anchored to a monotonic schedule rather than post-VBlank relative sleep
+                        // to eliminate periodic beat-frequency frame drops.
+                        let fps64 = u64::from(cur_fps.max(15));
+                        let base_ns = 1_000_000_000u64 / fps64;
+                        let rem_ns = 1_000_000_000u64 % fps64;
+                        fps_rem_acc = fps_rem_acc.saturating_add(rem_ns);
+                        let extra_ns = if fps_rem_acc >= fps64 {
+                            fps_rem_acc -= fps64;
+                            1u64
+                        } else {
+                            0u64
+                        };
+                        let step_ns = base_ns + extra_ns;
+                        let now_ns = pace_epoch.elapsed().as_nanos() as u64;
+                        if next_deadline_ns == 0 || now_ns > next_deadline_ns.saturating_add(step_ns * 2) {
+                            next_deadline_ns = now_ns.saturating_add(step_ns);
+                        } else {
+                            next_deadline_ns = next_deadline_ns.saturating_add(step_ns);
+                        }
+                        if next_deadline_ns > now_ns {
+                            let rem_us = ((next_deadline_ns - now_ns) / 1_000).min(50_000) as i64;
+                            if rem_us >= 200 {
+                                if let Some(pace_fn) = pace_us_fn {
+                                    // SAFETY: High-resolution waitable timer avoids Win11 15.6ms Sleep stall.
+                                    unsafe {
+                                        pace_fn(rem_us);
+                                    }
+                                } else {
+                                    std::thread::sleep(Duration::from_micros(rem_us as u64));
+                                }
                             }
                         }
                     } else if n < 0 {
@@ -3774,6 +3818,41 @@ mod platform {
                 }
             })
             .ok()
+    }
+
+    /// Triggers Windows `SendSAS(FALSE)` (`Ctrl+Alt+Del`) directly when running privileged, or
+    /// delegates over the local 16B binary IPC pipe `\\.\pipe\zerobound-svc-v1` to Session 0
+    /// `ZeroBoundService` (`zb-service.exe`).
+    pub fn trigger_send_sas() {
+        use crate::contract::{DesktopKind, SessionDesktopBridge};
+        let bridge = crate::imp::desktop_bridge::HostDesktopBridge::new();
+        if bridge.send_sas_cad().is_ok() {
+            return;
+        }
+        // Fallback: delegate to Session 0 `zb-service` via binary `SecureDesktopEvt` IPC frame.
+        use std::io::Write;
+        let payload = crate::imp::ipc_server::encode_secure_desktop_evt(
+            &crate::imp::ipc_server::SecureDesktopEvtMsg {
+                desktop_kind: DesktopKind::WinlogonLock,
+                net_path_tier: zb_proto::NetPathType::LanDirect,
+                flags: crate::imp::ipc_server::SECURE_DESKTOP_FLAG_SEND_SAS,
+            },
+        );
+        if let Ok(frame) = crate::imp::ipc_server::build_ipc_frame(
+            zb_proto::IpcMsgType::SecureDesktopEvt,
+            1,
+            0,
+            &payload,
+        ) {
+            if let Ok(mut pipe) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(zb_proto::WIN_SVC_PIPE_NAME)
+            {
+                let _ = pipe.write_all(&frame);
+                let _ = pipe.flush();
+            }
+        }
     }
 }
 
@@ -3852,6 +3931,8 @@ mod platform {
     ) -> Option<std::thread::JoinHandle<()>> {
         None
     }
+
+    pub fn trigger_send_sas() {}
 }
 
 #[cfg(test)]

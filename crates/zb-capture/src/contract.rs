@@ -1,4 +1,5 @@
 use smallvec::SmallVec;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;

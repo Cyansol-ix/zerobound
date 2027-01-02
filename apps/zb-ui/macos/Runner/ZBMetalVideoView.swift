@@ -36,7 +36,7 @@ final class ZBMetalVideoView: NSView {
         metalLayer.device = MTLCreateSystemDefaultDevice()
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
-        metalLayer.maximumDrawableCount = 2
+        metalLayer.maximumDrawableCount = 3
         // Mandatory low-latency presentation settings per AGENTS.md §1.2:
         // disable CoreAnimation transaction synchronization and align with ProMotion 120Hz VSync.
         metalLayer.presentsWithTransaction = false

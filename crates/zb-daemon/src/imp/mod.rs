@@ -191,5 +191,529 @@ pub fn run_agent() -> Result<(), DaemonError> {
 
 /// Entrypoint for `zb-service` (Session 0 / privileged helper service).
 pub fn run_service() -> Result<(), DaemonError> {
-    run_daemon_with_role(DaemonRole::SystemService)
+    #[cfg(target_os = "windows")]
+    {
+        let opts = parse_cli_options(DaemonRole::SystemService);
+        if opts.once {
+            return run_daemon_with_role(DaemonRole::SystemService);
+        }
+        win_scm::run_windows_service_or_console()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        run_daemon_with_role(DaemonRole::SystemService)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_scm {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::watch;
+
+    const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+    const SERVICE_STOPPED: u32 = 0x0000_0001;
+    const SERVICE_START_PENDING: u32 = 0x0000_0002;
+    const SERVICE_STOP_PENDING: u32 = 0x0000_0003;
+    const SERVICE_RUNNING: u32 = 0x0000_0004;
+    const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
+    const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
+    const SERVICE_ACCEPT_SESSIONCHANGE: u32 = 0x0000_0080;
+
+    const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+    const SERVICE_CONTROL_INTERROGATE: u32 = 0x0000_0004;
+    const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
+    const SERVICE_CONTROL_SESSIONCHANGE: u32 = 0x0000_000E;
+
+    const WTS_CONSOLE_CONNECT: u32 = 0x1;
+    const WTS_CONSOLE_DISCONNECT: u32 = 0x2;
+    const WTS_SESSION_LOGON: u32 = 0x5;
+    const WTS_SESSION_LOGOFF: u32 = 0x6;
+    const WTS_SESSION_LOCK: u32 = 0x7;
+    const WTS_SESSION_UNLOCK: u32 = 0x8;
+
+    const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
+    const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+    const TOKEN_SESSION_ID_CLASS: u32 = 12;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    struct ServiceTableEntryW {
+        lp_service_name: *mut u16,
+        lp_service_proc: Option<unsafe extern "system" fn(u32, *mut *mut u16)>,
+    }
+
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WtsSessionNotification {
+        cb_size: u32,
+        dw_session_id: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    type ServiceHandlerExFn =
+        unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn StartServiceCtrlDispatcherW(lp_service_start_table: *const ServiceTableEntryW) -> i32;
+        fn RegisterServiceCtrlHandlerExW(
+            lp_service_name: *const u16,
+            lp_handler_proc: ServiceHandlerExFn,
+            lp_context: *mut c_void,
+        ) -> *mut c_void;
+        fn SetServiceStatus(
+            h_service_status: *mut c_void,
+            lp_service_status: *const ServiceStatus,
+        ) -> i32;
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn DuplicateTokenEx(
+            h_existing_token: *mut c_void,
+            dw_desired_access: u32,
+            lp_token_attributes: *const c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            ph_new_token: *mut *mut c_void,
+        ) -> i32;
+        fn SetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *const c_void,
+            token_information_length: u32,
+        ) -> i32;
+        fn CreateProcessAsUserW(
+            h_token: *mut c_void,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn WTSGetActiveConsoleSessionId() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    }
+
+    struct ScmRuntimeState {
+        status_handle: std::sync::atomic::AtomicUsize,
+        shutdown_tx: watch::Sender<bool>,
+        active_session_id: AtomicU32,
+        supervisor: std::sync::Mutex<Session0DesktopSupervisor>,
+        desktop_bridge: Arc<HostDesktopBridge>,
+        privacy_watchdog: Arc<PrivacyScreenWatchdog>,
+        wake_signal: (std::sync::Mutex<u64>, std::sync::Condvar),
+    }
+
+    impl ScmRuntimeState {
+        fn notify_supervisor(&self) {
+            let (lock, cvar) = &self.wake_signal;
+            if let Ok(mut epoch) = lock.lock() {
+                *epoch = epoch.wrapping_add(1);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    static SCM_STATE: OnceLock<Arc<ScmRuntimeState>> = OnceLock::new();
+
+    fn utf16_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn report_service_status(handle: *mut c_void, state: u32, exit_code: u32, wait_hint: u32) {
+        if handle.is_null() {
+            return;
+        }
+        let controls = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+        } else {
+            0
+        };
+        let status = ServiceStatus {
+            dw_service_type: SERVICE_WIN32_OWN_PROCESS,
+            dw_current_state: state,
+            dw_controls_accepted: controls,
+            dw_win32_exit_code: exit_code,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: wait_hint,
+        };
+        // SAFETY: `handle` is a valid SCM `SERVICE_STATUS_HANDLE` from `RegisterServiceCtrlHandlerExW`.
+        unsafe {
+            let _ = SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        control: u32,
+        event_type: u32,
+        event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        let Some(st) = SCM_STATE.get() else {
+            return 0;
+        };
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                let h = st.status_handle.load(Ordering::Acquire) as *mut c_void;
+                report_service_status(h, SERVICE_STOP_PENDING, 0, 5_000);
+                let _ = st.shutdown_tx.send(true);
+                st.notify_supervisor();
+                0
+            }
+            SERVICE_CONTROL_SESSIONCHANGE => {
+                let sid = if !event_data.is_null() {
+                    // SAFETY: Windows SCM guarantees `event_data` points to `WTSSESSION_NOTIFICATION`
+                    // when `control == SERVICE_CONTROL_SESSIONCHANGE`.
+                    unsafe { (*(event_data as *const WtsSessionNotification)).dw_session_id }
+                } else {
+                    // SAFETY: Pure read-only Win32 query.
+                    unsafe { WTSGetActiveConsoleSessionId() }
+                };
+                if sid != 0xFFFF_FFFF {
+                    st.active_session_id.store(sid, Ordering::Release);
+                }
+                let wts_evt = match event_type {
+                    WTS_CONSOLE_CONNECT => WtsSessionEvent::ConsoleConnect,
+                    WTS_CONSOLE_DISCONNECT => WtsSessionEvent::ConsoleDisconnect,
+                    WTS_SESSION_LOGON => WtsSessionEvent::SessionLogon,
+                    WTS_SESSION_LOGOFF => WtsSessionEvent::SessionLogoff,
+                    WTS_SESSION_LOCK => WtsSessionEvent::SessionLock,
+                    WTS_SESSION_UNLOCK => WtsSessionEvent::SessionUnlock,
+                    _ => WtsSessionEvent::None,
+                };
+                if wts_evt != WtsSessionEvent::None {
+                    if let Ok(mut sup) = st.supervisor.lock() {
+                        let _ = sup.on_wts_event(
+                            wts_evt,
+                            sid,
+                            monotonic_now_ms().saturating_mul(1_000),
+                            Some(&st.desktop_bridge),
+                            Some(&st.privacy_watchdog),
+                        );
+                    }
+                }
+                st.notify_supervisor();
+                0
+            }
+            SERVICE_CONTROL_INTERROGATE => 0,
+            _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
+        }
+    }
+
+    struct ChildAgentProcess {
+        session_id: u32,
+        handle: *mut c_void,
+    }
+
+    impl ChildAgentProcess {
+        fn is_alive(&self) -> bool {
+            if self.handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            // SAFETY: `self.handle` is a live process handle owned by `ChildAgentProcess`.
+            unsafe { GetExitCodeProcess(self.handle, &mut code) != 0 && code == STILL_ACTIVE }
+        }
+
+        fn terminate_and_close(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: Terminates and closes the owned child `zb-agent.exe` handle on session switch/stop.
+                unsafe {
+                    if self.is_alive() {
+                        let _ = TerminateProcess(self.handle, 0);
+                    }
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for ChildAgentProcess {
+        fn drop(&mut self) {
+            self.terminate_and_close();
+        }
+    }
+
+    /// Launches `zb-agent.exe` into `target_session_id` on `WinSta0\Default` with the Session 0
+    /// service's own `NT AUTHORITY\SYSTEM` token so the interactive agent can open and capture
+    /// `WinSta0\Winlogon` (UAC prompts, lock screen, and Ctrl+Alt+Del secure desktop).
+    fn spawn_system_agent_in_console_session(target_session_id: u32) -> Option<ChildAgentProcess> {
+        if target_session_id == 0 || target_session_id == 0xFFFF_FFFF {
+            return None;
+        }
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let agent_path = exe_dir.join("zb-agent.exe");
+        if !agent_path.is_file() {
+            return None;
+        }
+        let app_w = utf16_nul(&agent_path.to_string_lossy());
+        let mut cmd_w = utf16_nul(&format!("\"{}\"", agent_path.to_string_lossy()));
+        let mut desk_w = utf16_nul("WinSta0\\Default");
+
+        // SAFETY: Standard Win32 Session 0 -> Console Session `SYSTEM` token duplication & launch.
+        unsafe {
+            let mut proc_token: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) == 0
+                || proc_token.is_null()
+            {
+                return None;
+            }
+            let mut dup_token: *mut c_void = std::ptr::null_mut();
+            let dup_ok = DuplicateTokenEx(
+                proc_token,
+                TOKEN_ALL_ACCESS,
+                std::ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut dup_token,
+            );
+            let _ = CloseHandle(proc_token);
+            if dup_ok == 0 || dup_token.is_null() {
+                return None;
+            }
+
+            let sid = target_session_id;
+            let set_ok = SetTokenInformation(
+                dup_token,
+                TOKEN_SESSION_ID_CLASS,
+                (&sid as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if set_ok == 0 {
+                let _ = CloseHandle(dup_token);
+                return None;
+            }
+
+            let mut si: StartupInfoW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+            si.lp_desktop = desk_w.as_mut_ptr();
+            let mut pi: ProcessInformation = std::mem::zeroed();
+
+            let created = CreateProcessAsUserW(
+                dup_token,
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            );
+            let _ = CloseHandle(dup_token);
+            if created == 0 || pi.h_process.is_null() {
+                return None;
+            }
+            if !pi.h_thread.is_null() {
+                let _ = CloseHandle(pi.h_thread);
+            }
+            Some(ChildAgentProcess {
+                session_id: target_session_id,
+                handle: pi.h_process,
+            })
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let _ = tracing_subscriber::fmt().with_target(false).try_init();
+        let svc_name = utf16_nul("ZeroBoundService");
+        // SAFETY: Registers our SCM handler with a valid NUL-terminated UTF-16 service name.
+        let status_handle = unsafe {
+            RegisterServiceCtrlHandlerExW(svc_name.as_ptr(), service_ctrl_handler, std::ptr::null_mut())
+        };
+        if status_handle.is_null() {
+            return;
+        }
+        report_service_status(status_handle, SERVICE_START_PENDING, 0, 5_000);
+
+        let opts = parse_cli_options(DaemonRole::SystemService);
+        let keypair = LocalDeviceKeypair::generate();
+        let device_id = keypair.device_id();
+        let device_code = Some(derive_device_code(&device_id.0));
+        let initial_pin = generate_pairing_pin();
+
+        let desktop_bridge = Arc::new(HostDesktopBridge::new());
+        let privacy_watchdog = Arc::new(PrivacyScreenWatchdog::new(PrivacyWatchdogConfig::default()));
+        let wd_for_bridge = Arc::clone(&privacy_watchdog);
+        desktop_bridge.set_transition_callback(Arc::new(move |_prev, next| {
+            let _ = wd_for_bridge.on_secure_desktop_transition(next);
+        }));
+
+        let ipc_server = Arc::new(LocalIpcServer::new(
+            DaemonRole::SystemService,
+            opts.ipc_path,
+            device_id,
+            device_code,
+            initial_pin,
+            Arc::clone(&desktop_bridge),
+        ));
+        let controller = StandbyDaemonController::with_options(
+            DaemonRole::SystemService,
+            ipc_server,
+            opts.signal_url,
+            Arc::clone(&desktop_bridge),
+            Arc::clone(&privacy_watchdog),
+            opts.udp_port,
+            SESSION_RECLAIM_DELAY_MS,
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // SAFETY: Read-only Win32 console session query.
+        let init_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        let runtime_state = Arc::new(ScmRuntimeState {
+            status_handle: std::sync::atomic::AtomicUsize::new(status_handle as usize),
+            shutdown_tx,
+            active_session_id: AtomicU32::new(init_sid),
+            supervisor: std::sync::Mutex::new(Session0DesktopSupervisor::new(init_sid)),
+            desktop_bridge,
+            privacy_watchdog,
+            wake_signal: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+        });
+        let _ = SCM_STATE.set(Arc::clone(&runtime_state));
+
+        // Event-driven supervisor keeping `zb-agent.exe` alive inside the active interactive
+        // console session as `NT AUTHORITY\SYSTEM` so UAC/Winlogon capture always succeeds while
+        // staying well under the `< 3 wakeups/s` standby SLA (0.2 wakeups/s coarse fallback).
+        let agent_shutdown_rx = shutdown_rx.clone();
+        let agent_state = Arc::clone(&runtime_state);
+        let supervisor_thread = std::thread::Builder::new()
+            .name("zb-svc-session-sup".to_string())
+            .spawn(move || {
+                let mut child: Option<ChildAgentProcess> = None;
+                let mut seen_gen = 0u64;
+                while !*agent_shutdown_rx.borrow() {
+                    // SAFETY: Pure read-only Win32 query.
+                    let cur_sid = unsafe { WTSGetActiveConsoleSessionId() };
+                    if cur_sid != 0xFFFF_FFFF && cur_sid != 0 {
+                        agent_state.active_session_id.store(cur_sid, Ordering::Release);
+                        let need_respawn = match &child {
+                            Some(c) => c.session_id != cur_sid || !c.is_alive(),
+                            None => true,
+                        };
+                        if need_respawn {
+                            child = None;
+                            child = spawn_system_agent_in_console_session(cur_sid);
+                        }
+                    }
+                    let (lock, cvar) = &agent_state.wake_signal;
+                    if let Ok(guard) = lock.lock() {
+                        if *guard == seen_gen && !*agent_shutdown_rx.borrow() {
+                            let (after, _) = cvar
+                                .wait_timeout(guard, std::time::Duration::from_secs(5))
+                                .unwrap_or_else(|e| e.into_inner());
+                            seen_gen = *after;
+                        } else {
+                            seen_gen = *guard;
+                        }
+                    }
+                }
+                drop(child);
+            })
+            .ok();
+
+        report_service_status(status_handle, SERVICE_RUNNING, 0, 0);
+        if let Ok(rt) = build_standby_runtime() {
+            let _ = rt.block_on(controller.run_event_loop(shutdown_rx, false));
+        }
+        let _ = runtime_state.shutdown_tx.send(true);
+        runtime_state.notify_supervisor();
+        if let Some(h) = supervisor_thread {
+            let _ = h.join();
+        }
+        report_service_status(status_handle, SERVICE_STOPPED, 0, 0);
+    }
+
+    pub fn run_windows_service_or_console() -> Result<(), DaemonError> {
+        let mut svc_name = utf16_nul("ZeroBoundService");
+        let table = [
+            ServiceTableEntryW {
+                lp_service_name: svc_name.as_mut_ptr(),
+                lp_service_proc: Some(service_main),
+            },
+            ServiceTableEntryW {
+                lp_service_name: std::ptr::null_mut(),
+                lp_service_proc: None,
+            },
+        ];
+        // SAFETY: `table` is a null-terminated `SERVICE_TABLE_ENTRYW` array pointing to live UTF-16.
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok != 0 {
+            return Ok(());
+        }
+        // SAFETY: Reads thread-local Win32 error code immediately after failed SCM call.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+            // Started interactively from CLI / test harness rather than SCM: run normal loop.
+            return run_daemon_with_role(DaemonRole::SystemService);
+        }
+        Err(DaemonError::Io(std::io::Error::from_raw_os_error(err as i32)))
+    }
 }

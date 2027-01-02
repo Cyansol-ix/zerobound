@@ -167,9 +167,12 @@ ZbMacStatus create_configured_vt_encoder_session(
         session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(cfg.fps));
     VTSessionSetProperty(
         session, kVTCompressionPropertyKey_AllowTemporalCompression, kCFBooleanTrue);
-    // Disable periodic IDR bursts; IDR is issued on startup or explicit force_idr recovery.
+    // Disable periodic IDR bursts (both frame-count and duration limits); IDR is issued
+    // strictly on startup, geometry reset, or explicit force_idr recovery.
     VTSessionSetProperty(
         session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@36000);
+    VTSessionSetProperty(
+        session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@0);
 
     CFStringRef profile_level = nullptr;
     if (cfg.codec == kCodecH264) {
@@ -484,7 +487,11 @@ ZbMacStatus ensure_decoder_session(ZbVtDecoderState* st, bool params_changed) {
     destroy_decoder_session(st);
     st->format_desc = new_fmt;
 
-    NSDictionary* decoder_spec = @{
+    NSDictionary* req_hw_spec = @{
+        (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+        (__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary* enable_hw_spec = @{
         (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
     };
     NSDictionary* dst_attrs = @{
@@ -499,13 +506,22 @@ ZbMacStatus ensure_decoder_session(ZbVtDecoderState* st, bool params_changed) {
     };
 
     VTDecompressionSessionRef new_session = nullptr;
-    const OSStatus create_status = VTDecompressionSessionCreate(
+    OSStatus create_status = VTDecompressionSessionCreate(
         kCFAllocatorDefault,
         st->format_desc,
-        (__bridge CFDictionaryRef)decoder_spec,
+        (__bridge CFDictionaryRef)req_hw_spec,
         (__bridge CFDictionaryRef)dst_attrs,
         nullptr,
         &new_session);
+    if (create_status != noErr || new_session == nullptr) {
+        create_status = VTDecompressionSessionCreate(
+            kCFAllocatorDefault,
+            st->format_desc,
+            (__bridge CFDictionaryRef)enable_hw_spec,
+            (__bridge CFDictionaryRef)dst_attrs,
+            nullptr,
+            &new_session);
+    }
     if (create_status != noErr || new_session == nullptr) {
         CFRelease(st->format_desc);
         st->format_desc = nullptr;
@@ -513,6 +529,8 @@ ZbMacStatus ensure_decoder_session(ZbVtDecoderState* st, bool params_changed) {
     }
 
     VTSessionSetProperty(new_session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(
+        new_session, kVTDecompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse);
     st->session = new_session;
     return ZB_MAC_OK;
 }
@@ -569,7 +587,7 @@ ZbMacStatus zb_mac_vt_encoder_encode(
     }
 
     auto* st = static_cast<ZbVtEncoderState*>(handle);
-    std::lock_guard<std::mutex> lock(st->mutex);
+    std::unique_lock<std::mutex> lock(st->mutex);
 
     @autoreleasepool {
         // Detect live geometry or HDR/pixel-format changes and hot-reset cleanly with forced IDR.
@@ -596,6 +614,9 @@ ZbMacStatus zb_mac_vt_encoder_encode(
         const bool effective_force_idr = force_idr || st->force_next_idr;
 
         for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+            if (st->session == nullptr) {
+                return ZB_MAC_ERR_ENCODER_UNAVAILABLE;
+            }
             if (st->active_call == nullptr) {
                 st->active_call = std::make_shared<EncodeCallContext>();
             }
@@ -611,17 +632,25 @@ ZbMacStatus zb_mac_vt_encoder_encode(
                 call->user_ctx = user_ctx;
             }
 
+            VTCompressionSessionRef session_ref = st->session;
+            CFRetain(session_ref);
+            const uint32_t cur_fps = st->fps;
+
             auto* pixel_buffer = static_cast<CVPixelBufferRef>(frame->cv_pixel_buffer);
             const CMTime pts =
-                CMTimeMake(static_cast<int64_t>(frame->frame_seq), static_cast<int32_t>(st->fps));
-            const CMTime dur = CMTimeMake(1, static_cast<int32_t>(st->fps));
+                CMTimeMake(static_cast<int64_t>(frame->frame_seq), static_cast<int32_t>(cur_fps));
+            const CMTime dur = CMTimeMake(1, static_cast<int32_t>(cur_fps));
             const bool want_idr = effective_force_idr || (attempt > 0);
             NSDictionary* frame_props =
                 want_idr ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
 
+            // Release st->mutex during VT encode & wait so concurrent bitrate updates never
+            // stall behind frame encoding on 120Hz ProMotion pipelines.
+            lock.unlock();
+
             VTEncodeInfoFlags info_flags = 0;
             const OSStatus enc_status = VTCompressionSessionEncodeFrameWithOutputHandler(
-                st->session,
+                session_ref,
                 pixel_buffer,
                 pts,
                 dur,
@@ -673,12 +702,14 @@ ZbMacStatus zb_mac_vt_encoder_encode(
                 });
 
             if (enc_status != noErr) {
+                CFRelease(session_ref);
                 {
                     std::lock_guard<std::mutex> call_lock(call->call_mutex);
                     call->cancelled.store(true, std::memory_order_release);
                     call->cb = nullptr;
                     call->user_ctx = nullptr;
                 }
+                lock.lock();
                 if (attempt == 0 && is_recoverable_vt_session_error(enc_status) &&
                     st->consecutive_hot_resets < kMaxConsecutiveVtResets) {
                     ++st->consecutive_hot_resets;
@@ -698,6 +729,9 @@ ZbMacStatus zb_mac_vt_encoder_encode(
                 call->cancelled.store(true, std::memory_order_release);
                 call->cb = nullptr;
                 call->user_ctx = nullptr;
+                call_lock.unlock();
+                CFRelease(session_ref);
+                lock.lock();
                 st->active_call.reset();
                 return ZB_MAC_ERR_TIMEOUT;
             }
@@ -705,7 +739,9 @@ ZbMacStatus zb_mac_vt_encoder_encode(
             call->user_ctx = nullptr;
             const ZbMacStatus result = call->status;
             call_lock.unlock();
+            CFRelease(session_ref);
 
+            lock.lock();
             if (result == ZB_MAC_ERR_ENCODER_UNAVAILABLE && attempt == 0 &&
                 st->consecutive_hot_resets < kMaxConsecutiveVtResets) {
                 ++st->consecutive_hot_resets;
@@ -734,8 +770,8 @@ ZbMacStatus zb_mac_vt_encoder_set_bitrate(void* handle, uint32_t bitrate_kbps) {
     }
     @autoreleasepool {
         st->bitrate_kbps = bitrate_kbps;
-        const uint32_t max_kbps =
-            (st->max_bitrate_kbps > bitrate_kbps) ? st->max_bitrate_kbps : (bitrate_kbps + bitrate_kbps / 4);
+        const uint32_t max_kbps = bitrate_kbps + bitrate_kbps / 4;
+        st->max_bitrate_kbps = max_kbps;
         return apply_encoder_bitrate(st->session, bitrate_kbps, max_kbps);
     }
 }

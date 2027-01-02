@@ -29,6 +29,7 @@ class _ViewerLaunchArgs {
     this.accountToken = '',
     this.targetDeviceId = '',
     this.targetCode9 = 0,
+    this.remoteOs = '',
   });
 
   final String host;
@@ -41,6 +42,7 @@ class _ViewerLaunchArgs {
   final String accountToken;
   final String targetDeviceId;
   final int targetCode9;
+  final String remoteOs;
 
   static _ViewerLaunchArgs? parse(List<String> args) {
     final env = Platform.environment;
@@ -56,6 +58,7 @@ class _ViewerLaunchArgs {
         accountToken: env['ZB_VIEWER_ACCOUNT_TOKEN'] ?? '',
         targetDeviceId: env['ZB_VIEWER_TARGET_DEVICE_ID'] ?? '',
         targetCode9: int.tryParse(env['ZB_VIEWER_TARGET_CODE9'] ?? '') ?? 0,
+        remoteOs: env['ZB_VIEWER_REMOTE_OS'] ?? '',
       );
     }
     if (!args.contains('--viewer')) return null;
@@ -138,6 +141,9 @@ class _StandaloneViewerAppState extends State<_StandaloneViewerApp>
     // SessionController automatically loads persisted ViewerPrefs from disk so every new
     // remote window retains the user's saved resolution, FPS, quality, Super Screen & HUD!
     _controller = SessionController();
+    if (widget.launchArgs.remoteOs.isNotEmpty) {
+      _controller.setRemoteOsHint(widget.launchArgs.remoteOs);
+    }
     if (widget.launchArgs.viewOnly) {
       _controller.setViewOnlyMode(true);
     }
@@ -660,6 +666,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
           targetCode9: host.deviceCode9,
           displayName: host.displayName,
           viewOnly: viewOnly,
+          remoteOs: host.osTag,
         );
         if (!launched && mounted && widget.controller.lastError != null) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -689,6 +696,7 @@ class _ZeroBoundShellState extends State<_ZeroBoundShell> {
         port: host.port,
         displayName: host.displayName,
         viewOnly: viewOnly,
+        remoteOs: host.osTag,
       );
       if (!launched && mounted && widget.controller.lastError != null) {
         ScaffoldMessenger.of(context).showSnackBar(

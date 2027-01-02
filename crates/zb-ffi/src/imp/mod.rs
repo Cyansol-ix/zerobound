@@ -13,14 +13,18 @@ pub mod surface;
 #[cfg(feature = "c-abi")]
 pub use c_abi::{
     zb_attach_surface, zb_ffi_attach_native_window, zb_ffi_detach_native_window,
-    zb_ffi_disconnect_host, zb_ffi_get_session_metrics, zb_ffi_runtime_create,
-    zb_ffi_runtime_destroy, zb_p2p_free_string, zb_p2p_identity_json, zb_p2p_poll_status_json,
-    zb_p2p_prepare_json, zb_p2p_start_session_json, zb_p2p_stop_session, zb_push_input_packet,
-    ZbCInputPacket, ZbCSessionMetrics, ZbFfiRuntimeHandle, ZB_C_INPUT_GAMEPAD, ZB_C_INPUT_KEY,
-    ZB_C_INPUT_MOUSE_ABS, ZB_C_INPUT_MOUSE_BUTTON, ZB_C_INPUT_MOUSE_REL, ZB_C_INPUT_MOUSE_WHEEL,
-    ZB_FFI_ERR_CONNECT_FAILED, ZB_FFI_ERR_INPUT_QUEUE_FULL, ZB_FFI_ERR_INVALID_ARG,
-    ZB_FFI_ERR_INVALID_SURFACE, ZB_FFI_ERR_NULL_PTR, ZB_FFI_ERR_PANIC,
-    ZB_FFI_ERR_SESSION_NOT_FOUND, ZB_FFI_OK,
+    zb_ffi_disconnect_host, zb_ffi_get_session_metrics, zb_ffi_push_mic_pcm,
+    zb_ffi_runtime_create, zb_ffi_runtime_destroy, zb_ffi_set_mic_enabled,
+    zb_kbd_translator_configure, zb_kbd_translator_create, zb_kbd_translator_destroy,
+    zb_kbd_translator_process_mac_flags, zb_kbd_translator_process_mac_key,
+    zb_kbd_translator_release_all, zb_kbd_translator_sync_capslock, zb_p2p_free_string,
+    zb_p2p_identity_json, zb_p2p_poll_status_json, zb_p2p_prepare_json,
+    zb_p2p_start_session_json, zb_p2p_stop_session, zb_push_input_packet, ZbCInputPacket,
+    ZbCKeyTransition, ZbCSessionMetrics, ZbFfiRuntimeHandle, ZbKbdTranslatorHandle,
+    ZB_C_INPUT_GAMEPAD, ZB_C_INPUT_KEY, ZB_C_INPUT_MOUSE_ABS, ZB_C_INPUT_MOUSE_BUTTON,
+    ZB_C_INPUT_MOUSE_REL, ZB_C_INPUT_MOUSE_WHEEL, ZB_FFI_ERR_CONNECT_FAILED,
+    ZB_FFI_ERR_INPUT_QUEUE_FULL, ZB_FFI_ERR_INVALID_ARG, ZB_FFI_ERR_INVALID_SURFACE,
+    ZB_FFI_ERR_NULL_PTR, ZB_FFI_ERR_PANIC, ZB_FFI_ERR_SESSION_NOT_FOUND, ZB_FFI_OK,
 };
 pub use input_pipe::{
     create_session_input_pipe, decode_zb_input_entry, encode_zb_input_entry, input_event_to_zb,

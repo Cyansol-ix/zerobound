@@ -611,6 +611,38 @@ struct H264SpsVuiPatcher {
         append_rbsp_range(w, 0, vui_bit_pos);
         w.AppendBit(1);  // vui_parameters_present_flag = 1
 
+        auto append_zero_reorder_restriction = [&](BitWriter& bw) {
+            // H.264 Annex E bitstream_restriction_flag = 1 with max_num_reorder_frames = 0
+            // prevents macOS VideoToolbox & D3D11VA from buffering multi-frame reorder queues!
+            bw.AppendBit(1);                                          // bitstream_restriction_flag = 1
+            bw.AppendBit(1);                                          // motion_vectors_over_pic_boundaries_flag = 1
+            bw.AppendUE(0);                                           // max_bytes_per_pic_denom = 0
+            bw.AppendUE(0);                                           // max_bits_per_mb_denom = 0
+            bw.AppendUE(16);                                          // log2_max_mv_length_horizontal = 16
+            bw.AppendUE(16);                                          // log2_max_mv_length_vertical = 16
+            bw.AppendUE(0);                                           // max_num_reorder_frames = 0
+            bw.AppendUE(std::max<uint32_t>(1u, max_num_ref_frames));  // max_dec_frame_buffering
+        };
+
+        auto skip_hrd_params = [&](BitReader& br) {
+            const uint32_t cpb_cnt_m1 = br.ReadUE();
+            (void)br.ReadBits(4);  // bit_rate_scale
+            (void)br.ReadBits(4);  // cpb_size_scale
+            if (cpb_cnt_m1 > 31u) {
+                br.overflow = true;
+                return;
+            }
+            for (uint32_t k = 0; k <= cpb_cnt_m1; ++k) {
+                (void)br.ReadUE();      // bit_rate_value_minus1
+                (void)br.ReadUE();      // cpb_size_value_minus1
+                (void)br.ReadBits(1);   // cbr_flag
+            }
+            (void)br.ReadBits(5);  // initial_cpb_removal_delay_length_minus1
+            (void)br.ReadBits(5);  // cpb_removal_delay_length_minus1
+            (void)br.ReadBits(5);  // dpb_output_delay_length_minus1
+            (void)br.ReadBits(5);  // time_offset_length
+        };
+
         const uint32_t orig_vui_present = r.ReadBits(1);
         if (orig_vui_present == 0) {
             w.AppendBit(0);            // aspect_ratio_info_present_flag = 0
@@ -629,7 +661,7 @@ struct H264SpsVuiPatcher {
             w.AppendBit(0);            // nal_hrd_parameters_present_flag = 0
             w.AppendBit(0);            // vcl_hrd_parameters_present_flag = 0
             w.AppendBit(0);            // pic_struct_present_flag = 0
-            w.AppendBit(0);            // bitstream_restriction_flag = 0
+            append_zero_reorder_restriction(w);
         } else {
             // Preserve aspect_ratio_info
             const size_t ar_start = r.bit_off;
@@ -671,6 +703,33 @@ struct H264SpsVuiPatcher {
                 return std::vector<uint8_t>(raw, raw + len);
             }
 
+            // Parse timing_info, HRD, and pic_struct so we can preserve them verbatim and
+            // rewrite `bitstream_restriction_flag` to force `max_num_reorder_frames = 0`.
+            if (r.ReadBits(1) == 1) {  // timing_info_present_flag
+                (void)r.ReadBits(32);  // num_units_in_tick
+                (void)r.ReadBits(32);  // time_scale
+                (void)r.ReadBits(1);   // fixed_frame_rate_flag
+            }
+            const uint32_t nal_hrd = r.ReadBits(1);
+            if (nal_hrd == 1) skip_hrd_params(r);
+            const uint32_t vcl_hrd = r.ReadBits(1);
+            if (vcl_hrd == 1) skip_hrd_params(r);
+            if (nal_hrd == 1 || vcl_hrd == 1) {
+                (void)r.ReadBits(1);   // low_delay_hrd_flag
+            }
+            (void)r.ReadBits(1);       // pic_struct_present_flag
+            const size_t bs_rest_pos = r.bit_off;
+            if (r.ReadBits(1) == 1) {  // old bitstream_restriction_flag
+                (void)r.ReadBits(1);
+                (void)r.ReadUE();
+                (void)r.ReadUE();
+                (void)r.ReadUE();
+                (void)r.ReadUE();
+                (void)r.ReadUE();
+                (void)r.ReadUE();
+            }
+            const bool parsed_cleanly = (!r.overflow && bs_rest_pos <= stop_bit_pos && r.bit_off == stop_bit_pos);
+
             append_rbsp_range(w, ar_start, ar_end);
             append_rbsp_range(w, ov_start, ov_end);
             w.AppendBit(1);            // video_signal_type_present_flag = 1
@@ -683,9 +742,13 @@ struct H264SpsVuiPatcher {
             w.AppendBit(1);            // chroma_loc_info_present_flag = 1
             w.AppendUE(0);             // chroma_sample_loc_type_top_field = 0 (H.264 LEFT)
             w.AppendUE(0);             // chroma_sample_loc_type_bottom_field = 0 (H.264 LEFT)
-            append_rbsp_range(w, tail_start, stop_bit_pos);
+            if (parsed_cleanly) {
+                append_rbsp_range(w, tail_start, bs_rest_pos);
+                append_zero_reorder_restriction(w);
+            } else {
+                append_rbsp_range(w, tail_start, stop_bit_pos);
+            }
         }
-        (void)max_num_ref_frames;
 
         const std::vector<uint8_t> new_rbsp = w.FinishRbsp();
         std::vector<uint8_t> escaped;
@@ -1983,11 +2046,190 @@ struct ZbSuperScreenManager {
 };
 
 // ============================================================================
+// Secure-Desktop (Winlogon / UAC) Dedicated Windowless GDI Helper
+// ============================================================================
+// Per AGENTS.md §1.3.1 exemption: ONLY engaged temporarily when DXGI Desktop Duplication is
+// unavailable during Windows Winlogon / UAC secure desktop lifetime, running on a clean
+// windowless thread (no COM/D3D/GDI hooks so `SetThreadDesktop` never fails with ERROR_BUSY),
+// and immediately exited to restore zero-copy DXGI DDA upon returning to `Default` desktop.
+struct ZbSecureDesktopGdiHelper {
+    std::thread worker;
+    std::mutex mu;
+    std::condition_variable cv_req;
+    std::condition_variable cv_done;
+    bool stop = false;
+    bool req_pending = false;
+    bool req_ok = false;
+    int32_t req_x = 0;
+    int32_t req_y = 0;
+    uint32_t req_w = 0;
+    uint32_t req_h = 0;
+    std::vector<uint8_t> req_pixels;
+    HDESK owned_desk = nullptr;
+
+    static bool IsActiveInputDesktopSecure() {
+        HDESK hdesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!hdesk) {
+            // If even DESKTOP_READOBJECTS is denied (e.g. non-SYSTEM on UAC), treat as secure.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        wchar_t name[128]{};
+        DWORD needed = 0;
+        bool is_secure = false;
+        if (GetUserObjectInformationW(hdesk, UOI_NAME, name, sizeof(name), &needed) && needed >= 2) {
+            is_secure = (_wcsicmp(name, L"Default") != 0);
+        }
+        CloseDesktop(hdesk);
+        return is_secure;
+    }
+
+    bool AttachWorkerToInputDesktop() {
+        HDESK hdesk = OpenInputDesktop(
+            0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP);
+        if (!hdesk) {
+            hdesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        }
+        if (!hdesk) return false;
+        HDESK cur = GetThreadDesktop(GetCurrentThreadId());
+        wchar_t cur_name[128]{};
+        wchar_t new_name[128]{};
+        DWORD n1 = 0, n2 = 0;
+        if (cur &&
+            GetUserObjectInformationW(cur, UOI_NAME, cur_name, sizeof(cur_name), &n1) &&
+            GetUserObjectInformationW(hdesk, UOI_NAME, new_name, sizeof(new_name), &n2) &&
+            _wcsicmp(cur_name, new_name) == 0) {
+            CloseDesktop(hdesk);
+            return true;
+        }
+        if (SetThreadDesktop(hdesk)) {
+            if (owned_desk) CloseDesktop(owned_desk);
+            owned_desk = hdesk;
+            return true;
+        }
+        CloseDesktop(hdesk);
+        return false;
+    }
+
+    void EnsureStarted() {
+        if (worker.joinable()) return;
+        stop = false;
+        worker = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            HDESK worker_initial_desk = GetThreadDesktop(GetCurrentThreadId());
+            for (;;) {
+                int32_t cx = 0, cy = 0;
+                uint32_t cw = 0, ch = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_req.wait(lk, [this]() { return stop || req_pending; });
+                    if (stop) break;
+                    cx = req_x;
+                    cy = req_y;
+                    cw = req_w;
+                    ch = req_h;
+                }
+                bool ok = false;
+                (void)AttachWorkerToInputDesktop();
+                if (cw >= 64 && ch >= 64) {
+                    HDC hdc_scr = GetDC(nullptr);
+                    if (hdc_scr) {
+                        HDC hdc_mem = CreateCompatibleDC(hdc_scr);
+                        HBITMAP hbm = CreateCompatibleBitmap(hdc_scr, static_cast<int>(cw), static_cast<int>(ch));
+                        if (hdc_mem && hbm) {
+                            HGDIOBJ old = SelectObject(hdc_mem, hbm);
+                            // SRCCOPY | CAPTUREBLT captures WS_EX_LAYERED UAC dimmers & system popups.
+                            BitBlt(
+                                hdc_mem, 0, 0, static_cast<int>(cw), static_cast<int>(ch),
+                                hdc_scr, cx, cy, SRCCOPY | CAPTUREBLT);
+                            SelectObject(hdc_mem, old);
+
+                            try {
+                                std::vector<uint8_t> tmp(static_cast<size_t>(cw) * ch * 4u);
+                                BITMAPINFO bmi{};
+                                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                                bmi.bmiHeader.biWidth = static_cast<LONG>(cw);
+                                bmi.bmiHeader.biHeight = -static_cast<LONG>(ch);
+                                bmi.bmiHeader.biPlanes = 1;
+                                bmi.bmiHeader.biBitCount = 32;
+                                bmi.bmiHeader.biCompression = BI_RGB;
+                                if (GetDIBits(hdc_mem, hbm, 0, ch, tmp.data(), &bmi, DIB_RGB_COLORS) > 0) {
+                                    std::lock_guard<std::mutex> lk(mu);
+                                    req_pixels.swap(tmp);
+                                    ok = true;
+                                }
+                            } catch (...) {
+                                ok = false;
+                            }
+                        }
+                        if (hbm) DeleteObject(hbm);
+                        if (hdc_mem) DeleteDC(hdc_mem);
+                        ReleaseDC(nullptr, hdc_scr);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    req_ok = ok;
+                    req_pending = false;
+                }
+                cv_done.notify_one();
+            }
+            if (owned_desk) {
+                if (worker_initial_desk && GetThreadDesktop(GetCurrentThreadId()) == owned_desk) {
+                    (void)SetThreadDesktop(worker_initial_desk);
+                }
+                CloseDesktop(owned_desk);
+                owned_desk = nullptr;
+            }
+        });
+    }
+
+    bool CaptureBgra(int32_t cx, int32_t cy, uint32_t cw, uint32_t ch, std::vector<uint8_t>& out) {
+        EnsureStarted();
+        std::unique_lock<std::mutex> lk(mu);
+        req_x = cx;
+        req_y = cy;
+        req_w = cw;
+        req_h = ch;
+        req_ok = false;
+        req_pending = true;
+        cv_req.notify_one();
+        cv_done.wait(lk, [this]() { return !req_pending || stop; });
+        if (!req_ok || req_pixels.size() < static_cast<size_t>(cw) * ch * 4u) return false;
+        out.swap(req_pixels);
+        return true;
+    }
+
+    void Shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            req_pending = false;
+        }
+        cv_req.notify_all();
+        cv_done.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+        req_pixels.clear();
+        req_pixels.shrink_to_fit();
+    }
+
+    ~ZbSecureDesktopGdiHelper() {
+        Shutdown();
+    }
+};
+
+// ============================================================================
 // 1. Windows Host: DXGI Desktop Duplication + GPU VideoProcessor NV12 + MF H.264
 // ============================================================================
 
 struct ZbWinH264Enc {
     ZbSuperScreenManager super_screen;
+    ZbSecureDesktopGdiHelper secure_gdi;
+    bool secure_desktop_fallback_active = false;
+    std::chrono::steady_clock::time_point last_dda_probe{};
+    std::chrono::steady_clock::time_point last_secure_gdi_frame{};
+    std::vector<uint8_t> secure_gdi_scratch;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIOutputDuplication> dup;
@@ -2090,7 +2332,20 @@ struct ZbWinH264Enc {
             mt->SetMultithreadProtected(TRUE);
         }
 
-        if (!RecreateDuplication()) return false;
+        if (!RecreateDuplication()) {
+            // Strictly per AGENTS.md §1.3.1 exemption: ONLY engage temporary secure-desktop
+            // compatible capture if the active input desktop is genuinely Winlogon / UAC.
+            // Never degrade normal Default desktop initialization to CPU GDI.
+            if (!ZbSecureDesktopGdiHelper::IsActiveInputDesktopSecure()) {
+                return false;
+            }
+            cap_left = 0;
+            cap_top = 0;
+            src_w = static_cast<uint32_t>(std::max(640, GetSystemMetrics(SM_CXSCREEN)));
+            src_h = static_cast<uint32_t>(std::max(480, GetSystemMetrics(SM_CYSCREEN)));
+            secure_desktop_fallback_active = true;
+            last_dda_probe = std::chrono::steady_clock::now();
+        }
 
         uint32_t cap_w = std::clamp(target_max_w, 640u, 3840u);
         if (src_w > cap_w) {
@@ -2164,12 +2419,93 @@ struct ZbWinH264Enc {
         return true;
     }
 
+    bool RebuildInputSurfacesIfSrcChanged(uint32_t new_w, uint32_t new_h) {
+        if (bgra_copy && new_w == src_w && new_h == src_h) {
+            return true;
+        }
+        src_w = new_w;
+        src_h = new_h;
+        if (!device || enc_w == 0 || enc_h == 0) {
+            return true;
+        }
+        D3D11_TEXTURE2D_DESC bgra_desc{};
+        bgra_desc.Width = src_w;
+        bgra_desc.Height = src_h;
+        bgra_desc.MipLevels = 1;
+        bgra_desc.ArraySize = 1;
+        bgra_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        bgra_desc.SampleDesc.Count = 1;
+        bgra_desc.Usage = D3D11_USAGE_DEFAULT;
+        bgra_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> new_bgra;
+        if (FAILED(device->CreateTexture2D(&bgra_desc, nullptr, &new_bgra))) {
+            return false;
+        }
+        bgra_copy = new_bgra;
+        if (video_dev && video_ctx) {
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+            desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            desc.InputWidth = src_w;
+            desc.InputHeight = src_h;
+            desc.OutputWidth = enc_w;
+            desc.OutputHeight = enc_h;
+            desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+            ComPtr<ID3D11VideoProcessorEnumerator> new_enum;
+            if (FAILED(video_dev->CreateVideoProcessorEnumerator(&desc, &new_enum))) {
+                desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+                (void)video_dev->CreateVideoProcessorEnumerator(&desc, &new_enum);
+            }
+            if (new_enum) {
+                ComPtr<ID3D11VideoProcessor> new_vp;
+                if (SUCCEEDED(video_dev->CreateVideoProcessor(new_enum.Get(), 0, &new_vp))) {
+                    vp_enum = new_enum;
+                    vp = new_vp;
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov_desc{};
+                    ov_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                    ov_desc.Texture2D.MipSlice = 0;
+                    for (int i = 0; i < kNv12RingSize; ++i) {
+                        if (nv12_tex[i]) {
+                            vp_out_view[i].Reset();
+                            (void)video_dev->CreateVideoProcessorOutputView(
+                                nv12_tex[i].Get(), vp_enum.Get(), &ov_desc, &vp_out_view[i]);
+                        }
+                    }
+                }
+            }
+        }
+        clear_text_shader.Init(device.Get(), bgra_copy.Get(), nv12_tex, src_w, src_h, enc_w, enc_h);
+        return true;
+    }
+
     bool RecreateDuplication() {
         dup.Reset();
+        if (!device) return false;
         ComPtr<IDXGIDevice> dxgi_dev;
         if (FAILED(device.As(&dxgi_dev))) return false;
         ComPtr<IDXGIAdapter> adapter;
         if (FAILED(dxgi_dev->GetAdapter(&adapter))) return false;
+
+        // Refresh adapter outputs via a current IDXGIFactory1 if topology changed across desktop switch.
+        ComPtr<IDXGIFactory1> parent_factory;
+        if (SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&parent_factory))) && !parent_factory->IsCurrent()) {
+            DXGI_ADAPTER_DESC cur_desc{};
+            if (SUCCEEDED(adapter->GetDesc(&cur_desc))) {
+                ComPtr<IDXGIFactory1> fresh_factory;
+                if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fresh_factory)))) {
+                    for (UINT ai = 0;; ++ai) {
+                        ComPtr<IDXGIAdapter1> cand;
+                        if (FAILED(fresh_factory->EnumAdapters1(ai, &cand))) break;
+                        DXGI_ADAPTER_DESC1 d1{};
+                        if (SUCCEEDED(cand->GetDesc1(&d1)) &&
+                            d1.AdapterLuid.LowPart == cur_desc.AdapterLuid.LowPart &&
+                            d1.AdapterLuid.HighPart == cur_desc.AdapterLuid.HighPart) {
+                            adapter = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         ComPtr<IDXGIOutput> matched_output;
         ComPtr<IDXGIOutput> first_output;
@@ -2192,12 +2528,21 @@ struct ZbWinH264Enc {
         if (FAILED(target.As(&output1))) return false;
         DXGI_OUTPUT_DESC odesc{};
         target->GetDesc(&odesc);
+        const uint32_t next_w =
+            static_cast<uint32_t>(odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left);
+        const uint32_t next_h =
+            static_cast<uint32_t>(odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top);
+        if (next_w < 64 || next_h < 64) return false;
+        if (FAILED(output1->DuplicateOutput(device.Get(), &dup)) || !dup) {
+            return false;
+        }
         cap_left = odesc.DesktopCoordinates.left;
         cap_top = odesc.DesktopCoordinates.top;
-        src_w = static_cast<uint32_t>(odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left);
-        src_h = static_cast<uint32_t>(odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top);
-        if (src_w < 64 || src_h < 64) return false;
-        return SUCCEEDED(output1->DuplicateOutput(device.Get(), &dup));
+        if (!RebuildInputSurfacesIfSrcChanged(next_w, next_h)) {
+            dup.Reset();
+            return false;
+        }
+        return true;
     }
 
     bool CaptureInitialGdiFrame() {
@@ -2212,7 +2557,8 @@ struct ZbWinH264Enc {
             return false;
         }
         HGDIOBJ old = SelectObject(hdc_mem, hbm);
-        BitBlt(hdc_mem, 0, 0, static_cast<int>(src_w), static_cast<int>(src_h), hdc_scr, cap_left, cap_top, SRCCOPY);
+        // CAPTUREBLT ensures layered windows & system flyouts appear on first frame.
+        BitBlt(hdc_mem, 0, 0, static_cast<int>(src_w), static_cast<int>(src_h), hdc_scr, cap_left, cap_top, SRCCOPY | CAPTUREBLT);
         SelectObject(hdc_mem, old);
 
         std::vector<uint8_t> pixels(static_cast<size_t>(src_w) * src_h * 4);
@@ -2265,13 +2611,16 @@ struct ZbWinH264Enc {
         v.ulVal = bitrate_bps;
         api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
+        // Tight 1.25x peak ceiling + ~2-frame CPB suppresses Wi-Fi 6 micro-bursts & VBV pumping
+        // that cause periodic 120Hz stutter on macOS/Windows receivers.
+        const uint32_t max_bps = std::min<uint32_t>((bitrate_bps / 4u) * 5u, 100000000u);
         v.vt = VT_UI4;
-        v.ulVal = std::min<uint32_t>(bitrate_bps * 2u, 100000000u);
+        v.ulVal = max_bps;
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
 
+        const uint32_t fps_clamped = std::max(15u, fps);
         v.vt = VT_UI4;
-        // CODECAPI_AVEncCommonBufferSize is in BYTES for H.264 MFTs (~0.5s CPB = bitrate_bps / 16).
-        v.ulVal = std::max<uint32_t>(bitrate_bps / 16u, 500000u);
+        v.ulVal = std::max<uint32_t>(bitrate_bps / (fps_clamped * 4u), 131072u);
         api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
         v.vt = VT_UI4;
@@ -2283,8 +2632,16 @@ struct ZbWinH264Enc {
         api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
 
         v.vt = VT_UI4;
-        v.ulVal = fps * 30;  // Lossless LAN TCP: long 30s GOP eliminates 10s IDR quality dips!
+        v.ulVal = fps_clamped * 300u;  // 5-minute GOP eliminates periodic giant IDR stutter!
         api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+
+        // Best-effort Gradual Intra-Refresh on supporting HW encoders (NVENC/AMF/QSV MFT).
+        static constexpr GUID kGradualIntraRefreshGuid = {
+            0x8F347DEE, 0xCB0D, 0x49BA, {0xB4, 0x62, 0xDB, 0x69, 0x27, 0xEE, 0x21, 0x01}
+        };
+        v.vt = VT_UI4;
+        v.ulVal = 10u;
+        api->SetValue(&kGradualIntraRefreshGuid, &v);
 
         if (!async_hw) {
             v.vt = VT_UI4;
@@ -2697,30 +3054,122 @@ struct ZbWinH264Enc {
                 return PopPendingOutput(out_buf, out_cap);
             }
         }
-        if (!dup && !RecreateDuplication()) return -1;
 
-        ComPtr<IDXGIResource> res;
-        DXGI_OUTDUPL_FRAME_INFO info{};
-        HRESULT hr = dup->AcquireNextFrame(timeout_ms, &info, &res);
-        if (hr == DXGI_ERROR_ACCESS_LOST) {
-            RecreateDuplication();
-            return 0;
+        // Handle Winlogon / UAC secure desktop strictly per AGENTS.md §1.3.1 exemption:
+        // temporarily capture via dedicated windowless GDI+CAPTUREBLT thread ONLY while the
+        // active desktop is a secure desktop, immediately restoring zero-copy DXGI DDA and
+        // reclaiming worker/scratch memory as soon as Default desktop returns!
+        auto release_secure_fallback = [this]() {
+            secure_desktop_fallback_active = false;
+            secure_gdi.Shutdown();
+            secure_gdi_scratch.clear();
+            secure_gdi_scratch.shrink_to_fit();
+        };
+
+        bool captured_via_secure_gdi = false;
+        if (secure_desktop_fallback_active || !dup) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool due_probe =
+                (now - last_dda_probe >= std::chrono::milliseconds(150));
+            if (due_probe) {
+                last_dda_probe = now;
+                const bool is_secure = ZbSecureDesktopGdiHelper::IsActiveInputDesktopSecure();
+                if (!is_secure) {
+                    if (RecreateDuplication()) {
+                        release_secure_fallback();
+                        deferred_force_idr = true;
+                    } else {
+                        // Normal Default desktop transient DDA rebuild failure: never degrade to GDI.
+                        if (secure_desktop_fallback_active) {
+                            release_secure_fallback();
+                        }
+                        return 0;
+                    }
+                } else {
+                    secure_desktop_fallback_active = true;
+                }
+            }
+            if (!dup) {
+                if (!secure_desktop_fallback_active) {
+                    return 0;
+                }
+                // Pace temporary secure-desktop compatible capture (~30 fps) to keep CPU minimal.
+                if (has_captured_frame &&
+                    (now - last_secure_gdi_frame < std::chrono::milliseconds(30)) &&
+                    !deferred_force_idr) {
+                    return 0;
+                }
+                if (secure_gdi.CaptureBgra(cap_left, cap_top, src_w, src_h, secure_gdi_scratch) &&
+                    bgra_copy) {
+                    ctx->UpdateSubresource(
+                        bgra_copy.Get(), 0, nullptr, secure_gdi_scratch.data(), src_w * 4u, 0);
+                    has_captured_frame = true;
+                    last_secure_gdi_frame = now;
+                    captured_via_secure_gdi = true;
+                } else {
+                    return 0;
+                }
+            }
         }
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (!has_captured_frame) {
-                if (!CaptureInitialGdiFrame()) return 0;
-            } else if (!deferred_force_idr && frames_in_flight == 0) {
+
+        if (!captured_via_secure_gdi) {
+            ComPtr<IDXGIResource> res;
+            DXGI_OUTDUPL_FRAME_INFO info{};
+            HRESULT hr = dup->AcquireNextFrame(timeout_ms, &info, &res);
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                dup.Reset();
+                return -1;
+            }
+            if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED) {
+                dup.Reset();
+                last_dda_probe = std::chrono::steady_clock::now();
+                const bool is_secure = ZbSecureDesktopGdiHelper::IsActiveInputDesktopSecure();
+                if (!is_secure) {
+                    if (RecreateDuplication()) {
+                        release_secure_fallback();
+                        deferred_force_idr = true;
+                    } else if (secure_desktop_fallback_active) {
+                        release_secure_fallback();
+                    }
+                    return 0;
+                }
+                // Entered UAC / Winlogon secure desktop: immediately engage temporary compatible capture.
+                secure_desktop_fallback_active = true;
+                deferred_force_idr = true;
+                if (secure_gdi.CaptureBgra(cap_left, cap_top, src_w, src_h, secure_gdi_scratch) &&
+                    bgra_copy) {
+                    ctx->UpdateSubresource(
+                        bgra_copy.Get(), 0, nullptr, secure_gdi_scratch.data(), src_w * 4u, 0);
+                    has_captured_frame = true;
+                    last_secure_gdi_frame = std::chrono::steady_clock::now();
+                } else {
+                    return 0;
+                }
+            } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                if (!has_captured_frame) {
+                    if (!CaptureInitialGdiFrame()) return 0;
+                } else if (!deferred_force_idr && frames_in_flight == 0) {
+                    return 0;
+                }
+            } else if (SUCCEEDED(hr) && res) {
+                // Skip cursor-only acquisitions (LastPresentTime == 0) once we already have a frame
+                // so empty DWM surfaces never inject spurious frames.
+                if (info.LastPresentTime.QuadPart == 0 && has_captured_frame) {
+                    dup->ReleaseFrame();
+                    if (!deferred_force_idr && frames_in_flight == 0) {
+                        return 0;
+                    }
+                } else {
+                    ComPtr<ID3D11Texture2D> desktop_tex;
+                    if (SUCCEEDED(res.As(&desktop_tex))) {
+                        ctx->CopyResource(bgra_copy.Get(), desktop_tex.Get());
+                        has_captured_frame = true;
+                    }
+                    dup->ReleaseFrame();
+                }
+            } else {
                 return 0;
             }
-        } else if (SUCCEEDED(hr) && res) {
-            ComPtr<ID3D11Texture2D> desktop_tex;
-            if (SUCCEEDED(res.As(&desktop_tex))) {
-                ctx->CopyResource(bgra_copy.Get(), desktop_tex.Get());
-                has_captured_frame = true;
-            }
-            dup->ReleaseFrame();
-        } else {
-            return 0;
         }
 
         if (!has_captured_frame) return 0;
@@ -3661,6 +4110,7 @@ struct ZbWasapiPcmPlayer {
     std::string route_tag;
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> muted{false};
+    std::atomic<bool> audio_started{false};
     std::atomic<uint32_t> dev_gen{1};
     HANDLE stop_ev = nullptr;
     HANDLE data_ev = nullptr;
@@ -3704,11 +4154,24 @@ struct ZbWasapiPcmPlayer {
         ComPtr<IMMDeviceEnumerator> en;
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
         ComPtr<ZbEndpointHotSwapClient> notif;
-        if (en && !prefer_virtual_cable) {
+        if (en) {
+            // Monitor render device hot-swap even for virtual cable mode so installing/enabling
+            // VB-Cable mid-session automatically transitions playback to the virtual mic sink.
             notif.Attach(new ZbEndpointHotSwapClient(eRender, dev_gen, reinit_ev));
             en->RegisterEndpointNotificationCallback(notif.Get());
         }
 
+        auto is_ieee_float = [](const WAVEFORMATEX* fmt) -> bool {
+            if (!fmt) return false;
+            if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+            if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+                const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+                return IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0;
+            }
+            return false;
+        };
+
+        std::vector<int16_t> pop_stereo_scratch;
         while (!stop_flag.load(std::memory_order_acquire)) {
             if (!en) {
                 WaitForSingleObject(stop_ev, 200);
@@ -3728,9 +4191,37 @@ struct ZbWasapiPcmPlayer {
                 WaitForSingleObject(stop_ev, 200);
                 continue;
             }
+
+            bool native_mix_fallback = false;
+            uint32_t out_rate = 48000;
+            uint16_t out_ch = 2;
+            bool out_float32 = false;
+
             WAVEFORMATEX wfx = MakePcm16Format(48000, 2);
             const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | kZbAudClntAutoConvertPcm | kZbAudClntSrcDefaultQuality;
-            if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20ms */, 0, &wfx, nullptr))) {
+            HRESULT hr_init = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20ms */, 0, &wfx, nullptr);
+            if (FAILED(hr_init)) {
+                // Fallback to the endpoint's native MixFormat (e.g. virtual cables / Bluetooth
+                // audio devices that reject AUTOCONVERTPCM) with software format/rate conversion.
+                WAVEFORMATEX* mix_fmt = nullptr;
+                if (SUCCEEDED(client->GetMixFormat(&mix_fmt)) && mix_fmt) {
+                    out_rate = std::max<uint32_t>(8000u, mix_fmt->nSamplesPerSec);
+                    out_ch = std::max<uint16_t>(1u, mix_fmt->nChannels);
+                    out_float32 = is_ieee_float(mix_fmt);
+                    hr_init = client->Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        200000,
+                        0,
+                        mix_fmt,
+                        nullptr);
+                    CoTaskMemFree(mix_fmt);
+                    if (SUCCEEDED(hr_init)) {
+                        native_mix_fallback = true;
+                    }
+                }
+            }
+            if (FAILED(hr_init)) {
                 WaitForSingleObject(stop_ev, 250);
                 continue;
             }
@@ -3753,6 +4244,7 @@ struct ZbWasapiPcmPlayer {
                 WaitForSingleObject(stop_ev, 200);
                 continue;
             }
+            audio_started.store(true, std::memory_order_release);
 
             HANDLE wh[3] = {stop_ev, reinit_ev, data_ev};
             while (!stop_flag.load(std::memory_order_acquire) &&
@@ -3768,22 +4260,84 @@ struct ZbWasapiPcmPlayer {
                 if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) break;
                 if (FAILED(ghr) || !ptr) continue;
 
-                const size_t want_samples = static_cast<size_t>(avail) * 2u;
                 if (muted.load(std::memory_order_relaxed)) {
                     rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
                     continue;
                 }
-                auto* dst = reinterpret_cast<int16_t*>(ptr);
-                const size_t got = ring.PopStereo(dst, want_samples);
-                if (got == 0) {
-                    rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
-                } else {
-                    if (got < want_samples) {
-                        std::memset(dst + got, 0, (want_samples - got) * sizeof(int16_t));
+                if (!native_mix_fallback) {
+                    const size_t want_samples = static_cast<size_t>(avail) * 2u;
+                    auto* dst = reinterpret_cast<int16_t*>(ptr);
+                    const size_t got = ring.PopStereo(dst, want_samples);
+                    if (got == 0) {
+                        rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+                    } else {
+                        if (got < want_samples) {
+                            std::memset(dst + got, 0, (want_samples - got) * sizeof(int16_t));
+                        }
+                        rc->ReleaseBuffer(avail, 0);
                     }
-                    rc->ReleaseBuffer(avail, 0);
+                } else {
+                    const size_t src_frames = std::max<size_t>(
+                        1u,
+                        static_cast<size_t>((static_cast<uint64_t>(avail) * 48000ULL + out_rate / 2u) / out_rate));
+                    pop_stereo_scratch.resize(src_frames * 2u);
+                    const size_t got_samples = ring.PopStereo(pop_stereo_scratch.data(), src_frames * 2u);
+                    if (got_samples == 0) {
+                        rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+                    } else {
+                        const size_t got_frames = std::max<size_t>(1u, got_samples / 2u);
+                        if (got_samples < pop_stereo_scratch.size()) {
+                            std::memset(
+                                pop_stereo_scratch.data() + got_samples,
+                                0,
+                                (pop_stereo_scratch.size() - got_samples) * sizeof(int16_t));
+                        }
+                        if (out_float32) {
+                            auto* dst_f = reinterpret_cast<float*>(ptr);
+                            for (UINT32 f = 0; f < avail; ++f) {
+                                const double pos = (static_cast<double>(f) * static_cast<double>(got_frames)) /
+                                                   static_cast<double>(avail);
+                                const size_t i0 = std::min<size_t>(static_cast<size_t>(pos), got_frames - 1u);
+                                const size_t i1 = std::min<size_t>(i0 + 1u, got_frames - 1u);
+                                const float frac = static_cast<float>(pos - static_cast<double>(i0));
+                                const float l = ((1.0f - frac) * pop_stereo_scratch[i0 * 2u] +
+                                                 frac * pop_stereo_scratch[i1 * 2u]) / 32768.0f;
+                                const float r = ((1.0f - frac) * pop_stereo_scratch[i0 * 2u + 1u] +
+                                                 frac * pop_stereo_scratch[i1 * 2u + 1u]) / 32768.0f;
+                                if (out_ch == 1) {
+                                    dst_f[f] = 0.5f * (l + r);
+                                } else {
+                                    dst_f[static_cast<size_t>(f) * out_ch] = l;
+                                    dst_f[static_cast<size_t>(f) * out_ch + 1u] = r;
+                                    for (uint16_t c = 2; c < out_ch; ++c) {
+                                        dst_f[static_cast<size_t>(f) * out_ch + c] = 0.0f;
+                                    }
+                                }
+                            }
+                        } else {
+                            auto* dst_i = reinterpret_cast<int16_t*>(ptr);
+                            for (UINT32 f = 0; f < avail; ++f) {
+                                const size_t idx = std::min<size_t>(
+                                    static_cast<size_t>((static_cast<uint64_t>(f) * got_frames) / avail),
+                                    got_frames - 1u);
+                                const int16_t l = pop_stereo_scratch[idx * 2u];
+                                const int16_t r = pop_stereo_scratch[idx * 2u + 1u];
+                                if (out_ch == 1) {
+                                    dst_i[f] = static_cast<int16_t>((static_cast<int32_t>(l) + r) / 2);
+                                } else {
+                                    dst_i[static_cast<size_t>(f) * out_ch] = l;
+                                    dst_i[static_cast<size_t>(f) * out_ch + 1u] = r;
+                                    for (uint16_t c = 2; c < out_ch; ++c) {
+                                        dst_i[static_cast<size_t>(f) * out_ch + c] = 0;
+                                    }
+                                }
+                            }
+                        }
+                        rc->ReleaseBuffer(avail, 0);
+                    }
                 }
             }
+            audio_started.store(false, std::memory_order_release);
             client->Stop();
         }
 
@@ -4086,13 +4640,56 @@ struct ZbWasapiMicCapture {
                 break;
             }
             ComPtr<IAudioClient> client;
-            if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+            HRESULT hr_act = dev->Activate(
+                __uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(client.GetAddressOf()));
+            if (FAILED(hr_act) || !client) {
+                if (hr_act == E_ACCESSDENIED) {
+                    if (on_error) {
+                        on_error("Windows 未授予麦克风权限，请在「系统设置 → 隐私和安全性 → 麦克风」中允许桌面应用访问");
+                        on_error = nullptr;
+                    }
+                    break;
+                }
                 WaitForSingleObject(stop_ev, 250);
                 continue;
             }
+
+            bool native_mix_fallback = false;
+            uint32_t cap_rate = 48000;
+            uint16_t cap_ch = 1;
+            uint16_t cap_bits = 16;
+            bool cap_float32 = false;
+
             WAVEFORMATEX wfx = MakePcm16Format(48000, 1);
             const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | kZbAudClntAutoConvertPcm | kZbAudClntSrcDefaultQuality;
             HRESULT hr_init = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wfx, nullptr);
+            if (FAILED(hr_init) && hr_init != E_ACCESSDENIED) {
+                // Fallback to the microphone's native MixFormat (fixes Bluetooth HFP 16kHz and
+                // multi-channel USB microphones where AUTOCONVERTPCM rejects 48kHz mono PCM16).
+                WAVEFORMATEX* mix_fmt = nullptr;
+                if (SUCCEEDED(client->GetMixFormat(&mix_fmt)) && mix_fmt) {
+                    cap_rate = std::max<uint32_t>(8000u, mix_fmt->nSamplesPerSec);
+                    cap_ch = std::max<uint16_t>(1u, mix_fmt->nChannels);
+                    cap_bits = mix_fmt->wBitsPerSample;
+                    cap_float32 = (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+                    if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix_fmt->cbSize >= 22) {
+                        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt);
+                        cap_float32 = IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0;
+                    }
+                    hr_init = client->Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        200000,
+                        0,
+                        mix_fmt,
+                        nullptr);
+                    CoTaskMemFree(mix_fmt);
+                    if (SUCCEEDED(hr_init)) {
+                        native_mix_fallback = true;
+                    }
+                }
+            }
             if (FAILED(hr_init)) {
                 if (hr_init == E_ACCESSDENIED) {
                     if (on_error) {
@@ -4119,6 +4716,7 @@ struct ZbWasapiMicCapture {
             }
 
             accum.clear();
+            std::vector<float> mono_src_f32;
             HANDLE wh[3] = {stop_ev, reinit_ev, data_ev};
             while (!stop_flag.load(std::memory_order_acquire) &&
                    dev_gen.load(std::memory_order_acquire) == gen) {
@@ -4136,13 +4734,62 @@ struct ZbWasapiMicCapture {
                         break;
                     }
                     if (FAILED(ghr)) break;
-                    const size_t bytes = static_cast<size_t>(num_frames) * 2u;
-                    if (bytes > 0) {
-                        if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
-                            accum.insert(accum.end(), bytes, 0);
+                    if (num_frames > 0) {
+                        if (!native_mix_fallback) {
+                            const size_t bytes = static_cast<size_t>(num_frames) * 2u;
+                            if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+                                accum.insert(accum.end(), bytes, 0);
+                            } else {
+                                accum.insert(accum.end(), data, data + bytes);
+                            }
                         } else {
-                            accum.insert(accum.end(), data, data + bytes);
+                            // Downmix native channels -> mono f32, then linear-resample to 48kHz PCM16.
+                            mono_src_f32.resize(num_frames);
+                            if ((buf_flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+                                std::fill(mono_src_f32.begin(), mono_src_f32.end(), 0.0f);
+                            } else if (cap_float32 && cap_bits == 32) {
+                                const auto* fptr = reinterpret_cast<const float*>(data);
+                                const float inv_ch = 1.0f / static_cast<float>(cap_ch);
+                                for (UINT32 i = 0; i < num_frames; ++i) {
+                                    float acc = 0.0f;
+                                    for (uint16_t c = 0; c < cap_ch; ++c) {
+                                        acc += fptr[static_cast<size_t>(i) * cap_ch + c];
+                                    }
+                                    mono_src_f32[i] = acc * inv_ch;
+                                }
+                            } else if (cap_bits == 16) {
+                                const auto* iptr = reinterpret_cast<const int16_t*>(data);
+                                const float inv_ch = 1.0f / (static_cast<float>(cap_ch) * 32768.0f);
+                                for (UINT32 i = 0; i < num_frames; ++i) {
+                                    float acc = 0.0f;
+                                    for (uint16_t c = 0; c < cap_ch; ++c) {
+                                        acc += static_cast<float>(iptr[static_cast<size_t>(i) * cap_ch + c]);
+                                    }
+                                    mono_src_f32[i] = acc * inv_ch;
+                                }
+                            } else {
+                                std::fill(mono_src_f32.begin(), mono_src_f32.end(), 0.0f);
+                            }
+
+                            const size_t dst_frames = std::max<size_t>(
+                                1u,
+                                static_cast<size_t>((static_cast<uint64_t>(num_frames) * 48000ULL + cap_rate / 2u) / cap_rate));
+                            const size_t prev_sz = accum.size();
+                            accum.resize(prev_sz + dst_frames * 2u);
+                            auto* dst_i16 = reinterpret_cast<int16_t*>(accum.data() + prev_sz);
+                            for (size_t df = 0; df < dst_frames; ++df) {
+                                const double pos = (static_cast<double>(df) * static_cast<double>(num_frames)) /
+                                                   static_cast<double>(dst_frames);
+                                const size_t i0 = std::min<size_t>(static_cast<size_t>(pos), num_frames - 1u);
+                                const size_t i1 = std::min<size_t>(i0 + 1u, num_frames - 1u);
+                                const float frac = static_cast<float>(pos - static_cast<double>(i0));
+                                const float sample = std::clamp(
+                                    (1.0f - frac) * mono_src_f32[i0] + frac * mono_src_f32[i1],
+                                    -1.0f, 1.0f);
+                                dst_i16[df] = static_cast<int16_t>(std::lround(sample * 32767.0f));
+                            }
                         }
+
                         while (accum.size() >= kFrameBytes) {
                             const auto* s = reinterpret_cast<const int16_t*>(accum.data());
                             int peak = 0;
@@ -4266,7 +4913,7 @@ struct ZbWinNativeViewer {
     std::mutex audio_mu;
     std::unique_ptr<ZbWasapiPcmPlayer> audio_player;
     std::unique_ptr<ZbWasapiMicCapture> mic_capturer;
-    std::string audio_status_json;
+    std::deque<std::string> audio_status_queue;
 
     // Cross-device bidirectional drag-and-drop file transfer (0x04)
     struct TransferUiState {
@@ -4332,6 +4979,8 @@ struct ZbWinNativeViewer {
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT reset_token = 0;
     bool allow_tearing = false;
+    bool frame_latency_waitable = false;
+    HANDLE frame_latency_event = nullptr;
 
     ComPtr<IMFTransform> dec_mft;
     bool dxva_active = false;
@@ -5530,13 +6179,25 @@ struct ZbWinNativeViewer {
         return SendPacketRawLocked(data, static_cast<int>(len));
     }
 
+    void PushAudioStatusJsonLocked(std::string json) {
+        if (audio_status_queue.size() >= 8) {
+            audio_status_queue.pop_front();
+        }
+        audio_status_queue.push_back(std::move(json));
+    }
+
     void HandleIncomingAudioDownFrame(const uint8_t* data, size_t len) {
         if (!data || len < 8) return;
         const uint8_t flags_codec = data[0];
         if (flags_codec == 0x80) {
-            host_audio_capable.store(true, std::memory_order_release);
+            std::string json(reinterpret_cast<const char*>(data + 8), len - 8);
+            const bool no_mic_route = (json.find("\"micRoute\":\"none\"") != std::string::npos);
+            const bool audio_off = (json.find("\"audioSupported\":false") != std::string::npos);
+            if (!(no_mic_route && audio_off)) {
+                host_audio_capable.store(true, std::memory_order_release);
+            }
             std::lock_guard<std::mutex> lk(audio_mu);
-            audio_status_json.assign(reinterpret_cast<const char*>(data + 8), len - 8);
+            PushAudioStatusJsonLocked(std::move(json));
             return;
         }
         if (flags_codec != 0x01 || !remote_audio_enabled.load(std::memory_order_acquire)) return;
@@ -5564,7 +6225,8 @@ struct ZbWinNativeViewer {
             conn_ms > 0 && (GetTickCount64() - conn_ms) > 1500ULL) {
             eff_mic = false;
             std::lock_guard<std::mutex> lk(audio_mu);
-            audio_status_json = "{\"micPermissionDenied\":true,\"error\":\"被控端版本较旧，不支持麦克风传音，请先更新远端 ZeroBound\"}";
+            PushAudioStatusJsonLocked(
+                "{\"micPermissionDenied\":true,\"error\":\"被控端版本较旧或未启用音频接收，暂不支持麦克风传音\"}");
         }
         remote_audio_enabled.store(want_remote_audio, std::memory_order_release);
         mic_enabled.store(eff_mic, std::memory_order_release);
@@ -5599,7 +6261,8 @@ struct ZbWinNativeViewer {
                             mic_enabled.store(false, std::memory_order_release);
                             {
                                 std::lock_guard<std::mutex> lk2(audio_mu);
-                                audio_status_json = "{\"micPermissionDenied\":true,\"error\":\"" + err_msg + "\"}";
+                                PushAudioStatusJsonLocked(
+                                    "{\"micPermissionDenied\":true,\"error\":\"" + err_msg + "\"}");
                             }
                             if (state.load(std::memory_order_acquire) == 1) {
                                 SendInput(9, remote_audio_enabled.load(std::memory_order_relaxed) ? 1 : 0, 0);
@@ -5619,8 +6282,9 @@ struct ZbWinNativeViewer {
 
     std::string TakeAudioStatusJson() {
         std::lock_guard<std::mutex> lk(audio_mu);
-        std::string out = std::move(audio_status_json);
-        audio_status_json.clear();
+        if (audio_status_queue.empty()) return {};
+        std::string out = std::move(audio_status_queue.front());
+        audio_status_queue.pop_front();
         return out;
     }
 
@@ -6422,22 +7086,33 @@ struct ZbWinNativeViewer {
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.Scaling = DXGI_SCALING_STRETCH;
         scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        scd.Flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        scd.Flags = (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        frame_latency_waitable = true;
 
         if (FAILED(factory2->CreateSwapChainForHwnd(
                 device.Get(), video_hwnd, &scd, nullptr, nullptr, &swap_chain))) {
-            scd.Flags = 0;
-            allow_tearing = false;
+            frame_latency_waitable = false;
+            scd.Flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
             if (FAILED(factory2->CreateSwapChainForHwnd(
                     device.Get(), video_hwnd, &scd, nullptr, nullptr, &swap_chain))) {
-                return false;
+                scd.Flags = 0;
+                allow_tearing = false;
+                if (FAILED(factory2->CreateSwapChainForHwnd(
+                        device.Get(), video_hwnd, &scd, nullptr, nullptr, &swap_chain))) {
+                    return false;
+                }
             }
         }
         factory2->MakeWindowAssociation(video_hwnd, DXGI_MWA_NO_ALT_ENTER);
 
         ComPtr<IDXGISwapChain2> sc2;
         if (SUCCEEDED(swap_chain.As(&sc2))) {
-            sc2->SetMaximumFrameLatency(2);
+            // MaximumFrameLatency = 1 per AGENTS.md §1.3.2 & §4.2 (zero present queue lag).
+            sc2->SetMaximumFrameLatency(1);
+            if (frame_latency_waitable) {
+                frame_latency_event = sc2->GetFrameLatencyWaitableObject();
+            }
         }
 
         if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr))) {
@@ -6502,10 +7177,13 @@ struct ZbWinNativeViewer {
         vp_src_h = 0;
         ctx->Flush();
 
-        UINT flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        UINT flags = (allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
+                     (frame_latency_waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
         if (FAILED(swap_chain->ResizeBuffers(3, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, flags))) {
             allow_tearing = false;
-            swap_chain->ResizeBuffers(3, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            UINT fallback_flags =
+                frame_latency_waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
+            swap_chain->ResizeBuffers(3, nw, nh, DXGI_FORMAT_B8G8R8A8_UNORM, fallback_flags);
         }
         sc_w = nw;
         sc_h = nh;
@@ -6695,6 +7373,9 @@ struct ZbWinNativeViewer {
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
         if (SUCCEEDED(video_ctx->VideoProcessorBlt(vp.Get(), sc_out_view.Get(), 0, 1, &stream))) {
+            if (frame_latency_event) {
+                WaitForSingleObjectEx(frame_latency_event, 8, TRUE);
+            }
             HRESULT phr = swap_chain->Present(0, allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (FAILED(phr) && allow_tearing) {
                 allow_tearing = false;
@@ -7060,7 +7741,7 @@ struct ZbWinNativeViewer {
                     {
                         std::unique_lock<std::mutex> lk(rx_mu);
                         rx_space_cv.wait(lk, [this]() {
-                            return stop_flag.load(std::memory_order_acquire) || rx_eof || rx_queue.size() < 6;
+                            return stop_flag.load(std::memory_order_acquire) || rx_eof || rx_queue.size() < 3;
                         });
                         if (stop_flag.load(std::memory_order_acquire) || rx_eof) break;
                         rx_queue.push_back(std::move(frame));
@@ -7172,6 +7853,10 @@ struct ZbWinNativeViewer {
         vp_enum.Reset();
         last_frame_nv12.Reset();
         upload_nv12.Reset();
+        if (frame_latency_event) {
+            CloseHandle(frame_latency_event);
+            frame_latency_event = nullptr;
+        }
         swap_chain.Reset();
         video_ctx.Reset();
         video_dev.Reset();
@@ -7304,14 +7989,14 @@ __declspec(dllexport) void zb_win_h264_enc_set_bitrate(ZbWinH264Enc* enc, uint32
         v.vt = VT_UI4;
         v.ulVal = enc->bitrate_bps;
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-        v.ulVal = std::min<uint32_t>(enc->bitrate_bps * 2u, 100000000u);
+        v.ulVal = std::min<uint32_t>((enc->bitrate_bps / 4u) * 5u, 100000000u);
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
-        v.ulVal = std::max<uint32_t>(enc->bitrate_bps / 16u, 500000u);
+        const uint32_t fps_clamped = std::max(15u, enc->fps);
+        v.ulVal = std::max<uint32_t>(enc->bitrate_bps / (fps_clamped * 4u), 131072u);
         enc->codec_api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
         v.ulVal = (enc->bitrate_bps >= 45000000u) ? 18u : ((enc->bitrate_bps >= 30000000u) ? 22u : 26u);
         enc->codec_api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
-        v.ulVal = 1;
-        enc->codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+        // Never force a giant IDR on live bitrate change (causes 120Hz stutter spikes).
     }
 }
 

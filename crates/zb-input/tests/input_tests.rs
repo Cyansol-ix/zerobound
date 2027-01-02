@@ -1282,3 +1282,258 @@ fn watchdog_migration_timeout_expires_with_neutral_gamepad_and_unblocks_cleanup(
     assert_eq!(wd.cleanup_stale_gamepads(2_001, &mut injector), 1);
     assert_eq!(injector.removed_gamepads(), vec![0]);
 }
+
+// ============================================================================
+// 5. V014-B1 macOS -> Windows Full Keyboard Translator & WinKeyMapping Tests
+// ============================================================================
+
+#[test]
+fn hid_to_win_key_covers_f1_to_f24_arrows_nav_pause_and_modifiers() {
+    use zb_input::{hid_to_win_key, WinKeyMapping};
+
+    // F1..=F12 use hardware scancodes with KEYEVENTF_SCANCODE.
+    let f_keys = [
+        (hid::F1, 0x70, 0x3B),
+        (hid::F2, 0x71, 0x3C),
+        (hid::F3, 0x72, 0x3D),
+        (hid::F4, 0x73, 0x3E),
+        (hid::F5, 0x74, 0x3F),
+        (hid::F6, 0x75, 0x40),
+        (hid::F7, 0x76, 0x41),
+        (hid::F8, 0x77, 0x42),
+        (hid::F9, 0x78, 0x43),
+        (hid::F10, 0x79, 0x44),
+        (hid::F11, 0x7A, 0x57),
+        (hid::F12, 0x7B, 0x58),
+    ];
+    for (k, vk, scan) in f_keys {
+        assert_eq!(
+            hid_to_win_key(k),
+            Some(WinKeyMapping::scancode(vk, scan, false))
+        );
+    }
+
+    // F24 scancode is Set-1 0x76 (not 0x6F), dispatched via VK.
+    assert_eq!(
+        hid_to_win_key(hid::F24),
+        Some(WinKeyMapping::virtual_key(0x87, 0x76, false))
+    );
+    // Pause dispatches via VK_PAUSE without truncating E1 1D to LCtrl.
+    assert_eq!(
+        hid_to_win_key(hid::PAUSE),
+        Some(WinKeyMapping::virtual_key(0x13, 0x45, false))
+    );
+    // Arrows, Home/End/PgUp/PgDn/Delete, Win keys all use extended scancodes.
+    for (k, vk, scan) in [
+        (hid::HOME, 0x24, 0x47),
+        (hid::PAGE_UP, 0x21, 0x49),
+        (hid::DELETE, 0x2E, 0x53),
+        (hid::END, 0x23, 0x4F),
+        (hid::PAGE_DOWN, 0x22, 0x51),
+        (hid::ARROW_RIGHT, 0x27, 0x4D),
+        (hid::ARROW_LEFT, 0x25, 0x4B),
+        (hid::ARROW_DOWN, 0x28, 0x50),
+        (hid::ARROW_UP, 0x26, 0x48),
+        (hid::LEFT_GUI, 0x5B, 0x5B),
+        (hid::RIGHT_GUI, 0x5C, 0x5C),
+    ] {
+        assert_eq!(
+            hid_to_win_key(k),
+            Some(WinKeyMapping::scancode(vk, scan, true))
+        );
+    }
+    // Esc, Backspace, Tab use normal scancodes.
+    assert_eq!(
+        hid_to_win_key(hid::ESCAPE),
+        Some(WinKeyMapping::scancode(0x1B, 0x01, false))
+    );
+    assert_eq!(
+        hid_to_win_key(hid::BACKSPACE),
+        Some(WinKeyMapping::scancode(0x08, 0x0E, false))
+    );
+    assert_eq!(
+        hid_to_win_key(hid::TAB),
+        Some(WinKeyMapping::scancode(0x09, 0x0F, false))
+    );
+}
+
+#[test]
+fn mac_to_win_translator_handles_shortcuts_fn_pairs_repeat_capslock_and_lifo_release() {
+    use zb_input::{mac_flags, reconcile_caps_lock_state, KeyboardInputTranslator};
+
+    let mut tr = KeyboardInputTranslator::new(
+        ModifierMappingProfile::CmdToAltSwap,
+        RemapDirection::MacToWin,
+        false,
+    );
+
+    // 1. Cmd+C -> LCtrl+C, Ctrl+R -> LWin+R (Win Run dialog), Option+F4 -> LAlt+F4.
+    assert_eq!(
+        tr.process_mac_flags_changed(0x37, mac_flags::COMMAND | mac_flags::DEV_LCMD)
+            .as_slice(),
+        &[KeyTransition::new(hid::LEFT_CONTROL, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x08, true, false).as_slice(),
+        &[KeyTransition::new(hid::C, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x08, false, false).as_slice(),
+        &[KeyTransition::new(hid::C, false)]
+    );
+    assert_eq!(
+        tr.process_mac_flags_changed(0x37, 0).as_slice(),
+        &[KeyTransition::new(hid::LEFT_CONTROL, false)]
+    );
+
+    // Physical macOS LCtrl (0x3B) maps to Windows LWin (0xE3).
+    // Test Cocoa-only fallback (e.g. BT keyboard with lower 16 device bits = 0).
+    assert_eq!(
+        tr.process_mac_flags_changed(0x3B, mac_flags::CONTROL).as_slice(),
+        &[KeyTransition::new(hid::LEFT_GUI, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x0F, true, false).as_slice(),
+        &[KeyTransition::new(hid::R, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x0F, false, false).as_slice(),
+        &[KeyTransition::new(hid::R, false)]
+    );
+    assert_eq!(
+        tr.process_mac_flags_changed(0x3B, 0).as_slice(),
+        &[KeyTransition::new(hid::LEFT_GUI, false)]
+    );
+
+    // Option + F4 -> LAlt + F4.
+    assert_eq!(
+        tr.process_mac_flags_changed(0x3A, mac_flags::OPTION | mac_flags::DEV_LALT)
+            .as_slice(),
+        &[KeyTransition::new(hid::LEFT_ALT, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x76, true, false).as_slice(),
+        &[KeyTransition::new(hid::F4, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x76, false, false).as_slice(),
+        &[KeyTransition::new(hid::F4, false)]
+    );
+    assert_eq!(
+        tr.process_mac_flags_changed(0x3A, 0).as_slice(),
+        &[KeyTransition::new(hid::LEFT_ALT, false)]
+    );
+
+    // 2. Overlapping LOption + LCmd + Tab must NOT drop LAlt while LOption is still held.
+    assert_eq!(
+        tr.process_mac_flags_changed(0x3A, mac_flags::OPTION | mac_flags::DEV_LALT)
+            .as_slice(),
+        &[KeyTransition::new(hid::LEFT_ALT, true)]
+    );
+    assert_eq!(
+        tr.process_mac_flags_changed(
+            0x37,
+            mac_flags::OPTION | mac_flags::DEV_LALT | mac_flags::COMMAND | mac_flags::DEV_LCMD
+        )
+        .as_slice(),
+        &[KeyTransition::new(hid::LEFT_CONTROL, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x30, true, false).as_slice(),
+        &[
+            KeyTransition::new(hid::LEFT_CONTROL, false),
+            KeyTransition::new(hid::TAB, true),
+        ]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x30, false, false).as_slice(),
+        &[KeyTransition::new(hid::TAB, false)]
+    );
+    // Releasing LCmd while LOption stays held keeps LAlt down.
+    assert_eq!(
+        tr.process_mac_flags_changed(0x37, mac_flags::OPTION | mac_flags::DEV_LALT)
+            .as_slice(),
+        &[]
+    );
+    // Releasing LOption finally releases LAlt.
+    assert_eq!(
+        tr.process_mac_flags_changed(0x3A, 0).as_slice(),
+        &[KeyTransition::new(hid::LEFT_ALT, false)]
+    );
+
+    // 3. MacBook Fn-pair release mismatch: keyDown(Home 0x73), user releases Fn early -> keyUp(Left 0x7B).
+    assert_eq!(
+        tr.process_mac_key(0x73, true, false).as_slice(),
+        &[KeyTransition::new(hid::HOME, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x7B, false, false).as_slice(),
+        &[KeyTransition::new(hid::HOME, false)]
+    );
+    assert!(!tr.has_held_keys());
+
+    // Same for Fn+Backspace (Delete 0x75 down -> Backspace 0x33 up).
+    assert_eq!(
+        tr.process_mac_key(0x75, true, false).as_slice(),
+        &[KeyTransition::new(hid::DELETE, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x33, false, false).as_slice(),
+        &[KeyTransition::new(hid::DELETE, false)]
+    );
+    assert!(!tr.has_held_keys());
+
+    // 4. Long-press key repeat forwards regular keys (e.g. Backspace, ArrowLeft), suppresses modifiers.
+    assert_eq!(
+        tr.process_mac_key(0x33, true, false).as_slice(),
+        &[KeyTransition::new(hid::BACKSPACE, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x33, true, true).as_slice(),
+        &[KeyTransition::new(hid::BACKSPACE, true)]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x37, true, true).as_slice(),
+        &[]
+    );
+    assert_eq!(
+        tr.process_mac_key(0x33, false, false).as_slice(),
+        &[KeyTransition::new(hid::BACKSPACE, false)]
+    );
+
+    // 5. CapsLock toggle + host reconciliation helper.
+    assert_eq!(
+        tr.process_mac_flags_changed(0x39, mac_flags::CAPS_LOCK)
+            .as_slice(),
+        &[
+            KeyTransition::new(hid::CAPS_LOCK, true),
+            KeyTransition::new(hid::CAPS_LOCK, false),
+        ]
+    );
+    assert!(tr.is_caps_lock_on());
+    assert_eq!(reconcile_caps_lock_state(true, true), None);
+    assert_eq!(
+        reconcile_caps_lock_state(true, false),
+        Some([
+            KeyTransition::new(hid::CAPS_LOCK, true),
+            KeyTransition::new(hid::CAPS_LOCK, false),
+        ])
+    );
+
+    // 6. Ordered LIFO release_all_held releases non-modifiers BEFORE remapped modifiers.
+    let _ = tr.process_mac_flags_changed(
+        0x37,
+        mac_flags::CAPS_LOCK | mac_flags::COMMAND | mac_flags::DEV_LCMD,
+    );
+    let _ = tr.process_mac_key(0x00, true, false); // A
+    let _ = tr.process_mac_key(0x35, true, false); // Escape
+    assert_eq!(
+        tr.release_all_held().as_slice(),
+        &[
+            KeyTransition::new(hid::ESCAPE, false),
+            KeyTransition::new(hid::A, false),
+            KeyTransition::new(hid::LEFT_CONTROL, false),
+        ]
+    );
+    assert!(!tr.has_held_keys());
+}

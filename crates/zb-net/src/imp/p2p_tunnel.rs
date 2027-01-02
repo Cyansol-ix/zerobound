@@ -2548,13 +2548,18 @@ async fn run_encrypted_stream_bridge(
     let mut rx_reorder: BTreeMap<u32, (u8, Vec<u8>)> = BTreeMap::new();
 
     let mut tcp_read_buf = vec![0u8; MAX_TUNNEL_PLAINTEXT_BYTES - INNER_DATA_HDR_BYTES];
+    let mut tx_pt_buf = Vec::with_capacity(MAX_TUNNEL_PLAINTEXT_BYTES);
     let mut wire_rx_buf = [0u8; 1500];
     let mut ack_dirty = false;
     let mut unacked_rx_count: u32 = 0;
+    let tunnel_start = Instant::now();
+    let mut tx_pacer = crate::imp::pacer::MicrosecondPacer::new(64_000_000);
+    let mut paced_bps: u64 = 64_000_000;
+    use crate::contract::PacketPacer as _;
     let mut last_tx_activity = Instant::now();
     let mut last_rx_activity = Instant::now();
     let mut last_upgrade_try = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(8));
+    let mut tick = tokio::time::interval(Duration::from_millis(4));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut upgrade_buf = [0u8; 256];
     let sender_flags = if cfg.is_host { PUNCH_FLAG_IS_HOST_SENDER } else { 0 };
@@ -2715,6 +2720,7 @@ async fn run_encrypted_stream_bridge(
                                     .copied()
                                     .take_while(|&k| k < cum_ack)
                                     .collect();
+                                let acked_any = !done_keys.is_empty();
                                 for k in done_keys {
                                     if let Some(sent) = inflight.remove(&k) {
                                         if sent.retransmits == 0 {
@@ -2736,9 +2742,9 @@ async fn run_encrypted_stream_bridge(
                                     let fast_rto = Duration::from_millis((cur_rtt_ms / 2).clamp(12, 100));
                                     if let Some(missing) = inflight.get_mut(&cum_ack) {
                                         if now.duration_since(missing.last_sent) >= fast_rto {
-                                            let mut rpt = Vec::with_capacity(INNER_DATA_HDR_BYTES + missing.payload.len());
-                                            rpt.extend_from_slice(&missing.stream_seq.to_le_bytes());
-                                            rpt.extend_from_slice(&missing.payload);
+                                            tx_pt_buf.clear();
+                                            tx_pt_buf.extend_from_slice(&missing.stream_seq.to_le_bytes());
+                                            tx_pt_buf.extend_from_slice(&missing.payload);
                                             if let Ok(wire_len) = encrypt_tunnel_packet(
                                                 &tx_cipher,
                                                 &mut tx_slot,
@@ -2746,7 +2752,7 @@ async fn run_encrypted_stream_bridge(
                                                 missing.flags,
                                                 transport_sid,
                                                 tx_pkt_seq,
-                                                &rpt,
+                                                &tx_pt_buf,
                                             ) {
                                                 tx_pkt_seq += 1;
                                                 let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
@@ -2756,9 +2762,16 @@ async fn run_encrypted_stream_bridge(
                                                 missing.last_sent = now;
                                                 missing.retransmits = missing.retransmits.saturating_add(1);
                                                 last_tx_activity = now;
+                                                // Gently pull back pacing ceiling on loss to smooth retries.
+                                                paced_bps = (paced_bps.saturating_mul(92) / 100).max(16_000_000);
+                                                tx_pacer.update_bandwidth_bps(paced_bps);
                                             }
                                         }
                                     }
+                                } else if acked_any {
+                                    // Smooth recovery of pacing rate on clean cumulative ACK progress.
+                                    paced_bps = (paced_bps.saturating_add(250_000)).min(96_000_000);
+                                    tx_pacer.update_bandwidth_bps(paced_bps);
                                 }
                                 // Reply once to a keepalive ping (with flags=0, no ping-pong loop) so
                                 // both sides keep `last_rx_activity` fresh during 0fps static idle!
@@ -2806,9 +2819,9 @@ async fn run_encrypted_stream_bridge(
                     Ok(n) => {
                         let sseq = next_stream_seq;
                         next_stream_seq = next_stream_seq.wrapping_add(1);
-                        let mut pt = Vec::with_capacity(INNER_DATA_HDR_BYTES + n);
-                        pt.extend_from_slice(&sseq.to_le_bytes());
-                        pt.extend_from_slice(&tcp_read_buf[..n]);
+                        tx_pt_buf.clear();
+                        tx_pt_buf.extend_from_slice(&sseq.to_le_bytes());
+                        tx_pt_buf.extend_from_slice(&tcp_read_buf[..n]);
 
                         if let Ok(wire_len) = encrypt_tunnel_packet(
                             &tx_cipher,
@@ -2817,8 +2830,22 @@ async fn run_encrypted_stream_bridge(
                             0,
                             transport_sid,
                             tx_pkt_seq,
-                            &pt,
+                            &tx_pt_buf,
                         ) {
+                            // Microsecond UDP Pacing for large video burst chunks (> 128 B) while
+                            // allowing small interactive input/control frames to bypass with 0 delay.
+                            if n > 128 {
+                                let now_us = tunnel_start.elapsed().as_micros() as u64;
+                                let send_at_us = tx_pacer.schedule_packet(
+                                    zb_proto::ChannelId::VideoStream,
+                                    wire_len,
+                                    now_us,
+                                );
+                                if send_at_us > now_us.saturating_add(250) {
+                                    let wait_us = (send_at_us - now_us).min(2_000);
+                                    tokio::time::sleep(Duration::from_micros(wait_us)).await;
+                                }
+                            }
                             tx_pkt_seq += 1;
                             let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;
                             if transport.send_packet(&tx_slot.buf[aad_start..aad_start + wire_len]).await.is_err() {
@@ -2887,9 +2914,9 @@ async fn run_encrypted_stream_bridge(
                         break;
                     }
                     if now.duration_since(chunk.last_sent) >= rto {
-                        let mut pt = Vec::with_capacity(INNER_DATA_HDR_BYTES + chunk.payload.len());
-                        pt.extend_from_slice(&chunk.stream_seq.to_le_bytes());
-                        pt.extend_from_slice(&chunk.payload);
+                        tx_pt_buf.clear();
+                        tx_pt_buf.extend_from_slice(&chunk.stream_seq.to_le_bytes());
+                        tx_pt_buf.extend_from_slice(&chunk.payload);
                         if let Ok(wire_len) = encrypt_tunnel_packet(
                             &tx_cipher,
                             &mut tx_slot,
@@ -2897,7 +2924,7 @@ async fn run_encrypted_stream_bridge(
                             chunk.flags,
                             transport_sid,
                             tx_pkt_seq,
-                            &pt,
+                            &tx_pt_buf,
                         ) {
                             tx_pkt_seq += 1;
                             let aad_start = PACKET_HEADROOM_BYTES - OUTER_HDR_BYTES;

@@ -811,6 +811,32 @@ impl LocalIpcServer {
 
             match connected {
                 Ok(()) => {
+                    // Verify Named Pipe client PID per AGENTS.md §1.4.4 before accepting any frame.
+                    let peer_ok = {
+                        use std::os::windows::io::AsRawHandle;
+                        #[link(name = "kernel32")]
+                        unsafe extern "system" {
+                            fn GetNamedPipeClientProcessId(
+                                pipe: *mut std::ffi::c_void,
+                                client_process_id: *mut u32,
+                            ) -> i32;
+                        }
+                        let mut client_pid: u32 = 0;
+                        // SAFETY: `server_pipe` is a connected Windows Named Pipe handle and
+                        // `client_pid` is a valid writable `u32`.
+                        let got = unsafe {
+                            GetNamedPipeClientProcessId(
+                                server_pipe.as_raw_handle(),
+                                &mut client_pid,
+                            )
+                        };
+                        got != 0 && self.verify_peer_pid(client_pid).is_ok()
+                    };
+                    if !peer_ok {
+                        tracing::warn!(endpoint = %self.endpoint, "rejected unauthorized Windows Named Pipe peer");
+                        drop(server_pipe);
+                        continue;
+                    }
                     let ipc = Arc::clone(&self);
                     tokio::spawn(async move {
                         let mut pipe = server_pipe;

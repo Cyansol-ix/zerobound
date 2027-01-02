@@ -229,6 +229,10 @@ class SessionController extends ChangeNotifier {
     _preventSleep = prefs.preventSleep;
     _closeToTray = prefs.closeToTray;
     _remoteAudioEnabled = prefs.remoteAudioEnabled;
+    _modifierProfile = ZbModifierMappingProfile.values.firstWhere(
+      (ZbModifierMappingProfile p) => p.wireValue == prefs.modifierProfile,
+      orElse: () => ZbModifierMappingProfile.cmdToAltSwap,
+    );
     _streamConfig = _streamConfig.copyWith(
       width: prefs.width,
       height: prefs.height,
@@ -253,6 +257,7 @@ class SessionController extends ChangeNotifier {
       preventSleep: _preventSleep,
       closeToTray: _closeToTray,
       remoteAudioEnabled: _remoteAudioEnabled,
+      modifierProfile: _modifierProfile.wireValue,
     ).saveSync();
   }
 
@@ -361,7 +366,8 @@ class SessionController extends ChangeNotifier {
   TouchInteractionMode _touchMode = Platform.isAndroid
       ? TouchInteractionMode.trackpadPointer
       : TouchInteractionMode.directTouch;
-  ZbModifierMappingProfile _modifierProfile = ZbModifierMappingProfile.productivitySwap;
+  ZbModifierMappingProfile _modifierProfile = ZbModifierMappingProfile.cmdToAltSwap;
+  String _remoteOsHint = '';
   HudLayoutProfile _activeHudProfile = HudLayoutProfile.presetFpsShooter();
   GyroAimSettings _gyroSettings = const GyroAimSettings();
 
@@ -733,12 +739,22 @@ class SessionController extends ChangeNotifier {
       return;
     }
     final audioSupported = map['audioSupported'];
+    final micActive = map['micActive'];
+    final micRequested = map['micRequested'];
     final route = (map['micRoute'] as String?) ?? '';
     final device = (map['micDevice'] as String?) ?? '';
     final prevRoute = _micRouteKind;
     final prevDev = _micDeviceName;
     if (route.isNotEmpty) _micRouteKind = route;
     if (device.isNotEmpty) _micDeviceName = device;
+
+    if (_micEnabled && (route == 'none' || (micActive == false && micRequested == true))) {
+      _micEnabled = false;
+      _applyNativeAudioConfig();
+      _onAudioNotice?.call('被控端音频输出/虚拟麦克风不可用，已自动关闭麦克风传音');
+      notifyListeners();
+      return;
+    }
 
     if (audioSupported == false && _remoteAudioEnabled) {
       _onAudioNotice?.call('被控端当前系统版本不支持系统音频采集（macOS 需 13.0+）');
@@ -1121,6 +1137,7 @@ class SessionController extends ChangeNotifier {
     required String displayName,
     String? pinCode,
     bool viewOnly = false,
+    String remoteOs = '',
   }) async {
     if (!Platform.isMacOS && !Platform.isWindows) {
       return false;
@@ -1141,6 +1158,8 @@ class SessionController extends ChangeNotifier {
         'ZB_VIEWER_FPS': '${_streamConfig.fps}',
         'ZB_VIEWER_QUALITY': '$_jpegQuality',
         'ZB_VIEWER_FOLLOW_HOST': _followHostResolution ? '1' : '0',
+        'ZB_MODIFIER_PROFILE': '${_modifierProfile.wireValue}',
+        if (remoteOs.trim().isNotEmpty) 'ZB_VIEWER_REMOTE_OS': remoteOs.trim(),
         if (_fillViewport) 'ZB_VIEWER_FILL': '1',
         if (viewOnly) 'ZB_VIEWER_VIEW_ONLY': '1',
       };
@@ -1167,6 +1186,7 @@ class SessionController extends ChangeNotifier {
     required String displayName,
     String? pinCode,
     bool viewOnly = false,
+    String remoteOs = '',
   }) async {
     if (!Platform.isMacOS && !Platform.isWindows) {
       return false;
@@ -1196,6 +1216,8 @@ class SessionController extends ChangeNotifier {
         'ZB_VIEWER_FPS': '${_streamConfig.fps}',
         'ZB_VIEWER_QUALITY': '$_jpegQuality',
         'ZB_VIEWER_FOLLOW_HOST': _followHostResolution ? '1' : '0',
+        'ZB_MODIFIER_PROFILE': '${_modifierProfile.wireValue}',
+        if (remoteOs.trim().isNotEmpty) 'ZB_VIEWER_REMOTE_OS': remoteOs.trim(),
         if (_fillViewport) 'ZB_VIEWER_FILL': '1',
         if (viewOnly) 'ZB_VIEWER_VIEW_ONLY': '1',
       };
@@ -1849,8 +1871,35 @@ class SessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setRemoteOsHint(String remoteOs) {
+    _remoteOsHint = remoteOs.trim();
+    if (Platform.isMacOS && _nativeMacVideoActive && _remoteOsHint.isNotEmpty) {
+      unawaited(
+        _macVideoChannel.invokeMethod<void>(
+          'setModifierProfile',
+          <String, Object>{
+            'profile': _modifierProfile.wireValue,
+            'remoteOs': _remoteOsHint,
+          },
+        ),
+      );
+    }
+  }
+
   void setModifierProfile(ZbModifierMappingProfile profile) {
     _modifierProfile = profile;
+    _persistViewerPrefs();
+    if (Platform.isMacOS && _nativeMacVideoActive) {
+      unawaited(
+        _macVideoChannel.invokeMethod<void>(
+          'setModifierProfile',
+          <String, Object>{
+            'profile': profile.wireValue,
+            if (_remoteOsHint.isNotEmpty) 'remoteOs': _remoteOsHint,
+          },
+        ),
+      );
+    }
     notifyListeners();
   }
 
@@ -2101,6 +2150,8 @@ class SessionController extends ChangeNotifier {
             'fill': _fillViewport,
             'topInset': _autoHideTopBar ? 0.0 : 34.0,
             'remoteAudioEnabled': _remoteAudioEnabled,
+            'modifierProfile': _modifierProfile.wireValue,
+            if (_remoteOsHint.isNotEmpty) 'remoteOs': _remoteOsHint,
           },
         );
         if (res != null && res['ok'] == true) {
@@ -3064,6 +3115,17 @@ class SessionController extends ChangeNotifier {
     for (final code in hidCodes.reversed) {
       sendKey(code, false);
     }
+  }
+
+  /// Sends privileged `INPUT_SEND_SAS (kind = 11)` so Windows Session 0 `zb-service.exe`
+  /// executes `SendSAS(FALSE)` (`Ctrl+Alt+Del`) instead of a kernel-ignored `SendInput` combo.
+  void sendSasCad() {
+    if (!isStreaming || _viewOnlyMode) return;
+    if (_hasLiveTransport) {
+      _sendLiveInput(11, 0, 0);
+      return;
+    }
+    sendShortcutCombo(const <int>[0xE0, 0xE2, 0x4C]);
   }
 
   void setGyroAimActive(bool enabled) {

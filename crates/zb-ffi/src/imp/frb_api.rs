@@ -284,6 +284,23 @@ pub fn disconnect_host(session_id: u64) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Enables or disables Client -> Host `0x02` microphone uplink on `session_id`.
+#[frb(sync)]
+pub fn set_mic_enabled(session_id: u64, enabled: bool) -> Result<(), String> {
+    global_runtime()
+        .set_mic_enabled(session_id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+/// Pushes 48 kHz mono/stereo `f32` microphone PCM into the session's lock-free SPSC `0x02` uplink ring.
+#[frb(sync)]
+pub fn push_mic_pcm_f32(session_id: u64, channels: u8, samples: Vec<f32>) -> Result<u32, String> {
+    global_runtime()
+        .push_mic_pcm_f32(session_id, channels, &samples)
+        .map(|n| n as u32)
+        .map_err(|e| e.to_string())
+}
+
 /// Queries the local `zb-agent` daemon status over the 16-byte binary IPC socket/pipe.
 #[frb]
 pub async fn query_local_daemon_status(

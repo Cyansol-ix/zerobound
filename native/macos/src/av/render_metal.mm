@@ -175,7 +175,9 @@ struct ZbMetalRendererState {
     uint32_t tonemap_op = 1u;  // 1 = ACES Filmic (default for HDR10->SDR), 2 = Extended Reinhard
     float sdr_target_nits = 203.0f;
     float source_peak_nits = 1000.0f;
+    uint64_t present_count = 0;
     std::mutex mutex;
+    std::mutex cache_mutex;
 };
 
 inline bool is_bt2020_buffer(CVPixelBufferRef pb) noexcept {
@@ -262,7 +264,7 @@ ZbMacStatus zb_mac_metal_renderer_create(
         layer.presentsWithTransaction = NO;
         layer.displaySyncEnabled = YES; // ProMotion 120Hz aligned presentation
         layer.framebufferOnly = YES;
-        layer.maximumDrawableCount = 2;
+        layer.maximumDrawableCount = 3; // Triple buffering eliminates 120Hz nextDrawable stalls
         if (width > 0 && height > 0) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
@@ -329,10 +331,6 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
     }
 
     auto* st = static_cast<ZbMetalRendererState*>(handle);
-    std::lock_guard<std::mutex> lock(st->mutex);
-    if (st->layer == nil || st->texture_cache == nullptr) {
-        return ZB_MAC_ERR_INVALID_ARG;
-    }
 
     @autoreleasepool {
         auto* pixel_buffer = static_cast<CVPixelBufferRef>(cv_pixel_buffer);
@@ -349,25 +347,59 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
 
         const bool is_bt2020 = !is_bgra && (is_bt2020_buffer(pixel_buffer) || is_p010);
         const bool is_pq = !is_bgra && (is_pq_hdr_buffer(pixel_buffer) || (is_p010 && is_bt2020));
-        const bool wants_edr_hdr =
-            is_pq && st->layer.wantsExtendedDynamicRangeContent && st->nv12_pipeline_hdr != nil;
 
-        const MTLPixelFormat target_fmt =
-            wants_edr_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-        if (st->layer.pixelFormat != target_fmt) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            st->layer.pixelFormat = target_fmt;
-            if (wants_edr_hdr && st->pq_colorspace != nullptr) {
-                st->layer.colorspace = st->pq_colorspace;
-            } else if (!wants_edr_hdr && st->sdr_colorspace != nullptr) {
-                st->layer.colorspace = st->sdr_colorspace;
+        // Snapshot immutable handles & update layer format under st->mutex, then release
+        // BEFORE blocking on [layer nextDrawable] or GPU command encoding so resize/tonemap
+        // calls never contend with 120Hz ProMotion frame presentation.
+        CAMetalLayer* layer = nil;
+        id<MTLCommandQueue> command_queue = nil;
+        id<MTLRenderPipelineState> nv12_pso_sdr = nil;
+        id<MTLRenderPipelineState> bgra_pso_sdr = nil;
+        id<MTLRenderPipelineState> nv12_pso_hdr = nil;
+        id<MTLRenderPipelineState> bgra_pso_hdr = nil;
+        CVMetalTextureCacheRef tex_cache = nullptr;
+        uint32_t tonemap_op = 1u;
+        float sdr_target_nits = 203.0f;
+        float source_peak_nits = 1000.0f;
+        uint64_t frame_num = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->layer == nil || st->texture_cache == nullptr || st->command_queue == nil) {
+                return ZB_MAC_ERR_INVALID_ARG;
             }
-            [CATransaction commit];
+            const bool wants_edr_hdr =
+                is_pq && st->layer.wantsExtendedDynamicRangeContent && st->nv12_pipeline_hdr != nil;
+            const MTLPixelFormat target_fmt =
+                wants_edr_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+            if (st->layer.pixelFormat != target_fmt) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                st->layer.pixelFormat = target_fmt;
+                if (wants_edr_hdr && st->pq_colorspace != nullptr) {
+                    st->layer.colorspace = st->pq_colorspace;
+                } else if (!wants_edr_hdr && st->sdr_colorspace != nullptr) {
+                    st->layer.colorspace = st->sdr_colorspace;
+                }
+                [CATransaction commit];
+            }
+            layer = st->layer;
+            command_queue = st->command_queue;
+            nv12_pso_sdr = st->nv12_pipeline_sdr;
+            bgra_pso_sdr = st->bgra_pipeline_sdr;
+            nv12_pso_hdr = st->nv12_pipeline_hdr;
+            bgra_pso_hdr = st->bgra_pipeline_hdr;
+            tex_cache = st->texture_cache;
+            CFRetain(tex_cache);
+            tonemap_op = st->tonemap_op;
+            sdr_target_nits = st->sdr_target_nits;
+            source_peak_nits = st->source_peak_nits;
+            frame_num = ++st->present_count;
         }
 
-        id<CAMetalDrawable> drawable = [st->layer nextDrawable];
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (drawable == nil) {
+            CFRelease(tex_cache);
             return ZB_MAC_OK;
         }
         const bool drawable_is_fp16 = (drawable.texture.pixelFormat == MTLPixelFormatRGBA16Float);
@@ -375,59 +407,98 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
         CVMetalTextureRef cv_tex_0 = nullptr;
         CVMetalTextureRef cv_tex_1 = nullptr;
 
-        if (is_bgra) {
-            const size_t w = CVPixelBufferGetWidth(pixel_buffer);
-            const size_t h = CVPixelBufferGetHeight(pixel_buffer);
-            const CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault,
-                st->texture_cache,
-                pixel_buffer,
-                nullptr,
-                MTLPixelFormatBGRA8Unorm,
-                w,
-                h,
-                0,
-                &cv_tex_0);
-            if (rc != kCVReturnSuccess || cv_tex_0 == nullptr) {
-                return ZB_MAC_ERR_INTERNAL;
-            }
-        } else {
-            const MTLPixelFormat y_fmt = is_p010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
-            const MTLPixelFormat uv_fmt = is_p010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
-            const size_t y_w = CVPixelBufferGetWidthOfPlane(pixel_buffer, 0);
-            const size_t y_h = CVPixelBufferGetHeightOfPlane(pixel_buffer, 0);
-            const size_t uv_w = CVPixelBufferGetWidthOfPlane(pixel_buffer, 1);
-            const size_t uv_h = CVPixelBufferGetHeightOfPlane(pixel_buffer, 1);
-
-            CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault,
-                st->texture_cache,
-                pixel_buffer,
-                nullptr,
-                y_fmt,
-                y_w,
-                y_h,
-                0,
-                &cv_tex_0);
-            if (rc != kCVReturnSuccess || cv_tex_0 == nullptr) {
-                return ZB_MAC_ERR_INTERNAL;
+        {
+            std::lock_guard<std::mutex> cache_lock(st->cache_mutex);
+            // Reclaim completed IOSurface wrappers periodically BEFORE creating new textures
+            // (never synchronously after [cmd_buf commit] when the in-flight frame still owns them).
+            if ((frame_num & 15u) == 0u) {
+                CVMetalTextureCacheFlush(tex_cache, 0);
             }
 
-            rc = CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault,
-                st->texture_cache,
-                pixel_buffer,
-                nullptr,
-                uv_fmt,
-                uv_w,
-                uv_h,
-                1,
-                &cv_tex_1);
-            if (rc != kCVReturnSuccess || cv_tex_1 == nullptr) {
-                CFRelease(cv_tex_0);
-                return ZB_MAC_ERR_INTERNAL;
+            if (is_bgra) {
+                const size_t w = CVPixelBufferGetWidth(pixel_buffer);
+                const size_t h = CVPixelBufferGetHeight(pixel_buffer);
+                CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    tex_cache,
+                    pixel_buffer,
+                    nullptr,
+                    MTLPixelFormatBGRA8Unorm,
+                    w,
+                    h,
+                    0,
+                    &cv_tex_0);
+                if (rc != kCVReturnSuccess || cv_tex_0 == nullptr) {
+                    CVMetalTextureCacheFlush(tex_cache, 0);
+                    rc = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault,
+                        tex_cache,
+                        pixel_buffer,
+                        nullptr,
+                        MTLPixelFormatBGRA8Unorm,
+                        w,
+                        h,
+                        0,
+                        &cv_tex_0);
+                }
+                if (rc != kCVReturnSuccess || cv_tex_0 == nullptr) {
+                    CFRelease(tex_cache);
+                    return ZB_MAC_ERR_INTERNAL;
+                }
+            } else {
+                const MTLPixelFormat y_fmt = is_p010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+                const MTLPixelFormat uv_fmt = is_p010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+                const size_t y_w = CVPixelBufferGetWidthOfPlane(pixel_buffer, 0);
+                const size_t y_h = CVPixelBufferGetHeightOfPlane(pixel_buffer, 0);
+                const size_t uv_w = CVPixelBufferGetWidthOfPlane(pixel_buffer, 1);
+                const size_t uv_h = CVPixelBufferGetHeightOfPlane(pixel_buffer, 1);
+
+                CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    tex_cache,
+                    pixel_buffer,
+                    nullptr,
+                    y_fmt,
+                    y_w,
+                    y_h,
+                    0,
+                    &cv_tex_0);
+                if (rc != kCVReturnSuccess || cv_tex_0 == nullptr) {
+                    CVMetalTextureCacheFlush(tex_cache, 0);
+                    rc = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault,
+                        tex_cache,
+                        pixel_buffer,
+                        nullptr,
+                        y_fmt,
+                        y_w,
+                        y_h,
+                        0,
+                        &cv_tex_0);
+                }
+                if (rc != kCVReturnSuccess || cv_tex_0 == nullptr) {
+                    CFRelease(tex_cache);
+                    return ZB_MAC_ERR_INTERNAL;
+                }
+
+                rc = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    tex_cache,
+                    pixel_buffer,
+                    nullptr,
+                    uv_fmt,
+                    uv_w,
+                    uv_h,
+                    1,
+                    &cv_tex_1);
+                if (rc != kCVReturnSuccess || cv_tex_1 == nullptr) {
+                    CFRelease(cv_tex_0);
+                    CFRelease(tex_cache);
+                    return ZB_MAC_ERR_INTERNAL;
+                }
             }
         }
+        CFRelease(tex_cache);
 
         id<MTLTexture> mtl_tex_0 = CVMetalTextureGetTexture(cv_tex_0);
         id<MTLTexture> mtl_tex_1 = (cv_tex_1 != nullptr) ? CVMetalTextureGetTexture(cv_tex_1) : nil;
@@ -441,7 +512,7 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
             return ZB_MAC_ERR_INTERNAL;
         }
 
-        id<MTLCommandBuffer> cmd_buf = [st->command_queue commandBuffer];
+        id<MTLCommandBuffer> cmd_buf = [command_queue commandBuffer];
         if (cmd_buf == nil) {
             if (cv_tex_0 != nullptr) {
                 CFRelease(cv_tex_0);
@@ -460,29 +531,27 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
         id<MTLRenderCommandEncoder> enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
         if (is_bgra) {
             id<MTLRenderPipelineState> bgra_pso =
-                (drawable_is_fp16 && st->bgra_pipeline_hdr != nil) ? st->bgra_pipeline_hdr
-                                                                   : st->bgra_pipeline_sdr;
+                (drawable_is_fp16 && bgra_pso_hdr != nil) ? bgra_pso_hdr : bgra_pso_sdr;
             [enc setRenderPipelineState:bgra_pso];
             [enc setFragmentTexture:mtl_tex_0 atIndex:0];
         } else {
             const bool is_full = (pix_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                                   pix_fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
             const bool layer_hdr_passthrough =
-                drawable_is_fp16 && st->layer.wantsExtendedDynamicRangeContent;
+                drawable_is_fp16 && layer.wantsExtendedDynamicRangeContent;
 
             ColorParams params{};
             params.is_full_range = is_full ? 1u : 0u;
             params.is_bt2020 = is_bt2020 ? 1u : 0u;
             params.is_pq_hdr = is_pq ? 1u : 0u;
-            params.tonemap_op = (is_pq && !layer_hdr_passthrough) ? st->tonemap_op : 0u;
-            params.sdr_target_nits = st->sdr_target_nits;
-            params.source_peak_nits = st->source_peak_nits;
+            params.tonemap_op = (is_pq && !layer_hdr_passthrough) ? tonemap_op : 0u;
+            params.sdr_target_nits = sdr_target_nits;
+            params.source_peak_nits = source_peak_nits;
             params._pad0 = 0.0f;
             params._pad1 = 0.0f;
 
             id<MTLRenderPipelineState> nv12_pso =
-                (drawable_is_fp16 && st->nv12_pipeline_hdr != nil) ? st->nv12_pipeline_hdr
-                                                                   : st->nv12_pipeline_sdr;
+                (drawable_is_fp16 && nv12_pso_hdr != nil) ? nv12_pso_hdr : nv12_pso_sdr;
             [enc setRenderPipelineState:nv12_pso];
             [enc setFragmentTexture:mtl_tex_0 atIndex:0];
             [enc setFragmentTexture:mtl_tex_1 atIndex:1];
@@ -491,7 +560,8 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
 
-        // Keep CVPixelBuffer & CVMetalTexture alive until GPU finishes rasterizing.
+        // Keep CVPixelBuffer & CVMetalTexture alive until GPU finishes rasterizing so
+        // CVPixelBufferPool recycles cleanly with zero race or stalling cache flush.
         CFRetain(pixel_buffer);
         [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             (void)completed;
@@ -506,7 +576,6 @@ ZbMacStatus zb_mac_metal_renderer_present(void* handle, void* cv_pixel_buffer) {
 
         [cmd_buf presentDrawable:drawable];
         [cmd_buf commit];
-        CVMetalTextureCacheFlush(st->texture_cache, 0);
         return ZB_MAC_OK;
     }
 }

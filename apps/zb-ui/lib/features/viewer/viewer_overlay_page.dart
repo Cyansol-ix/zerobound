@@ -442,11 +442,7 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
 
   void _triggerUacSasPenetration() {
     final ctrl = widget.controller;
-    ctrl.sendShortcutCombo(<int>[
-      HidKey.leftCtrl,
-      HidKey.leftAlt,
-      0x4C, // HID Delete
-    ]);
+    ctrl.sendSasCad();
     if (ctrl.privacyScreenEnabled) {
       ctrl.togglePrivacyScreen();
     }

@@ -36,15 +36,27 @@ struct KeyStateTracker {
     std::array<uint8_t, kMaxMouseButtons> mouse_order{};
     uint8_t mouse_count = 0;
 
+    static constexpr uint16_t kPauseEncodedSlot = 0x01FFu;
+    static constexpr uint16_t kWinScancodePause = 0xE11Du;
+
     static constexpr uint16_t encode_key(uint16_t scancode, bool extended) noexcept {
+        if (scancode == kWinScancodePause) {
+            return kPauseEncodedSlot;
+        }
         return static_cast<uint16_t>((scancode & 0x00FFu) | (extended ? 0x0100u : 0x0000u));
     }
 
     static constexpr uint16_t decode_scancode(uint16_t encoded) noexcept {
+        if (encoded == kPauseEncodedSlot) {
+            return kWinScancodePause;
+        }
         return static_cast<uint16_t>(encoded & 0x00FFu);
     }
 
     static constexpr bool decode_extended(uint16_t encoded) noexcept {
+        if (encoded == kPauseEncodedSlot) {
+            return false;
+        }
         return (encoded & 0x0100u) != 0;
     }
 
@@ -556,6 +568,14 @@ static bool fill_mouse_button_input(uint8_t button, bool pressed, INPUT& out_inp
 static void fill_key_input(uint16_t scancode, bool extended, bool pressed, INPUT& out_input) noexcept {
     std::memset(&out_input, 0, sizeof(out_input));
     out_input.type = INPUT_KEYBOARD;
+    // Pause/Break (`0xE11D`) cannot be emitted with a single 8-bit `KEYEVENTF_SCANCODE`
+    // because truncating `0xE11D & 0xFF` produces `0x1D` (Left Control). Dispatch via `VK_PAUSE`.
+    if (scancode == KeyStateTracker::kWinScancodePause) {
+        out_input.ki.wVk = VK_PAUSE;
+        out_input.ki.wScan = 0x45u;
+        out_input.ki.dwFlags = pressed ? 0u : KEYEVENTF_KEYUP;
+        return;
+    }
     out_input.ki.wVk = 0;
     out_input.ki.wScan = static_cast<WORD>(scancode & 0x00FFu);
     DWORD flags = KEYEVENTF_SCANCODE;

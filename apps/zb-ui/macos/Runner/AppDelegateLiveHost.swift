@@ -1059,8 +1059,9 @@ private final class ZBMacHostMicPlayer {
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var configObserver: NSObjectProtocol?
-    let routeKind: String
-    let deviceName: String
+    private(set) var routeKind: String
+    private(set) var deviceName: String
+    private(set) var isStarted: Bool = false
 
     static func probeRoute() -> (kind: String, name: String, deviceId: AudioDeviceID?) {
         var propAddr = AudioObjectPropertyAddress(
@@ -1126,81 +1127,107 @@ private final class ZBMacHostMicPlayer {
     }
 
     private func startEngine(preferredDeviceId: AudioDeviceID?) {
-        let eng = AVAudioEngine()
-        if let devId = preferredDeviceId, let outUnit = eng.outputNode.audioUnit {
-            var mutableId = devId
-            AudioUnitSetProperty(
-                outUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &mutableId,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-        }
-        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return }
-        let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            guard let self = self, abl.count >= 2,
-                  let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
-                  let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
-                for buf in abl {
-                    if let d = buf.mData { memset(d, 0, Int(buf.mDataByteSize)) }
+        func tryStart(deviceId: AudioDeviceID?) -> Bool {
+            let eng = AVAudioEngine()
+            if let devId = deviceId, let outUnit = eng.outputNode.audioUnit {
+                var mutableId = devId
+                let st = AudioUnitSetProperty(
+                    outUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &mutableId,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                if st != noErr {
+                    return false
+                }
+            }
+            let outHwFmt = eng.outputNode.outputFormat(forBus: 0)
+            guard outHwFmt.sampleRate > 0, outHwFmt.channelCount > 0,
+                  let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else {
+                return false
+            }
+            let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+                let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                guard let self = self, abl.count >= 2,
+                      let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                      let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                    for buf in abl {
+                        if let d = buf.mData { memset(d, 0, Int(buf.mDataByteSize)) }
+                    }
+                    return noErr
+                }
+                let nFrames = Int(frameCount)
+                self.ringLock.lock()
+                let availFrames = min(nFrames, self.count / 2)
+                let cap = self.ring.count
+                let scale: Float = 1.0 / 32768.0
+                for i in 0..<availFrames {
+                    let sL = self.ring[self.rPos]
+                    self.rPos = (self.rPos + 1) % cap
+                    let sR = self.ring[self.rPos]
+                    self.rPos = (self.rPos + 1) % cap
+                    lPtr[i] = Float(sL) * scale
+                    rPtr[i] = Float(sR) * scale
+                }
+                self.count -= availFrames * 2
+                self.ringLock.unlock()
+                if availFrames < nFrames {
+                    for i in availFrames..<nFrames {
+                        lPtr[i] = 0
+                        rPtr[i] = 0
+                    }
                 }
                 return noErr
             }
-            let nFrames = Int(frameCount)
-            self.ringLock.lock()
-            let availFrames = min(nFrames, self.count / 2)
-            let cap = self.ring.count
-            let scale: Float = 1.0 / 32768.0
-            for i in 0..<availFrames {
-                let sL = self.ring[self.rPos]
-                self.rPos = (self.rPos + 1) % cap
-                let sR = self.ring[self.rPos]
-                self.rPos = (self.rPos + 1) % cap
-                lPtr[i] = Float(sL) * scale
-                rPtr[i] = Float(sR) * scale
+            eng.attach(node)
+            eng.connect(node, to: eng.mainMixerNode, format: fmt)
+            engineLock.lock()
+            guard !engineStopped else {
+                engineLock.unlock()
+                eng.stop()
+                return false
             }
-            self.count -= availFrames * 2
-            self.ringLock.unlock()
-            if availFrames < nFrames {
-                for i in availFrames..<nFrames {
-                    lPtr[i] = 0
-                    rPtr[i] = 0
+            do {
+                try eng.start()
+                self.engine = eng
+                self.sourceNode = node
+                self.isStarted = true
+                self.configObserver = NotificationCenter.default.addObserver(
+                    forName: .AVAudioEngineConfigurationChange,
+                    object: eng,
+                    queue: nil
+                ) { [weak self] _ in
+                    guard let self = self else { return }
+                    self.engineLock.lock()
+                    let e = self.engineStopped ? nil : self.engine
+                    self.engineLock.unlock()
+                    if let e = e, !e.isRunning {
+                        try? e.start()
+                    }
                 }
+                engineLock.unlock()
+                return true
+            } catch {
+                engineLock.unlock()
+                eng.stop()
+                return false
             }
-            return noErr
         }
-        eng.attach(node)
-        eng.connect(node, to: eng.mainMixerNode, format: fmt)
-        engineLock.lock()
-        guard !engineStopped else {
-            engineLock.unlock()
-            eng.stop()
-            return
-        }
-        do {
-            try eng.start()
-            self.engine = eng
-            self.sourceNode = node
-            self.configObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: eng,
-                queue: nil
-            ) { [weak self] _ in
-                guard let self = self else { return }
-                self.engineLock.lock()
-                let e = self.engineStopped ? nil : self.engine
-                self.engineLock.unlock()
-                if let e = e, !e.isRunning {
-                    try? e.start()
-                }
+
+        if let devId = preferredDeviceId {
+            if tryStart(deviceId: devId) {
+                return
             }
-            engineLock.unlock()
-        } catch {
-            engineLock.unlock()
-            eng.stop()
+            // Virtual cable failed to open: fall back cleanly to default system speaker.
+            self.routeKind = "speaker"
+            self.deviceName = "系统扬声器"
+        }
+        if !tryStart(deviceId: nil) {
+            self.routeKind = "none"
+            self.deviceName = ""
+            self.isStarted = false
         }
     }
 
@@ -1286,6 +1313,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var pendingControlFrames: [(frameType: UInt8, payload: Data)] = []
     private var netSendScheduled = false
     private var waitingForKeyFrame = false
+    private var pendingDeferredIdr = false
+    private var lastDropIdrTime: CFAbsoluteTime = 0
 
     // Bidirectional System Audio (0x07) & Microphone (0x08)
     private let audioCaptureQueue = DispatchQueue(label: "com.zerobound.livehost.audiocap", qos: .userInteractive)
@@ -1597,46 +1626,77 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             } else if kind == 9 {
                 // SET_AUDIO_CONFIG: a = remoteAudioEnabled (0|1), b = micEnabled (0|1)
+                // Offload CoreAudio route probe & AVAudioEngine start off inputQueue so remote
+                // mouse & keyboard never stall during audio device negotiation.
                 let wantAudio = (a != 0)
                 let wantMic = (b != 0)
-                var audioChanged = false
-                var routeKind = "speaker"
-                var devName = ""
-                var oldPlayer: ZBMacHostMicPlayer? = nil
-                audioLock.lock()
-                if wantAudio != remoteAudioEnabled {
-                    remoteAudioEnabled = wantAudio
-                    audioChanged = true
-                }
-                micEnabled = wantMic
-                if wantMic {
-                    if micPlayer == nil {
-                        micPlayer = ZBMacHostMicPlayer()
+                audioCaptureQueue.async { [weak self] in
+                    guard let self = self, !self.isSessionClosed() else { return }
+                    var audioChanged = false
+                    var routeKind = "speaker"
+                    var devName = ""
+                    var micActive = false
+                    var oldPlayer: ZBMacHostMicPlayer? = nil
+
+                    self.audioLock.lock()
+                    if wantAudio != self.remoteAudioEnabled {
+                        self.remoteAudioEnabled = wantAudio
+                        audioChanged = true
                     }
-                    routeKind = micPlayer?.routeKind ?? "speaker"
-                    devName = micPlayer?.deviceName ?? ""
-                } else {
-                    oldPlayer = micPlayer
-                    micPlayer = nil
-                    let probed = ZBMacHostMicPlayer.probeRoute()
-                    routeKind = probed.kind
-                    devName = probed.name
+                    self.micEnabled = wantMic
+                    let existingPlayer = self.micPlayer
+                    if !wantMic {
+                        oldPlayer = existingPlayer
+                        self.micPlayer = nil
+                    }
+                    self.audioLock.unlock()
+
+                    oldPlayer?.stop()
+
+                    if wantMic {
+                        var player = existingPlayer
+                        if player == nil || player?.isStarted == false {
+                            let created = ZBMacHostMicPlayer()
+                            self.audioLock.lock()
+                            if self.micEnabled && !self.isSessionClosed() {
+                                let prev = self.micPlayer
+                                self.micPlayer = created.isStarted ? created : nil
+                                self.audioLock.unlock()
+                                prev?.stop()
+                                if !created.isStarted { created.stop() }
+                                player = created
+                            } else {
+                                self.audioLock.unlock()
+                                created.stop()
+                                return
+                            }
+                        }
+                        if let p = player {
+                            routeKind = p.routeKind
+                            devName = p.deviceName
+                            micActive = p.isStarted && p.routeKind != "none"
+                        }
+                    } else {
+                        let probed = ZBMacHostMicPlayer.probeRoute()
+                        routeKind = probed.kind
+                        devName = probed.name
+                        micActive = false
+                    }
+
+                    if audioChanged {
+                        self.applyStreamConfiguration()
+                    }
+                    let audioSupported: Bool
+                    if #available(macOS 13.0, *) {
+                        audioSupported = true
+                    } else {
+                        audioSupported = false
+                    }
+                    let statusJson = "{\"hostOs\":\"macos\",\"audioSupported\":\(audioSupported ? "true" : "false"),\"micRequested\":\(wantMic ? "true" : "false"),\"micActive\":\(micActive ? "true" : "false"),\"micRoute\":\"\(Self.jsonEscape(routeKind))\",\"micDevice\":\"\(Self.jsonEscape(devName))\"}"
+                    var statusPkt = Data([0x80, 0, 48, 0, 0, 0, 0, 0])
+                    statusPkt.append(contentsOf: statusJson.utf8)
+                    self.enqueueControlFrame(frameType: 0x07, payload: statusPkt)
                 }
-                audioLock.unlock()
-                oldPlayer?.stop()
-                if audioChanged {
-                    applyStreamConfiguration()
-                }
-                let audioSupported: Bool
-                if #available(macOS 13.0, *) {
-                    audioSupported = true
-                } else {
-                    audioSupported = false
-                }
-                let statusJson = "{\"audioSupported\":\(audioSupported ? "true" : "false"),\"micActive\":\(wantMic ? "true" : "false"),\"micRoute\":\"\(Self.jsonEscape(routeKind))\",\"micDevice\":\"\(Self.jsonEscape(devName))\"}"
-                var statusPkt = Data([0x80, 0, 48, 0, 0, 0, 0, 0])
-                statusPkt.append(contentsOf: statusJson.utf8)
-                enqueueControlFrame(frameType: 0x07, payload: statusPkt)
             } else {
                 injectInput(kind: kind, a: a, b: b)
             }
@@ -1682,7 +1742,7 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
             cfg.captureResolution = .best
         }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(fps, 144))))
-        cfg.queueDepth = 4
+        cfg.queueDepth = 6
         cfg.showsCursor = true
         if #available(macOS 13.0, *) {
             audioLock.lock()
@@ -1783,7 +1843,8 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         vtLock.lock()
         if let vt = vtSession {
             VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 30) as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 300) as CFNumber)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 0 as CFNumber)
         }
         forceNextKeyFrame = true
         vtLock.unlock()
@@ -1795,10 +1856,10 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if let vt = vtSession {
             let bps = targetBitrateBps()
             VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: targetVtQuality() as CFNumber)
-            let limitBytesPerSec = max(1_000_000, (bps / 8) * 5 / 2)
-            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [limitBytesPerSec, 1] as CFArray)
-            forceNextKeyFrame = true
+            // Tight 250ms 1.25x window suppresses periodic 1s burst/throttle oscillations at 120Hz;
+            // never force a giant IDR just for a live bitrate adjustment.
+            let maxBytesPerQuarterSec = max(250_000.0, (Double(bps) / 8.0) * 1.25 * 0.25)
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [maxBytesPerQuarterSec, 0.25] as CFArray)
         }
     }
 
@@ -1842,15 +1903,17 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let curFps = targetFps
         streamLock.unlock()
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 30) as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (curFps * 300) as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 0 as CFNumber)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         let bps = targetBitrateBps()
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: targetVtQuality() as CFNumber)
+        // Do NOT mix VBR Quality with AverageBitRate+DataRateLimits (causes 1s periodic VBV pump).
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        let limitBytesPerSec = max(1_000_000, (bps / 8) * 5 / 2)
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [limitBytesPerSec, 1] as CFArray)
+        let maxBytesPerQuarterSec = max(250_000.0, (Double(bps) / 8.0) * 1.25 * 0.25)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: [maxBytesPerQuarterSec, 0.25] as CFArray)
         VTCompressionSessionPrepareToEncodeFrames(vt)
 
         vtSession = vt
@@ -2103,19 +2166,39 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if isKey {
             // Fresh IDR clears any waiting-for-IDR gate and supersedes stale queued frames.
             waitingForKeyFrame = false
+            pendingDeferredIdr = false
             pendingFrames.removeAll(keepingCapacity: true)
             pendingFrames.append((frameType, payload, true))
         } else if waitingForKeyFrame {
-            // Discard orphaned in-flight P-frames until the requested IDR arrives (zero DPB corruption!).
+            // Discard orphaned in-flight P-frames until the recovery IDR arrives (zero DPB corruption!).
+            // If an IDR was deferred due to the 1.0s debounce window, fire it as soon as the cooldown elapses.
+            if pendingDeferredIdr {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastDropIdrTime >= 1.0 {
+                    lastDropIdrTime = now
+                    pendingDeferredIdr = false
+                    vtLock.lock()
+                    forceNextKeyFrame = true
+                    vtLock.unlock()
+                }
+            }
             txQueueLock.unlock()
             return
-        } else if pendingFrames.count >= 3 {
-            // Wi-Fi momentarily congested: drop stale P-frames, gate further P-frames, and request IDR!
+        } else if pendingFrames.count >= 8 {
+            // Brief 120Hz backlog: ALWAYS gate subsequent P-frames until a recovery IDR arrives
+            // (preventing 5-minute DPB corruption on long GOPs) while debouncing IDR emission to >= 1.0s.
             pendingFrames.removeAll(keepingCapacity: true)
             waitingForKeyFrame = true
-            vtLock.lock()
-            forceNextKeyFrame = true
-            vtLock.unlock()
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastDropIdrTime >= 1.0 {
+                lastDropIdrTime = now
+                pendingDeferredIdr = false
+                vtLock.lock()
+                forceNextKeyFrame = true
+                vtLock.unlock()
+            } else {
+                pendingDeferredIdr = true
+            }
             txQueueLock.unlock()
             return
         } else {
@@ -3429,6 +3512,22 @@ private final class MacLiveSession: NSObject, SCStreamOutput, SCStreamDelegate {
                         }
                     } else {
                         ev.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+
+        case 10: // INPUT_SYNC_LOCK_STATE (a = lock_bits, b = valid_mask; bit 0 = CapsLock)
+            let validMask = UInt32(bitPattern: b)
+            if (validMask & 0x01) != 0 {
+                let desiredCaps = (UInt32(bitPattern: a) & 0x01) != 0
+                let hostCaps = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
+                if desiredCaps != hostCaps {
+                    if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x39, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x39, keyDown: false) {
+                        down.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                        up.timestamp = down.timestamp &+ 1_000_000
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
                     }
                 }
             }

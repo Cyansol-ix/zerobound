@@ -15,14 +15,28 @@ pub const AUDIO_FLAG_DURATION_MASK: u8 = 0x03;
 pub const AUDIO_FLAG_DTX: u8 = 0x04;
 pub const AUDIO_FLAG_INBAND_FEC: u8 = 0x08;
 pub const AUDIO_FLAG_STEREO: u8 = 0x10;
+/// Bit 5: marks Client -> Host microphone uplink stream on bidirectional Channel `0x02`.
+pub const AUDIO_FLAG_MIC_UPLINK: u8 = 0x20;
 
-/// Build `AudioPacketHeader::codec_flags` from stream properties.
+/// Build `AudioPacketHeader::codec_flags` from stream properties (downlink speaker default).
 #[inline]
 pub const fn build_audio_codec_flags(
     duration: AudioFrameDuration,
     is_dtx: bool,
     has_inband_fec: bool,
     is_stereo: bool,
+) -> u8 {
+    build_audio_codec_flags_ex(duration, is_dtx, has_inband_fec, is_stereo, false)
+}
+
+/// Build `AudioPacketHeader::codec_flags` including bidirectional `AUDIO_FLAG_MIC_UPLINK`.
+#[inline]
+pub const fn build_audio_codec_flags_ex(
+    duration: AudioFrameDuration,
+    is_dtx: bool,
+    has_inband_fec: bool,
+    is_stereo: bool,
+    is_mic_uplink: bool,
 ) -> u8 {
     let mut flags = (duration as u8) & AUDIO_FLAG_DURATION_MASK;
     if is_dtx {
@@ -34,7 +48,16 @@ pub const fn build_audio_codec_flags(
     if is_stereo {
         flags |= AUDIO_FLAG_STEREO;
     }
+    if is_mic_uplink {
+        flags |= AUDIO_FLAG_MIC_UPLINK;
+    }
     flags
+}
+
+/// Returns `true` when `codec_flags` marks a Client -> Host microphone uplink packet.
+#[inline]
+pub const fn is_mic_uplink_flags(codec_flags: u8) -> bool {
+    (codec_flags & AUDIO_FLAG_MIC_UPLINK) != 0
 }
 
 /// Extract `AudioFrameDuration` from `AudioPacketHeader::codec_flags`.

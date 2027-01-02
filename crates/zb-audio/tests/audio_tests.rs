@@ -718,3 +718,71 @@ fn codec_rejects_invalid_configurations_and_loss_hints() {
     assert!(codec.update_loss_hint(1001).is_err());
     assert!(codec.encode_f32(&[0.0; 10], &mut [0u8; 512]).is_err());
 }
+
+#[test]
+fn bidirectional_mic_uplink_0x02_mono_stereo_loss_recovery_and_pcm16_roundtrip() {
+    use zb_audio::{
+        f32_stereo_to_pcm16_le, is_mic_uplink_flags, mono_to_interleaved_stereo,
+        pcm16_le_to_f32_stereo, stereo_to_mono, AudioUplinkPipeline, AudioUplinkReceiver,
+        AUDIO_FLAG_MIC_UPLINK,
+    };
+
+    // 1. PCM16 LE <-> f32 stereo helpers (mono & stereo)
+    let mut mono_in = vec![0.0f32; 480];
+    for (i, s) in mono_in.iter_mut().enumerate() {
+        *s = (TAU * 440.0 * (i as f32) / 48_000.0).sin() * 0.65;
+    }
+    let mut stereo_buf = vec![0.0f32; 960];
+    assert_eq!(mono_to_interleaved_stereo(&mono_in, &mut stereo_buf).unwrap(), 960);
+    let mut pcm16_mono = vec![0u8; 960];
+    assert_eq!(f32_stereo_to_pcm16_le(&stereo_buf, 1, &mut pcm16_mono).unwrap(), 960);
+    let mut stereo_back = vec![0.0f32; 960];
+    assert_eq!(pcm16_le_to_f32_stereo(1, &pcm16_mono, &mut stereo_back).unwrap(), 960);
+    let mut mono_back = vec![0.0f32; 480];
+    assert_eq!(stereo_to_mono(&stereo_back, &mut mono_back).unwrap(), 480);
+    assert!(compute_correlation(&mono_in, &mono_back) > 0.9999);
+
+    // 2. End-to-end 0x02 WAN microphone uplink pipeline with 10ms mono frames + 1 dropped packet.
+    let wan = PathProfile::default();
+    let mut tx = AudioUplinkPipeline::new(wan, AudioFrameDuration::Ms10).expect("tx uplink");
+    let mut rx = AudioUplinkReceiver::new(wan, AudioFrameDuration::Ms10).expect("rx uplink");
+    let mut pkt = [0u8; PACKET_MAX_PAYLOAD_BYTES];
+    let mut dec_stereo = [0.0f32; 960];
+    let mut ref_signal = Vec::new();
+    let mut dec_signal = Vec::new();
+
+    for frame_idx in 0..20usize {
+        let mut mono_frame = [0.0f32; 480];
+        for (i, sample) in mono_frame.iter_mut().enumerate() {
+            let sample_pos = frame_idx * 480 + i;
+            *sample = (TAU * 440.0 * (sample_pos as f32) / 48_000.0).sin() * 0.7;
+        }
+        let ts_us = (frame_idx as u64) * 10_000;
+        let pkt_len = tx
+            .encode_and_packetize_f32(1, &mono_frame, ts_us, &mut pkt)
+            .expect("encode uplink");
+        let parsed = unpack_audio_packet(&pkt[..pkt_len]).expect("unpack uplink");
+        assert!(is_mic_uplink_flags(parsed.header.codec_flags));
+        assert_ne!(parsed.header.codec_flags & AUDIO_FLAG_MIC_UPLINK, 0);
+
+        // Drop packet #8 on the wire; packet #9 carries redundant frame #8 (WAN red_cnt=1)!
+        if frame_idx == 8 {
+            continue;
+        }
+        let (n_out, is_uplink) = rx
+            .decode_uplink_packet(&pkt[..pkt_len], true, &mut dec_stereo)
+            .expect("decode uplink");
+        assert!(is_uplink);
+        assert_eq!(n_out, 960);
+        if frame_idx >= 10 {
+            ref_signal.extend_from_slice(&mono_frame);
+            let mut m = [0.0f32; 480];
+            stereo_to_mono(&dec_stereo, &mut m).unwrap();
+            dec_signal.extend_from_slice(&m);
+        }
+    }
+    assert_eq!(rx.recovered_frames(), 1, "dropped frame #8 must recover from redundant frame");
+    assert_eq!(rx.packets_decoded(), 19);
+    let corr = compute_correlation(&ref_signal, &dec_signal);
+    assert!(corr > 0.90, "decoded 440Hz uplink voice correlation too low: {corr}");
+}

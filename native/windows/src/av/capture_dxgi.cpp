@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cwchar>
 #include <new>
+#include <vector>
 
 namespace {
 
@@ -389,11 +391,136 @@ struct ZbWinCaptureContext {
     uint32_t dda_failures = 0;
     uint32_t consecutive_tdr_rebuilds = 0;
     bool raw_frame_locked = false;
+    bool secure_desktop_gdi_active = false;
+    uint64_t last_dda_recovery_probe_us = 0;
+    int32_t desktop_left = 0;
+    int32_t desktop_top = 0;
+    HDESK initial_desk = nullptr;
+    HDESK owned_desk = nullptr;
+    std::vector<uint8_t> secure_gdi_pixels;
 
     std::array<ZbSharedPoolSlot, kPoolSize> pool{};
     std::array<RECT, kMaxMetaRects> dirty_scratch{};
     std::array<DXGI_OUTDUPL_MOVE_RECT, kMaxMetaRects> move_scratch{};
     ZbWgcFallbackHooks wgc_hooks{};
+
+    ~ZbWinCaptureContext() noexcept {
+        ReleaseSecureGdiScratch();
+        if (owned_desk != nullptr) {
+            if (initial_desk != nullptr && GetThreadDesktop(GetCurrentThreadId()) == owned_desk) {
+                (void)SetThreadDesktop(initial_desk);
+            }
+            CloseDesktop(owned_desk);
+            owned_desk = nullptr;
+        }
+    }
+
+    void ReleaseSecureGdiScratch() noexcept {
+        secure_gdi_pixels.clear();
+        secure_gdi_pixels.shrink_to_fit();
+    }
+
+    static bool IsActiveInputDesktopSecure() noexcept {
+        HDESK hdesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (hdesk == nullptr) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        wchar_t name[128]{};
+        DWORD needed = 0;
+        bool secure = false;
+        if (GetUserObjectInformationW(hdesk, UOI_NAME, name, sizeof(name), &needed) && needed >= 2) {
+            secure = (_wcsicmp(name, L"Default") != 0);
+        }
+        CloseDesktop(hdesk);
+        return secure;
+    }
+
+    bool BindCaptureThreadToInputDesktop() noexcept {
+        HDESK hdesk = OpenInputDesktop(
+            0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP);
+        if (hdesk == nullptr) {
+            return false;
+        }
+        HDESK cur = GetThreadDesktop(GetCurrentThreadId());
+        if (initial_desk == nullptr && cur != nullptr) {
+            initial_desk = cur;
+        }
+        wchar_t cur_name[128]{};
+        wchar_t new_name[128]{};
+        DWORD n1 = 0;
+        DWORD n2 = 0;
+        if (cur != nullptr &&
+            GetUserObjectInformationW(cur, UOI_NAME, cur_name, sizeof(cur_name), &n1) &&
+            GetUserObjectInformationW(hdesk, UOI_NAME, new_name, sizeof(new_name), &n2) &&
+            _wcsicmp(cur_name, new_name) == 0) {
+            CloseDesktop(hdesk);
+            return true;
+        }
+        if (SetThreadDesktop(hdesk)) {
+            if (owned_desk != nullptr) {
+                CloseDesktop(owned_desk);
+            }
+            owned_desk = hdesk;
+            return true;
+        }
+        CloseDesktop(hdesk);
+        return false;
+    }
+
+    // AGENTS.md §1.3.1 secure-desktop exemption: temporary compatible capture strictly during
+    // Winlogon / UAC secure desktop lifetime when hardware DDA is unavailable, immediately exited
+    // when Default desktop returns and InitDuplication() succeeds.
+    bool CaptureSecureDesktopGdiToPoolSlot(ZbSharedPoolSlot& slot, uint32_t w, uint32_t h) noexcept {
+        if (!device || !context || !slot.texture || w < 64 || h < 64) {
+            return false;
+        }
+        (void)BindCaptureThreadToInputDesktop();
+        HDC hdc_scr = GetDC(nullptr);
+        if (hdc_scr == nullptr) {
+            return false;
+        }
+        HDC hdc_mem = CreateCompatibleDC(hdc_scr);
+        HBITMAP hbm = CreateCompatibleBitmap(hdc_scr, static_cast<int>(w), static_cast<int>(h));
+        if (hdc_mem == nullptr || hbm == nullptr) {
+            if (hbm != nullptr) DeleteObject(hbm);
+            if (hdc_mem != nullptr) DeleteDC(hdc_mem);
+            ReleaseDC(nullptr, hdc_scr);
+            return false;
+        }
+        HGDIOBJ old = SelectObject(hdc_mem, hbm);
+        BitBlt(
+            hdc_mem, 0, 0, static_cast<int>(w), static_cast<int>(h),
+            hdc_scr, desktop_left, desktop_top, SRCCOPY | CAPTUREBLT);
+        SelectObject(hdc_mem, old);
+
+        const size_t needed = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        if (secure_gdi_pixels.size() < needed) {
+            try {
+                secure_gdi_pixels.resize(needed);
+            } catch (...) {
+                DeleteObject(hbm);
+                DeleteDC(hdc_mem);
+                ReleaseDC(nullptr, hdc_scr);
+                return false;
+            }
+        }
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = static_cast<LONG>(w);
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(h);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        const int lines = GetDIBits(hdc_mem, hbm, 0, h, secure_gdi_pixels.data(), &bmi, DIB_RGB_COLORS);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(nullptr, hdc_scr);
+        if (lines <= 0) {
+            return false;
+        }
+        context->UpdateSubresource(slot.texture.Get(), 0, nullptr, secure_gdi_pixels.data(), w * 4u, 0);
+        return true;
+    }
 
     bool IsDeviceLost() const noexcept {
         if (!device) {
@@ -530,6 +657,8 @@ struct ZbWinCaptureContext {
                     DXGI_OUTPUT_DESC odesc{};
                     if (SUCCEEDED(candidate_output->GetDesc(&odesc))) {
                         monitor_handle = odesc.Monitor;
+                        desktop_left = odesc.DesktopCoordinates.left;
+                        desktop_top = odesc.DesktopCoordinates.top;
                         width = static_cast<uint32_t>(odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left);
                         height = static_cast<uint32_t>(odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top);
                     }
@@ -631,15 +760,21 @@ ZbWinStatus zb_win_capture_create(uint32_t display_id, uint32_t target_fps, void
 
     hr = ctx->InitDuplication();
     if (FAILED(hr)) {
-        // Engage WGC fallback immediately if DDA is blocked (e.g. session/HDR/hybrid GPU policy).
+        // Engage WGC fallback, or temporary secure-desktop compatible capture when starting on
+        // Winlogon/UAC (AGENTS.md §1.3.1 exemption; auto-restores zero-copy DDA on Default return).
         if (!ctx->wgc_hooks.InitForMonitor(
                 ctx->device.Get(),
                 ctx->monitor_handle,
                 ctx->width,
                 ctx->height,
                 ctx->is_hdr)) {
-            delete ctx;
-            return ZbHresultToStatus(hr);
+            if (ZbWinCaptureContext::IsActiveInputDesktopSecure()) {
+                ctx->secure_desktop_gdi_active = true;
+                ctx->last_dda_recovery_probe_us = ZbQpcNowUs();
+            } else {
+                delete ctx;
+                return ZbHresultToStatus(hr);
+            }
         }
     }
 
@@ -669,10 +804,41 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
     DXGI_FORMAT src_fmt = ctx->pool_format;
     uint32_t dirty_count = 0;
     bool cursor_included = false;
+    bool used_secure_gdi = false;
 
-    if (ctx->wgc_hooks.active) {
+    // Periodically probe returning to zero-copy DXGI DDA whenever WGC or secure-desktop fallback
+    // is active, rebinding back to Default desktop and immediately reclaiming scratch memory.
+    if ((ctx->wgc_hooks.active || ctx->secure_desktop_gdi_active) &&
+        (start_us - ctx->last_dda_recovery_probe_us >= 250000ULL)) {
+        ctx->last_dda_recovery_probe_us = start_us;
+        if (!ZbWinCaptureContext::IsActiveInputDesktopSecure()) {
+            (void)ctx->BindCaptureThreadToInputDesktop();
+            if (SUCCEEDED(ctx->InitDuplication())) {
+                ctx->wgc_hooks.Shutdown();
+                ctx->secure_desktop_gdi_active = false;
+                ctx->ReleaseSecureGdiScratch();
+                ctx->dda_failures = 0;
+            }
+        }
+    }
+
+    if (ctx->secure_desktop_gdi_active) {
+        src_w = ctx->width;
+        src_h = ctx->height;
+        src_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+        cursor_included = true;
+        out_frame->dirty_rects[0] = ZbWinRect{0, 0, static_cast<int32_t>(src_w), static_cast<int32_t>(src_h)};
+        dirty_count = 1;
+        used_secure_gdi = true;
+    } else if (ctx->wgc_hooks.active) {
         HRESULT wgc_hr = ctx->wgc_hooks.TryAcquireTexture(src_tex, src_w, src_h);
         if (FAILED(wgc_hr)) {
+            if (ZbWinCaptureContext::IsActiveInputDesktopSecure()) {
+                ctx->wgc_hooks.Shutdown();
+                ctx->secure_desktop_gdi_active = true;
+                ctx->last_dda_recovery_probe_us = start_us;
+                return ZB_WIN_ERR_TIMEOUT;
+            }
             if (wgc_hr == DXGI_ERROR_WAIT_TIMEOUT) {
                 return ZB_WIN_ERR_TIMEOUT;
             }
@@ -691,6 +857,11 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
         if (!ctx->duplication) {
             HRESULT init_hr = ctx->InitDuplication();
             if (FAILED(init_hr)) {
+                if (ZbWinCaptureContext::IsActiveInputDesktopSecure()) {
+                    ctx->secure_desktop_gdi_active = true;
+                    ctx->last_dda_recovery_probe_us = start_us;
+                    return ZB_WIN_ERR_TIMEOUT;
+                }
                 ++ctx->dda_failures;
                 if (ctx->dda_failures >= kDdaFailThresholdForWgc) {
                     (void)ctx->wgc_hooks.InitForMonitor(
@@ -713,9 +884,14 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
                 (void)ctx->RecoverFromDeviceLost();
                 return ZB_WIN_ERR_DEVICE_LOST;
             }
-            if (hr == DXGI_ERROR_ACCESS_LOST) {
+            if (hr == DXGI_ERROR_ACCESS_LOST || hr == E_ACCESSDENIED) {
                 ctx->duplication.Reset();
                 ctx->RefreshOutputColorSpace();
+                if (ZbWinCaptureContext::IsActiveInputDesktopSecure()) {
+                    ctx->secure_desktop_gdi_active = true;
+                    ctx->last_dda_recovery_probe_us = start_us;
+                    return ZB_WIN_ERR_TIMEOUT;
+                }
                 ++ctx->dda_failures;
                 if (ctx->dda_failures >= kDdaFailThresholdForWgc) {
                     (void)ctx->wgc_hooks.InitForMonitor(
@@ -833,8 +1009,17 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
         }
         km_acquired = true;
     }
-    // Pure GPU-to-GPU copy (zero CPU readback), then immediately release DWM frame lock.
-    ctx->context->CopyResource(slot.texture.Get(), src_tex.Get());
+    if (used_secure_gdi) {
+        if (!ctx->CaptureSecureDesktopGdiToPoolSlot(slot, src_w, src_h)) {
+            if (km_acquired) {
+                (void)slot.keyed_mutex->ReleaseSync(0);
+            }
+            return ZB_WIN_ERR_TIMEOUT;
+        }
+    } else {
+        // Pure GPU-to-GPU copy (zero CPU readback), then immediately release DWM frame lock.
+        ctx->context->CopyResource(slot.texture.Get(), src_tex.Get());
+    }
     if (km_acquired) {
         (void)slot.keyed_mutex->ReleaseSync(1);
     }
@@ -854,9 +1039,10 @@ ZbWinStatus zb_win_capture_acquire(void* handle, uint32_t timeout_ms, ZbWinCaptu
     out_frame->adapter_luid = ctx->adapter_luid;
     out_frame->width = src_w;
     out_frame->height = src_h;
+    const bool frame_is_hdr = !used_secure_gdi && ctx->is_hdr;
     out_frame->pixel_format = MapDxgiFormatToZb(src_fmt);
-    out_frame->color_space = ctx->is_hdr ? zb::win::av::kColorSpaceBt2020Pq : zb::win::av::kColorSpaceBt709Full;
-    out_frame->is_hdr = ctx->is_hdr ? 1 : 0;
+    out_frame->color_space = frame_is_hdr ? zb::win::av::kColorSpaceBt2020Pq : zb::win::av::kColorSpaceBt709Full;
+    out_frame->is_hdr = frame_is_hdr ? 1 : 0;
     out_frame->cursor_included = cursor_included ? 1 : 0;
     out_frame->capture_start_us = start_us;
     out_frame->capture_done_us = ZbQpcNowUs();

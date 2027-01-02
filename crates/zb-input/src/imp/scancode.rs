@@ -107,6 +107,18 @@ pub mod hid {
     pub const NON_US_BACKSLASH: HidKeyCode = HidKeyCode(0x64);
     pub const APPLICATION: HidKeyCode = HidKeyCode(0x65);
     pub const KP_EQUAL: HidKeyCode = HidKeyCode(0x67);
+    pub const F13: HidKeyCode = HidKeyCode(0x68);
+    pub const F14: HidKeyCode = HidKeyCode(0x69);
+    pub const F15: HidKeyCode = HidKeyCode(0x6A);
+    pub const F16: HidKeyCode = HidKeyCode(0x6B);
+    pub const F17: HidKeyCode = HidKeyCode(0x6C);
+    pub const F18: HidKeyCode = HidKeyCode(0x6D);
+    pub const F19: HidKeyCode = HidKeyCode(0x6E);
+    pub const F20: HidKeyCode = HidKeyCode(0x6F);
+    pub const F21: HidKeyCode = HidKeyCode(0x70);
+    pub const F22: HidKeyCode = HidKeyCode(0x71);
+    pub const F23: HidKeyCode = HidKeyCode(0x72);
+    pub const F24: HidKeyCode = HidKeyCode(0x73);
 
     pub const LEFT_CONTROL: HidKeyCode = HidKeyCode(0xE0);
     pub const LEFT_SHIFT: HidKeyCode = HidKeyCode(0xE1);
@@ -116,6 +128,170 @@ pub mod hid {
     pub const RIGHT_SHIFT: HidKeyCode = HidKeyCode(0xE5);
     pub const RIGHT_ALT: HidKeyCode = HidKeyCode(0xE6);
     pub const RIGHT_GUI: HidKeyCode = HidKeyCode(0xE7);
+}
+
+/// Complete Windows `SendInput` keyboard descriptor derived from USB HID Page `0x07`.
+///
+/// Serves as the single cross-crate source of truth for Windows keyboard injection:
+/// - Standard AT Set 1 keys set `use_scancode = true` (`KEYEVENTF_SCANCODE`), matching
+///   physical keyboards across Win32, UWP, DirectInput, and games.
+/// - Special keys (`Pause`, `F13..=F24`) set `use_scancode = false` so `SendInput`
+///   dispatches via `wVk` without truncating multi-byte E1 sequences or losing F24 (`0x76`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WinKeyMapping {
+    pub vk: u16,
+    pub scancode: u16,
+    pub extended: bool,
+    pub use_scancode: bool,
+}
+
+impl WinKeyMapping {
+    #[inline]
+    pub const fn scancode(vk: u16, scancode: u16, extended: bool) -> Self {
+        Self {
+            vk,
+            scancode,
+            extended,
+            use_scancode: true,
+        }
+    }
+
+    #[inline]
+    pub const fn virtual_key(vk: u16, scancode: u16, extended: bool) -> Self {
+        Self {
+            vk,
+            scancode,
+            extended,
+            use_scancode: false,
+        }
+    }
+}
+
+/// Canonical O(1) mapping from USB HID Usage Page `0x07` to Windows `(VK, Set-1 ScanCode,
+/// KEYEVENTF_EXTENDEDKEY, KEYEVENTF_SCANCODE)`.
+pub const fn hid_to_win_key(hid_code: HidKeyCode) -> Option<WinKeyMapping> {
+    let m = match hid_code.0 {
+        0x04 => WinKeyMapping::scancode(0x41, 0x1E, false), // A
+        0x05 => WinKeyMapping::scancode(0x42, 0x30, false), // B
+        0x06 => WinKeyMapping::scancode(0x43, 0x2E, false), // C
+        0x07 => WinKeyMapping::scancode(0x44, 0x20, false), // D
+        0x08 => WinKeyMapping::scancode(0x45, 0x12, false), // E
+        0x09 => WinKeyMapping::scancode(0x46, 0x21, false), // F
+        0x0A => WinKeyMapping::scancode(0x47, 0x22, false), // G
+        0x0B => WinKeyMapping::scancode(0x48, 0x23, false), // H
+        0x0C => WinKeyMapping::scancode(0x49, 0x17, false), // I
+        0x0D => WinKeyMapping::scancode(0x4A, 0x24, false), // J
+        0x0E => WinKeyMapping::scancode(0x4B, 0x25, false), // K
+        0x0F => WinKeyMapping::scancode(0x4C, 0x26, false), // L
+        0x10 => WinKeyMapping::scancode(0x4D, 0x32, false), // M
+        0x11 => WinKeyMapping::scancode(0x4E, 0x31, false), // N
+        0x12 => WinKeyMapping::scancode(0x4F, 0x18, false), // O
+        0x13 => WinKeyMapping::scancode(0x50, 0x19, false), // P
+        0x14 => WinKeyMapping::scancode(0x51, 0x10, false), // Q
+        0x15 => WinKeyMapping::scancode(0x52, 0x13, false), // R
+        0x16 => WinKeyMapping::scancode(0x53, 0x1F, false), // S
+        0x17 => WinKeyMapping::scancode(0x54, 0x14, false), // T
+        0x18 => WinKeyMapping::scancode(0x55, 0x16, false), // U
+        0x19 => WinKeyMapping::scancode(0x56, 0x2F, false), // V
+        0x1A => WinKeyMapping::scancode(0x57, 0x11, false), // W
+        0x1B => WinKeyMapping::scancode(0x58, 0x2D, false), // X
+        0x1C => WinKeyMapping::scancode(0x59, 0x15, false), // Y
+        0x1D => WinKeyMapping::scancode(0x5A, 0x2C, false), // Z
+        0x1E => WinKeyMapping::scancode(0x31, 0x02, false), // 1
+        0x1F => WinKeyMapping::scancode(0x32, 0x03, false), // 2
+        0x20 => WinKeyMapping::scancode(0x33, 0x04, false), // 3
+        0x21 => WinKeyMapping::scancode(0x34, 0x05, false), // 4
+        0x22 => WinKeyMapping::scancode(0x35, 0x06, false), // 5
+        0x23 => WinKeyMapping::scancode(0x36, 0x07, false), // 6
+        0x24 => WinKeyMapping::scancode(0x37, 0x08, false), // 7
+        0x25 => WinKeyMapping::scancode(0x38, 0x09, false), // 8
+        0x26 => WinKeyMapping::scancode(0x39, 0x0A, false), // 9
+        0x27 => WinKeyMapping::scancode(0x30, 0x0B, false), // 0
+        0x28 => WinKeyMapping::scancode(0x0D, 0x1C, false), // Return
+        0x29 => WinKeyMapping::scancode(0x1B, 0x01, false), // Escape
+        0x2A => WinKeyMapping::scancode(0x08, 0x0E, false), // Backspace
+        0x2B => WinKeyMapping::scancode(0x09, 0x0F, false), // Tab
+        0x2C => WinKeyMapping::scancode(0x20, 0x39, false), // Space
+        0x2D => WinKeyMapping::scancode(0xBD, 0x0C, false), // -
+        0x2E => WinKeyMapping::scancode(0xBB, 0x0D, false), // =
+        0x2F => WinKeyMapping::scancode(0xDB, 0x1A, false), // [
+        0x30 => WinKeyMapping::scancode(0xDD, 0x1B, false), // ]
+        0x31 => WinKeyMapping::scancode(0xDC, 0x2B, false), // \
+        0x33 => WinKeyMapping::scancode(0xBA, 0x27, false), // ;
+        0x34 => WinKeyMapping::scancode(0xDE, 0x28, false), // '
+        0x35 => WinKeyMapping::scancode(0xC0, 0x29, false), // `
+        0x36 => WinKeyMapping::scancode(0xBC, 0x33, false), // ,
+        0x37 => WinKeyMapping::scancode(0xBE, 0x34, false), // .
+        0x38 => WinKeyMapping::scancode(0xBF, 0x35, false), // /
+        0x39 => WinKeyMapping::scancode(0x14, 0x3A, false), // CapsLock
+        0x3A => WinKeyMapping::scancode(0x70, 0x3B, false), // F1
+        0x3B => WinKeyMapping::scancode(0x71, 0x3C, false), // F2
+        0x3C => WinKeyMapping::scancode(0x72, 0x3D, false), // F3
+        0x3D => WinKeyMapping::scancode(0x73, 0x3E, false), // F4
+        0x3E => WinKeyMapping::scancode(0x74, 0x3F, false), // F5
+        0x3F => WinKeyMapping::scancode(0x75, 0x40, false), // F6
+        0x40 => WinKeyMapping::scancode(0x76, 0x41, false), // F7
+        0x41 => WinKeyMapping::scancode(0x77, 0x42, false), // F8
+        0x42 => WinKeyMapping::scancode(0x78, 0x43, false), // F9
+        0x43 => WinKeyMapping::scancode(0x79, 0x44, false), // F10
+        0x44 => WinKeyMapping::scancode(0x7A, 0x57, false), // F11
+        0x45 => WinKeyMapping::scancode(0x7B, 0x58, false), // F12
+        0x46 => WinKeyMapping::scancode(0x2C, 0x37, true),  // PrintScreen (E0 37)
+        0x47 => WinKeyMapping::scancode(0x91, 0x46, false), // ScrollLock
+        0x48 => WinKeyMapping::virtual_key(0x13, 0x45, false), // Pause (VK_PAUSE)
+        0x49 => WinKeyMapping::scancode(0x2D, 0x52, true),  // Insert (E0 52)
+        0x4A => WinKeyMapping::scancode(0x24, 0x47, true),  // Home (E0 47)
+        0x4B => WinKeyMapping::scancode(0x21, 0x49, true),  // PageUp (E0 49)
+        0x4C => WinKeyMapping::scancode(0x2E, 0x53, true),  // Delete (E0 53)
+        0x4D => WinKeyMapping::scancode(0x23, 0x4F, true),  // End (E0 4F)
+        0x4E => WinKeyMapping::scancode(0x22, 0x51, true),  // PageDown (E0 51)
+        0x4F => WinKeyMapping::scancode(0x27, 0x4D, true),  // ArrowRight (E0 4D)
+        0x50 => WinKeyMapping::scancode(0x25, 0x4B, true),  // ArrowLeft (E0 4B)
+        0x51 => WinKeyMapping::scancode(0x28, 0x50, true),  // ArrowDown (E0 50)
+        0x52 => WinKeyMapping::scancode(0x26, 0x48, true),  // ArrowUp (E0 48)
+        0x53 => WinKeyMapping::scancode(0x90, 0x45, true),  // NumLock (E0 45 on SendInput)
+        0x54 => WinKeyMapping::scancode(0x6F, 0x35, true),  // Keypad /
+        0x55 => WinKeyMapping::scancode(0x6A, 0x37, false), // Keypad *
+        0x56 => WinKeyMapping::scancode(0x6D, 0x4A, false), // Keypad -
+        0x57 => WinKeyMapping::scancode(0x6B, 0x4E, false), // Keypad +
+        0x58 => WinKeyMapping::scancode(0x0D, 0x1C, true),  // Keypad Enter
+        0x59 => WinKeyMapping::scancode(0x61, 0x4F, false), // Keypad 1
+        0x5A => WinKeyMapping::scancode(0x62, 0x50, false), // Keypad 2
+        0x5B => WinKeyMapping::scancode(0x63, 0x51, false), // Keypad 3
+        0x5C => WinKeyMapping::scancode(0x64, 0x4B, false), // Keypad 4
+        0x5D => WinKeyMapping::scancode(0x65, 0x4C, false), // Keypad 5
+        0x5E => WinKeyMapping::scancode(0x66, 0x4D, false), // Keypad 6
+        0x5F => WinKeyMapping::scancode(0x67, 0x47, false), // Keypad 7
+        0x60 => WinKeyMapping::scancode(0x68, 0x48, false), // Keypad 8
+        0x61 => WinKeyMapping::scancode(0x69, 0x49, false), // Keypad 9
+        0x62 => WinKeyMapping::scancode(0x60, 0x52, false), // Keypad 0
+        0x63 => WinKeyMapping::scancode(0x6E, 0x53, false), // Keypad .
+        0x64 => WinKeyMapping::scancode(0xE2, 0x56, false), // Non-US \ (VK_OEM_102)
+        0x65 => WinKeyMapping::scancode(0x5D, 0x5D, true),  // Application / Context Menu
+        0x67 => WinKeyMapping::scancode(0xBB, 0x59, false), // Keypad =
+        0x68 => WinKeyMapping::virtual_key(0x7C, 0x64, false), // F13
+        0x69 => WinKeyMapping::virtual_key(0x7D, 0x65, false), // F14
+        0x6A => WinKeyMapping::virtual_key(0x7E, 0x66, false), // F15
+        0x6B => WinKeyMapping::virtual_key(0x7F, 0x67, false), // F16
+        0x6C => WinKeyMapping::virtual_key(0x80, 0x68, false), // F17
+        0x6D => WinKeyMapping::virtual_key(0x81, 0x69, false), // F18
+        0x6E => WinKeyMapping::virtual_key(0x82, 0x6A, false), // F19
+        0x6F => WinKeyMapping::virtual_key(0x83, 0x6B, false), // F20
+        0x70 => WinKeyMapping::virtual_key(0x84, 0x6C, false), // F21
+        0x71 => WinKeyMapping::virtual_key(0x85, 0x6D, false), // F22
+        0x72 => WinKeyMapping::virtual_key(0x86, 0x6E, false), // F23
+        0x73 => WinKeyMapping::virtual_key(0x87, 0x76, false), // F24 (Set-1 scan 0x76)
+        0xE0 => WinKeyMapping::scancode(0xA2, 0x1D, false), // LCtrl
+        0xE1 => WinKeyMapping::scancode(0xA0, 0x2A, false), // LShift
+        0xE2 => WinKeyMapping::scancode(0xA4, 0x38, false), // LAlt
+        0xE3 => WinKeyMapping::scancode(0x5B, 0x5B, true),  // LWin (E0 5B)
+        0xE4 => WinKeyMapping::scancode(0xA3, 0x1D, true),  // RCtrl (E0 1D)
+        0xE5 => WinKeyMapping::scancode(0xA1, 0x36, false), // RShift
+        0xE6 => WinKeyMapping::scancode(0xA5, 0x38, true),  // RAlt (E0 38)
+        0xE7 => WinKeyMapping::scancode(0x5C, 0x5C, true),  // RWin (E0 5C)
+        _ => return None,
+    };
+    Some(m)
 }
 
 /// Windows AT Set 1 hardware scan code paired with the `E0` extended-key flag
@@ -620,7 +796,11 @@ impl ModifierRemapper {
                 let emitted = self.held_modifier_emitted[mod_idx]
                     .take()
                     .unwrap_or_else(|| self.remap_key_base(key));
-                out.push(KeyTransition::new(emitted, false));
+                // Avoid prematurely releasing an emitted modifier if another physical modifier
+                // is currently holding the exact same emitted HID (e.g. LOption + LCmd+Tab).
+                if !self.is_emitted_by_other_mod(mod_idx, emitted) {
+                    out.push(KeyTransition::new(emitted, false));
+                }
             }
             return out;
         }
@@ -646,6 +826,46 @@ impl ModifierRemapper {
         out
     }
 
+    /// Returns whether a physical modifier key (`0xE0..=0xE7`) is currently tracked as held.
+    #[inline]
+    pub fn is_physical_modifier_held(&self, key: HidKeyCode) -> bool {
+        if key.0 >= 0xE0 && key.0 <= 0xE7 {
+            self.held_modifier_emitted[(key.0 - 0xE0) as usize].is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Releases every currently held remapped modifier exactly once and resets internal state.
+    pub fn release_all_held(&mut self) -> KeyTransitionBatch<8> {
+        let mut out = KeyTransitionBatch::<8>::empty();
+        for idx in (0..8).rev() {
+            if let Some(emitted) = self.held_modifier_emitted[idx].take() {
+                if !out.as_slice().iter().any(|t| t.hid == emitted) {
+                    out.push(KeyTransition::new(emitted, false));
+                }
+            }
+        }
+        self.switcher_engaged = [false, false];
+        out
+    }
+
+    #[inline]
+    fn is_emitted_by_other_mod(&self, exclude_idx: usize, hid: HidKeyCode) -> bool {
+        let mut i = 0;
+        while i < 8 {
+            if i != exclude_idx {
+                if let Some(other) = self.held_modifier_emitted[i] {
+                    if other == hid {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn engage_switcher_side(
         &mut self,
         mod_idx: usize,
@@ -656,8 +876,12 @@ impl ModifierRemapper {
         if !self.switcher_engaged[side] {
             if let Some(prev_emitted) = self.held_modifier_emitted[mod_idx] {
                 if prev_emitted != target_mod {
-                    out.push(KeyTransition::new(prev_emitted, false));
-                    out.push(KeyTransition::new(target_mod, true));
+                    if !self.is_emitted_by_other_mod(mod_idx, prev_emitted) {
+                        out.push(KeyTransition::new(prev_emitted, false));
+                    }
+                    if !self.is_emitted_by_other_mod(mod_idx, target_mod) {
+                        out.push(KeyTransition::new(target_mod, true));
+                    }
                     self.held_modifier_emitted[mod_idx] = Some(target_mod);
                 }
                 self.switcher_engaged[side] = true;
@@ -675,6 +899,331 @@ impl ModifierRemapper {
             }
             _ => {}
         }
+    }
+}
+
+/// Bitmask constants for host lock-key state synchronization (`INPUT_SYNC_LOCK_STATE`).
+pub const LOCK_KEY_CAPS_LOCK: u8 = 0x01;
+pub const LOCK_KEY_NUM_LOCK: u8 = 0x02;
+pub const LOCK_KEY_SCROLL_LOCK: u8 = 0x04;
+
+/// Computes the exact CapsLock pulse needed on the Host to align its toggle state
+/// (`host_on`) with the Client's desired state (`desired_on`).
+#[inline]
+pub const fn reconcile_caps_lock_state(
+    desired_on: bool,
+    host_on: bool,
+) -> Option<[KeyTransition; 2]> {
+    if desired_on == host_on {
+        None
+    } else {
+        Some([
+            KeyTransition::new(hid::CAPS_LOCK, true),
+            KeyTransition::new(hid::CAPS_LOCK, false),
+        ])
+    }
+}
+
+/// MacBook `Fn`-layer key pairs where releasing `Fn` before the physical key causes macOS
+/// to deliver `keyDown` for one HID and `keyUp` for its base/shifted twin.
+#[inline]
+pub const fn mac_fn_pair_partner(hid_code: HidKeyCode) -> Option<HidKeyCode> {
+    match hid_code.0 {
+        0x4A => Some(hid::ARROW_LEFT),  // Home <-> Left Arrow
+        0x50 => Some(hid::HOME),        // Left Arrow <-> Home
+        0x4D => Some(hid::ARROW_RIGHT), // End <-> Right Arrow
+        0x4F => Some(hid::END),         // Right Arrow <-> End
+        0x4B => Some(hid::ARROW_UP),    // PageUp <-> Up Arrow
+        0x52 => Some(hid::PAGE_UP),     // Up Arrow <-> PageUp
+        0x4E => Some(hid::ARROW_DOWN),  // PageDown <-> Down Arrow
+        0x51 => Some(hid::PAGE_DOWN),   // Down Arrow <-> PageDown
+        0x4C => Some(hid::BACKSPACE),   // Forward Delete <-> Backspace
+        0x2A => Some(hid::DELETE),      // Backspace <-> Forward Delete
+        0x58 => Some(hid::ENTER),       // Keypad Enter <-> Return
+        0x28 => Some(hid::KP_ENTER),    // Return <-> Keypad Enter
+        _ => None,
+    }
+}
+
+/// macOS `NSEvent.ModifierFlags` bit masks (device-independent & device-dependent).
+pub mod mac_flags {
+    pub const CAPS_LOCK: u64 = 0x0001_0000;
+    pub const SHIFT: u64 = 0x0002_0000;
+    pub const CONTROL: u64 = 0x0004_0000;
+    pub const OPTION: u64 = 0x0008_0000;
+    pub const COMMAND: u64 = 0x0010_0000;
+
+    pub const DEV_LCTRL: u64 = 0x0001;
+    pub const DEV_LSHIFT: u64 = 0x0002;
+    pub const DEV_RSHIFT: u64 = 0x0004;
+    pub const DEV_LCMD: u64 = 0x0008;
+    pub const DEV_RCMD: u64 = 0x0010;
+    pub const DEV_LALT: u64 = 0x0020;
+    pub const DEV_RALT: u64 = 0x0040;
+    pub const DEV_RCTRL: u64 = 0x2000;
+}
+
+/// Unified zero-allocation macOS -> Remote OS keyboard input translator.
+///
+/// Combines:
+/// - `mac_keycode_to_hid` physical key translation (`F1..=F12`, arrows, `Esc`, `Tab`, `Delete`,
+///   `Home/End/PageUp/PageDown`, modifiers, keypad),
+/// - `ModifierRemapper` (`ProductivitySwap` / `CmdToAltSwap` / `RawGamePassthrough`),
+/// - MacBook `Fn`-layer release mismatch reconciliation (prevents stuck `Home/End/PgUp/PgDn/Delete`),
+/// - Long-press key repeat forwarding for regular keys (suppresses modifier/CapsLock repeat),
+/// - Robust `flagsChanged` handling (device-dependent masks + Cocoa fallback + missed-release drift cleanup),
+/// - `MacCapsLockPulseSynthesizer` state tracking, and
+/// - Ordered LIFO `release_all_held()` (releases non-modifiers before modifiers).
+#[derive(Debug, Clone, Copy)]
+pub struct KeyboardInputTranslator {
+    remapper: ModifierRemapper,
+    caps_synth: MacCapsLockPulseSynthesizer,
+    held_non_modifiers: [u8; 32],
+    held_non_mod_len: usize,
+}
+
+impl KeyboardInputTranslator {
+    #[inline]
+    pub const fn new(
+        profile: ModifierMappingProfile,
+        direction: RemapDirection,
+        initial_caps_lock_on: bool,
+    ) -> Self {
+        Self {
+            remapper: ModifierRemapper::new(profile, direction),
+            caps_synth: MacCapsLockPulseSynthesizer::new(initial_caps_lock_on),
+            held_non_modifiers: [0; 32],
+            held_non_mod_len: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn profile(&self) -> ModifierMappingProfile {
+        self.remapper.profile()
+    }
+
+    #[inline]
+    pub const fn direction(&self) -> RemapDirection {
+        self.remapper.direction()
+    }
+
+    #[inline]
+    pub fn set_profile(&mut self, profile: ModifierMappingProfile) {
+        self.remapper.set_profile(profile);
+    }
+
+    #[inline]
+    pub fn set_direction(&mut self, direction: RemapDirection) {
+        self.remapper.set_direction(direction);
+    }
+
+    #[inline]
+    pub const fn is_caps_lock_on(&self) -> bool {
+        self.caps_synth.is_caps_lock_on()
+    }
+
+    /// Updates internal CapsLock tracker without emitting a pulse (e.g. paired with host
+    /// `INPUT_SYNC_LOCK_STATE` on session connect or window focus regain).
+    #[inline]
+    pub fn sync_caps_lock(&mut self, caps_lock_on: bool) {
+        self.caps_synth.sync_state(caps_lock_on);
+    }
+
+    #[inline]
+    pub fn has_held_keys(&self) -> bool {
+        if self.held_non_mod_len > 0 {
+            return true;
+        }
+        for code in 0xE0..=0xE7u8 {
+            if self.remapper.is_physical_modifier_held(HidKeyCode(code)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Translates a macOS `keyDown` / `keyUp` event (`CGKeyCode`) into zero or more normalized
+    /// HID transitions ready for the remote Host.
+    pub fn process_mac_key(
+        &mut self,
+        mac_keycode: u16,
+        pressed: bool,
+        is_repeat: bool,
+    ) -> KeyTransitionBatch<8> {
+        let mut out = KeyTransitionBatch::<8>::empty();
+        let Some(hid_code) = mac_keycode_to_hid(mac_keycode) else {
+            return out;
+        };
+
+        // Never forward synthetic key repeats for modifiers or CapsLock.
+        if is_repeat && (hid_code == hid::CAPS_LOCK || (hid_code.0 >= 0xE0 && hid_code.0 <= 0xE7)) {
+            return out;
+        }
+
+        if hid_code == hid::CAPS_LOCK {
+            // Physical CapsLock is handled via `process_mac_flags_changed`; ignore raw down/up.
+            return out;
+        }
+
+        if hid_code.0 >= 0xE0 && hid_code.0 <= 0xE7 {
+            let batch = self.remapper.process_key(hid_code, pressed);
+            for &t in batch.as_slice() {
+                out.push(t);
+            }
+            return out;
+        }
+
+        if pressed {
+            if !self.is_non_mod_held(hid_code.0) {
+                self.push_non_mod(hid_code.0);
+            }
+            let batch = self.remapper.process_key(hid_code, true);
+            for &t in batch.as_slice() {
+                out.push(t);
+            }
+        } else if self.remove_non_mod(hid_code.0) {
+            let batch = self.remapper.process_key(hid_code, false);
+            for &t in batch.as_slice() {
+                out.push(t);
+            }
+        } else if let Some(partner) = mac_fn_pair_partner(hid_code) {
+            if self.remove_non_mod(partner.0) {
+                let batch = self.remapper.process_key(partner, false);
+                for &t in batch.as_slice() {
+                    out.push(t);
+                }
+            } else {
+                // Still forward keyUp for idempotency if keyDown happened before focus.
+                out.push(KeyTransition::new(hid_code, false));
+            }
+        } else {
+            out.push(KeyTransition::new(hid_code, false));
+        }
+
+        out
+    }
+
+    /// Translates a macOS `flagsChanged` event (`CGKeyCode` + raw `NSEvent.modifierFlags`).
+    ///
+    /// Handles:
+    /// - CapsLock toggle synthesis (`Down(0x39)` + `Up(0x39)`),
+    /// - Left/Right modifier resolution via device masks with Cocoa fallback for BT/3rd-party keyboards,
+    /// - Drift cleanup whenever a modifier group flag drops to 0 after missed OS events.
+    pub fn process_mac_flags_changed(
+        &mut self,
+        mac_keycode: u16,
+        modifier_flags: u64,
+    ) -> KeyTransitionBatch<12> {
+        let mut out = KeyTransitionBatch::<12>::empty();
+
+        // 1. CapsLock state transition (whether delivered with keycode 0x39 or combined).
+        let now_caps = (modifier_flags & mac_flags::CAPS_LOCK) != 0;
+        if let Some(pulse) = self.caps_synth.on_flags_changed(now_caps) {
+            out.push(pulse[0]);
+            out.push(pulse[1]);
+        }
+
+        // 2. Evaluate desired pressed state for all 8 physical modifiers using device masks
+        //    with device-independent Cocoa fallback when device bits are zero.
+        let mods: [(u16, HidKeyCode, u64, u64, u64); 8] = [
+            (0x3B, hid::LEFT_CONTROL, mac_flags::DEV_LCTRL, mac_flags::DEV_RCTRL, mac_flags::CONTROL),
+            (0x3E, hid::RIGHT_CONTROL, mac_flags::DEV_RCTRL, mac_flags::DEV_LCTRL, mac_flags::CONTROL),
+            (0x38, hid::LEFT_SHIFT, mac_flags::DEV_LSHIFT, mac_flags::DEV_RSHIFT, mac_flags::SHIFT),
+            (0x3C, hid::RIGHT_SHIFT, mac_flags::DEV_RSHIFT, mac_flags::DEV_LSHIFT, mac_flags::SHIFT),
+            (0x3A, hid::LEFT_ALT, mac_flags::DEV_LALT, mac_flags::DEV_RALT, mac_flags::OPTION),
+            (0x3D, hid::RIGHT_ALT, mac_flags::DEV_RALT, mac_flags::DEV_LALT, mac_flags::OPTION),
+            (0x37, hid::LEFT_GUI, mac_flags::DEV_LCMD, mac_flags::DEV_RCMD, mac_flags::COMMAND),
+            (0x36, hid::RIGHT_GUI, mac_flags::DEV_RCMD, mac_flags::DEV_LCMD, mac_flags::COMMAND),
+        ];
+
+        for (kc, hid_code, dev_mask, peer_dev_mask, group_mask) in mods {
+            let group_on = (modifier_flags & group_mask) != 0;
+            let dev_on = (modifier_flags & dev_mask) != 0;
+            let peer_on = (modifier_flags & peer_dev_mask) != 0;
+            let was_held = self.remapper.is_physical_modifier_held(hid_code);
+
+            let desired_down = if !group_on {
+                // Group flag is definitely off -> force release even if a prior up event was dropped.
+                false
+            } else if dev_on {
+                true
+            } else if peer_on {
+                // Peer side accounts for the active group flag; this side is not down.
+                false
+            } else if mac_keycode == kc {
+                // Third-party/BT keyboard or synthetic CGEvent without lower-16-bit device mask:
+                // trust the Cocoa group bit for the modifier key that actually triggered flagsChanged.
+                true
+            } else {
+                was_held
+            };
+
+            if desired_down != was_held {
+                let batch = self.remapper.process_key(hid_code, desired_down);
+                for &t in batch.as_slice() {
+                    out.push(t);
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Releases every currently held key in strict LIFO order (non-modifiers first, then
+    /// remapped modifiers last) and clears internal held state.
+    pub fn release_all_held(&mut self) -> KeyTransitionBatch<40> {
+        let mut out = KeyTransitionBatch::<40>::empty();
+        while self.held_non_mod_len > 0 {
+            self.held_non_mod_len -= 1;
+            let code = self.held_non_modifiers[self.held_non_mod_len];
+            self.held_non_modifiers[self.held_non_mod_len] = 0;
+            out.push(KeyTransition::new(HidKeyCode(code), false));
+        }
+        let mod_releases = self.remapper.release_all_held();
+        for &t in mod_releases.as_slice() {
+            out.push(t);
+        }
+        out
+    }
+
+    #[inline]
+    fn is_non_mod_held(&self, code: u8) -> bool {
+        let mut i = 0;
+        while i < self.held_non_mod_len {
+            if self.held_non_modifiers[i] == code {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn push_non_mod(&mut self, code: u8) {
+        if self.held_non_mod_len < self.held_non_modifiers.len() {
+            self.held_non_modifiers[self.held_non_mod_len] = code;
+            self.held_non_mod_len += 1;
+        }
+    }
+
+    #[inline]
+    fn remove_non_mod(&mut self, code: u8) -> bool {
+        let mut i = 0;
+        while i < self.held_non_mod_len {
+            if self.held_non_modifiers[i] == code {
+                // Shift remaining entries left to preserve chronological press order.
+                let mut j = i;
+                while j + 1 < self.held_non_mod_len {
+                    self.held_non_modifiers[j] = self.held_non_modifiers[j + 1];
+                    j += 1;
+                }
+                self.held_non_mod_len -= 1;
+                self.held_non_modifiers[self.held_non_mod_len] = 0;
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 }
 

@@ -17,6 +17,12 @@ pub const GCC_RECOVERY_GAIN_DEN: u64 = 100;
 pub const GCC_RECOVERY_INTERVAL_MS: u64 = 200;
 /// Minimum cooldown between consecutive multiplicative decreases (`100 ms`).
 pub const GCC_MD_COOLDOWN_MS: u64 = 100;
+/// Post-decrease hold period (`400 ms`) before resuming upward probing to prevent sawtooth bounce.
+pub const GCC_POST_DECREASE_HOLD_MS: u64 = 400;
+/// Sliding window duration (`10_000 ms`) for refreshing `min_owd_us` against slow clock drift.
+pub const GCC_MIN_OWD_WINDOW_MS: u64 = 10_000;
+/// Clean-link duration (`2_500 ms`) after a congestion cut before releasing the gentle cruise ceiling.
+pub const GCC_CEILING_DAMP_MS: u64 = 2_500;
 /// Sustained positive OWD gradient threshold per Tech Doc §5.5 (`1200 us` = `1.2 ms`).
 pub const GCC_OWD_GRADIENT_OVERUSE_US: i32 = 1_200;
 /// Sustained overuse dwell time before cutting bitrate (`150 ms` per Tech Doc §5.5).
@@ -213,11 +219,15 @@ pub struct GccLiteController {
     trend_count: usize,
     trend_head: usize,
     min_owd_us: Option<i64>,
+    min_owd_window_start_ms: u64,
+    next_window_min_owd_us: Option<i64>,
     smoothed_delay_ms: f64,
     adaptive_threshold_ms: f64,
     overuse_start_ms: Option<u64>,
     last_sample_ms: Option<u64>,
     last_decrease_ms: Option<u64>,
+    congestion_ceiling_bps: Option<u64>,
+    steady_cruise: bool,
     last_trendline_slope: f64,
 
     // 2D Decoder overload FPS hysteresis state (§5.5).
@@ -294,11 +304,15 @@ impl GccLiteController {
             trend_count: 0,
             trend_head: 0,
             min_owd_us: None,
+            min_owd_window_start_ms: 0,
+            next_window_min_owd_us: None,
             smoothed_delay_ms: 0.0,
             adaptive_threshold_ms: TRENDLINE_INITIAL_THRESHOLD_MS,
             overuse_start_ms: None,
             last_sample_ms: None,
             last_decrease_ms: None,
+            congestion_ceiling_bps: None,
+            steady_cruise: false,
             last_trendline_slope: 0.0,
             base_fps_cap: config.base_fps_cap.max(30),
             active_fps_cap: None,
@@ -333,9 +347,13 @@ impl GccLiteController {
         self.trend_count = 0;
         self.trend_head = 0;
         self.min_owd_us = None;
+        self.min_owd_window_start_ms = 0;
+        self.next_window_min_owd_us = None;
         self.smoothed_delay_ms = 0.0;
         self.adaptive_threshold_ms = TRENDLINE_INITIAL_THRESHOLD_MS;
         self.overuse_start_ms = None;
+        self.congestion_ceiling_bps = None;
+        self.steady_cruise = false;
         self.last_trendline_slope = 0.0;
         self.usage = BandwidthUsage::Normal;
     }
@@ -435,16 +453,36 @@ impl GccLiteController {
             return (BandwidthUsage::Normal, 0.0);
         }
 
-        // Derive instantaneous queueing delay in milliseconds.
+        // Derive instantaneous queueing delay in milliseconds with a sliding 10s min-OWD
+        // baseline window so multi-hour clock drift never induces permanent false overuse.
         let q_delay_raw = if let Some(owd_us) = sample.owd_us {
             let min_owd = match self.min_owd_us {
                 Some(prev) => {
-                    let next = prev.min(owd_us);
-                    self.min_owd_us = Some(next);
-                    next
+                    let elapsed = sample.now_ms.saturating_sub(self.min_owd_window_start_ms);
+                    if elapsed >= GCC_MIN_OWD_WINDOW_MS {
+                        let next_base = self
+                            .next_window_min_owd_us
+                            .map_or(owd_us, |n| n.min(owd_us));
+                        self.min_owd_us = Some(next_base);
+                        self.min_owd_window_start_ms = sample.now_ms;
+                        self.next_window_min_owd_us = None;
+                        next_base
+                    } else {
+                        if elapsed >= GCC_MIN_OWD_WINDOW_MS / 2 {
+                            self.next_window_min_owd_us = Some(
+                                self.next_window_min_owd_us
+                                    .map_or(owd_us, |n| n.min(owd_us)),
+                            );
+                        }
+                        let next = prev.min(owd_us);
+                        self.min_owd_us = Some(next);
+                        next
+                    }
                 }
                 None => {
                     self.min_owd_us = Some(owd_us);
+                    self.min_owd_window_start_ms = sample.now_ms;
+                    self.next_window_min_owd_us = None;
                     owd_us
                 }
             };
@@ -587,15 +625,27 @@ impl CongestionController for GccLiteController {
             self.active_fps_cap
         };
 
-        // AIMD State Machine for total wire link budget (`estimated_link_bps`).
+        // AIMD State Machine for total wire link budget (`estimated_link_bps`) with
+        // anti-oscillation cruise damping and 0fps low-motion collapse protection.
         match usage {
             BandwidthUsage::Overusing => {
                 self.aimd_state = AimdState::Decrease;
+                self.steady_cruise = false;
                 let md_allowed = self
                     .last_decrease_ms
                     .is_none_or(|prev| sample.now_ms.saturating_sub(prev) >= GCC_MD_COOLDOWN_MS);
                 if md_allowed {
-                    let ref_bps = if sample.rx_bitrate_bps > 0 {
+                    // Remember the pre-cut rate as a temporary congestion ceiling to suppress
+                    // periodic 1.5-3s sawtooth overshoot on saturated links.
+                    self.congestion_ceiling_bps = Some(self.estimated_link_bps);
+
+                    // Guard against 0fps/low-motion bitrate collapse: only anchor reduction to
+                    // `rx_bitrate_bps` when the link is genuinely saturated (`rx >= 25%` of
+                    // estimate, elevated loss >= 2%, or deep queue > 15ms).
+                    let link_saturated = sample.rx_bitrate_bps >= self.estimated_link_bps / 4
+                        || sample.loss_rate_permille >= 20
+                        || q_delay_ms > 15.0;
+                    let ref_bps = if sample.rx_bitrate_bps > 0 && link_saturated {
                         self.estimated_link_bps.min(sample.rx_bitrate_bps)
                     } else {
                         self.estimated_link_bps
@@ -613,11 +663,36 @@ impl CongestionController for GccLiteController {
             BandwidthUsage::Underusing => {
                 // Hold bitrate while the network queue is actively draining.
                 self.aimd_state = AimdState::Hold;
+                self.steady_cruise = false;
             }
             BandwidthUsage::Normal => {
                 if self.aimd_state != AimdState::Increase && q_delay_ms <= 3.0 {
                     self.aimd_state = AimdState::Increase;
                 }
+
+                // Clear temporary congestion ceiling once the link has remained completely
+                // clean and queue-free beyond `GCC_CEILING_DAMP_MS` so genuine capacity
+                // recovery (e.g. 8 Mbps -> 35 Mbps) ramps up promptly.
+                if let Some(last_dec) = self.last_decrease_ms {
+                    if sample.now_ms.saturating_sub(last_dec) >= GCC_CEILING_DAMP_MS
+                        && q_delay_ms <= 1.5
+                        && sample.loss_rate_permille == 0
+                    {
+                        self.congestion_ceiling_bps = None;
+                    }
+                }
+
+                // Hold briefly after a multiplicative decrease before probing upward again.
+                let in_post_decrease_hold = self.last_decrease_ms.is_some_and(|prev| {
+                    sample.now_ms.saturating_sub(prev) < GCC_POST_DECREASE_HOLD_MS
+                });
+
+                // Enter smooth cruise when we already have >= 15% headroom over actual
+                // received throughput (prevents periodic runaway probing on clean 120Hz Wi-Fi).
+                let has_ample_headroom = sample.rx_bitrate_bps > 0
+                    && q_delay_ms <= 2.0
+                    && self.estimated_link_bps
+                        >= sample.rx_bitrate_bps.saturating_mul(115) / 100;
 
                 // Pure decode overload: hold bitrate steady while FPS steps down (§5.5).
                 // Random wireless/WAN loss (>= 2%) with flat OWD: hold bitrate steady (NO 0.85x
@@ -627,26 +702,61 @@ impl CongestionController for GccLiteController {
                     && !decode_overloaded
                     && !hold_for_random_loss
                     && !sample.in_migration_protection
+                    && !in_post_decrease_hold
                 {
-                    // Smooth recovery probe: +5% per 200ms scaled linearly by dt_ms.
-                    let num = (self.estimated_link_bps as u128)
-                        .saturating_mul(GCC_RECOVERY_GAIN_NUM as u128)
-                        .saturating_mul(dt_ms as u128);
-                    let den = (GCC_RECOVERY_GAIN_DEN as u128)
-                        .saturating_mul(GCC_RECOVERY_INTERVAL_MS as u128);
-                    let delta = (num / den.max(1)).max(50_000) as u64;
-                    let mut probed = self.estimated_link_bps.saturating_add(delta);
+                    if has_ample_headroom {
+                        self.steady_cruise = true;
+                    } else if let Some(ceiling) = self.congestion_ceiling_bps {
+                        let cruise_floor = ceiling.saturating_mul(90) / 100;
+                        let cruise_cap = ceiling.saturating_mul(96) / 100;
+                        if self.estimated_link_bps >= cruise_floor {
+                            // Near recent congestion ceiling: damp probing sharply (+1%/s)
+                            // to stay flat without sawtooth oscillation.
+                            self.steady_cruise = true;
+                            let gentle_delta = ((self.estimated_link_bps as u128)
+                                .saturating_mul(dt_ms as u128)
+                                / 100_000u128) as u64;
+                            self.estimated_link_bps = self
+                                .estimated_link_bps
+                                .saturating_add(gentle_delta)
+                                .min(cruise_cap)
+                                .clamp(self.min_bitrate_bps, self.max_bitrate_bps);
+                        } else {
+                            self.steady_cruise = false;
+                            let num = (self.estimated_link_bps as u128)
+                                .saturating_mul(GCC_RECOVERY_GAIN_NUM as u128)
+                                .saturating_mul(dt_ms as u128);
+                            let den = (GCC_RECOVERY_GAIN_DEN as u128)
+                                .saturating_mul(GCC_RECOVERY_INTERVAL_MS as u128);
+                            let delta = (num / den.max(1)).max(50_000) as u64;
+                            self.estimated_link_bps = self
+                                .estimated_link_bps
+                                .saturating_add(delta)
+                                .min(cruise_cap)
+                                .clamp(self.min_bitrate_bps, self.max_bitrate_bps);
+                        }
+                    } else {
+                        self.steady_cruise = false;
+                        // Smooth recovery probe: +5% per 200ms scaled linearly by dt_ms.
+                        let num = (self.estimated_link_bps as u128)
+                            .saturating_mul(GCC_RECOVERY_GAIN_NUM as u128)
+                            .saturating_mul(dt_ms as u128);
+                        let den = (GCC_RECOVERY_GAIN_DEN as u128)
+                            .saturating_mul(GCC_RECOVERY_INTERVAL_MS as u128);
+                        let delta = (num / den.max(1)).max(50_000) as u64;
+                        let mut probed = self.estimated_link_bps.saturating_add(delta);
 
-                    // Prevent runaway overshoot above measured receiver throughput when saturated.
-                    if sample.rx_bitrate_bps > 0 {
-                        let rx_cap = sample
-                            .rx_bitrate_bps
-                            .saturating_mul(150)
-                            / 100
-                            + 500_000;
-                        probed = probed.min(rx_cap);
+                        // Keep headroom bounded above measured receiver throughput to prevent
+                        // sudden burst overshoot when a complex frame arrives.
+                        if sample.rx_bitrate_bps > 0 {
+                            let rx_cap = sample.rx_bitrate_bps.saturating_mul(120) / 100 + 500_000;
+                            probed = probed.min(rx_cap);
+                        }
+                        self.estimated_link_bps =
+                            probed.clamp(self.min_bitrate_bps, self.max_bitrate_bps);
                     }
-                    self.estimated_link_bps = probed.clamp(self.min_bitrate_bps, self.max_bitrate_bps);
+                } else {
+                    self.steady_cruise = in_post_decrease_hold || has_ample_headroom;
                 }
             }
         }
@@ -683,12 +793,19 @@ impl CongestionController for GccLiteController {
             .clamp(self.min_bitrate_bps as f64, self.max_bitrate_bps as f64) as u64;
         self.target_bitrate_bps = target_bitrate_bps;
 
-        // Pacing rate: drain queue at 1.0x during Overusing; smooth bursts at 1.20x in Normal.
+        // Pacing rate: drain queue at 1.0x during Overusing; cruise smoothly at 1.08x in steady
+        // state (suppressing Wi-Fi 6 micro-bursts) and 1.12x while actively ramping.
         let total_wire_bps = ((target_bitrate_bps as f64) * (1.0 + fec_parity_ratio)).round() as u64;
         let pacing_gain_pct = match usage {
             BandwidthUsage::Overusing => 100u64,
             BandwidthUsage::Underusing => 105u64,
-            BandwidthUsage::Normal => 120u64,
+            BandwidthUsage::Normal => {
+                if self.steady_cruise {
+                    108u64
+                } else {
+                    112u64
+                }
+            }
         };
         let pacing_rate_bps = total_wire_bps
             .saturating_mul(pacing_gain_pct)

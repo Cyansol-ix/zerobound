@@ -3,6 +3,7 @@ import AVFoundation
 import Cocoa
 import CoreGraphics
 import CoreMedia
+import Darwin
 import FlutterMacOS
 import Foundation
 import ImageIO
@@ -123,6 +124,307 @@ private struct ZBWindowBoundsState: Codable {
     var fullScreen: Bool
 }
 
+/// C ABI layout matching `zb_ffi::imp::c_abi::ZbCKeyTransition`.
+private struct ZBCKeyTransition {
+    var hid: UInt8 = 0
+    var pressed: UInt8 = 0
+}
+
+/// Unified macOS -> Remote OS keyboard translator backed by Rust `crates/zb-input` via
+/// `libzb_ffi.dylib` (`zb_kbd_translator_*`), with a bit-identical Swift fallback when the
+/// dylib is absent in local Xcode development runs.
+private final class ZBMacKeyboardTranslator {
+    private typealias CreateFn = @convention(c) (UInt8, UInt8, UInt8) -> UnsafeMutableRawPointer?
+    private typealias DestroyFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    private typealias ConfigureFn = @convention(c) (UnsafeMutableRawPointer?, UInt8, UInt8) -> Int32
+    private typealias ProcessKeyFn = @convention(c) (
+        UnsafeMutableRawPointer?, UInt16, UInt8, UInt8, UnsafeMutablePointer<ZBCKeyTransition>?, UInt32
+    ) -> Int32
+    private typealias ProcessFlagsFn = @convention(c) (
+        UnsafeMutableRawPointer?, UInt16, UInt64, UnsafeMutablePointer<ZBCKeyTransition>?, UInt32
+    ) -> Int32
+    private typealias SyncCapsFn = @convention(c) (UnsafeMutableRawPointer?, UInt8) -> Int32
+    private typealias ReleaseAllFn = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafeMutablePointer<ZBCKeyTransition>?, UInt32
+    ) -> Int32
+
+    private static let ffiLib: UnsafeMutableRawPointer? = {
+        var candidates: [String] = []
+        if let fwUrl = Bundle.main.privateFrameworksURL {
+            candidates.append(fwUrl.appendingPathComponent("libzb_ffi.dylib").path)
+        }
+        if let execUrl = Bundle.main.executableURL {
+            candidates.append(execUrl.deletingLastPathComponent().appendingPathComponent("libzb_ffi.dylib").path)
+        }
+        candidates.append("@rpath/libzb_ffi.dylib")
+        candidates.append("libzb_ffi.dylib")
+        for path in candidates {
+            if let h = dlopen(path, RTLD_NOW | RTLD_LOCAL) {
+                return h
+            }
+        }
+        return nil
+    }()
+
+    private var rustHandle: UnsafeMutableRawPointer?
+    private var destroyFn: DestroyFn?
+    private var configureFn: ConfigureFn?
+    private var processKeyFn: ProcessKeyFn?
+    private var processFlagsFn: ProcessFlagsFn?
+    private var syncCapsFn: SyncCapsFn?
+    private var releaseAllFn: ReleaseAllFn?
+
+    // Pure-Swift fallback state (only used when libzb_ffi.dylib is unavailable)
+    private var fallbackProfile: UInt8
+    private var fallbackDirection: UInt8
+    private var fallbackCapsOn: Bool
+    private var fallbackHeldNonMod: [UInt8] = []
+    private var fallbackHeldModEmitted: [UInt8?] = Array(repeating: nil, count: 8)
+    private var fallbackSwitcherEngaged: [Bool] = [false, false]
+
+    init(profile: UInt8, direction: UInt8, initialCapsOn: Bool) {
+        self.fallbackProfile = profile
+        self.fallbackDirection = direction
+        self.fallbackCapsOn = initialCapsOn
+
+        if let lib = Self.ffiLib,
+           let sCreate = dlsym(lib, "zb_kbd_translator_create"),
+           let sDestroy = dlsym(lib, "zb_kbd_translator_destroy"),
+           let sConfigure = dlsym(lib, "zb_kbd_translator_configure"),
+           let sKey = dlsym(lib, "zb_kbd_translator_process_mac_key"),
+           let sFlags = dlsym(lib, "zb_kbd_translator_process_mac_flags"),
+           let sCaps = dlsym(lib, "zb_kbd_translator_sync_capslock"),
+           let sRelease = dlsym(lib, "zb_kbd_translator_release_all") {
+            let createFn = unsafeBitCast(sCreate, to: CreateFn.self)
+            self.destroyFn = unsafeBitCast(sDestroy, to: DestroyFn.self)
+            self.configureFn = unsafeBitCast(sConfigure, to: ConfigureFn.self)
+            self.processKeyFn = unsafeBitCast(sKey, to: ProcessKeyFn.self)
+            self.processFlagsFn = unsafeBitCast(sFlags, to: ProcessFlagsFn.self)
+            self.syncCapsFn = unsafeBitCast(sCaps, to: SyncCapsFn.self)
+            self.releaseAllFn = unsafeBitCast(sRelease, to: ReleaseAllFn.self)
+            self.rustHandle = createFn(profile, direction, initialCapsOn ? 1 : 0)
+        }
+    }
+
+    deinit {
+        if let h = rustHandle {
+            destroyFn?(h)
+            rustHandle = nil
+        }
+    }
+
+    func configure(profile: UInt8, direction: UInt8) {
+        fallbackProfile = profile
+        fallbackDirection = direction
+        if let h = rustHandle {
+            _ = configureFn?(h, profile, direction)
+        }
+    }
+
+    func syncCapsLock(_ capsOn: Bool) {
+        fallbackCapsOn = capsOn
+        if let h = rustHandle {
+            _ = syncCapsFn?(h, capsOn ? 1 : 0)
+        }
+    }
+
+    func processMacKey(keyCode: UInt16, pressed: Bool, isRepeat: Bool) -> [(UInt8, Bool)] {
+        if let h = rustHandle, let fn = processKeyFn {
+            var buf = Array(repeating: ZBCKeyTransition(), count: 12)
+            let n = buf.withUnsafeMutableBufferPointer { ptr in
+                fn(h, keyCode, pressed ? 1 : 0, isRepeat ? 1 : 0, ptr.baseAddress, UInt32(ptr.count))
+            }
+            if n > 0 {
+                return buf.prefix(Int(n)).map { ($0.hid, $0.pressed != 0) }
+            }
+            return []
+        }
+        return fallbackProcessMacKey(keyCode: keyCode, pressed: pressed, isRepeat: isRepeat)
+    }
+
+    func processMacFlags(keyCode: UInt16, modifierFlags: UInt64) -> [(UInt8, Bool)] {
+        if let h = rustHandle, let fn = processFlagsFn {
+            var buf = Array(repeating: ZBCKeyTransition(), count: 16)
+            let n = buf.withUnsafeMutableBufferPointer { ptr in
+                fn(h, keyCode, modifierFlags, ptr.baseAddress, UInt32(ptr.count))
+            }
+            if n > 0 {
+                return buf.prefix(Int(n)).map { ($0.hid, $0.pressed != 0) }
+            }
+            return []
+        }
+        return fallbackProcessMacFlags(keyCode: keyCode, modifierFlags: modifierFlags)
+    }
+
+    func releaseAllHeld() -> [(UInt8, Bool)] {
+        if let h = rustHandle, let fn = releaseAllFn {
+            var buf = Array(repeating: ZBCKeyTransition(), count: 48)
+            let n = buf.withUnsafeMutableBufferPointer { ptr in
+                fn(h, ptr.baseAddress, UInt32(ptr.count))
+            }
+            if n > 0 {
+                return buf.prefix(Int(n)).map { ($0.hid, $0.pressed != 0) }
+            }
+            return []
+        }
+        return fallbackReleaseAll()
+    }
+
+    private func fallbackRemapBase(_ hid: UInt8) -> UInt8 {
+        if fallbackDirection == 0 || fallbackProfile == 1 { return hid }
+        switch hid {
+        case 0xE3: return 0xE0
+        case 0xE7: return 0xE4
+        case 0xE0: return 0xE3
+        case 0xE4: return 0xE7
+        default: return hid
+        }
+    }
+
+    private func fallbackOtherModHolds(_ excludeIdx: Int, hid: UInt8) -> Bool {
+        for i in 0..<8 where i != excludeIdx {
+            if fallbackHeldModEmitted[i] == hid { return true }
+        }
+        return false
+    }
+
+    private func fallbackFnPartner(_ hid: UInt8) -> UInt8? {
+        switch hid {
+        case 0x4A: return 0x50
+        case 0x50: return 0x4A
+        case 0x4D: return 0x4F
+        case 0x4F: return 0x4D
+        case 0x4B: return 0x52
+        case 0x52: return 0x4B
+        case 0x4E: return 0x51
+        case 0x51: return 0x4E
+        case 0x4C: return 0x2A
+        case 0x2A: return 0x4C
+        case 0x58: return 0x28
+        case 0x28: return 0x58
+        default: return nil
+        }
+    }
+
+    private func fallbackProcessModifier(_ hid: UInt8, pressed: Bool) -> [(UInt8, Bool)] {
+        let idx = Int(hid - 0xE0)
+        if pressed {
+            let emitted = fallbackHeldModEmitted[idx] ?? fallbackRemapBase(hid)
+            fallbackHeldModEmitted[idx] = emitted
+            return [(emitted, true)]
+        } else {
+            if fallbackDirection == 1 && hid == 0xE3 { fallbackSwitcherEngaged[0] = false }
+            if fallbackDirection == 1 && hid == 0xE7 { fallbackSwitcherEngaged[1] = false }
+            let emitted = fallbackHeldModEmitted[idx] ?? fallbackRemapBase(hid)
+            fallbackHeldModEmitted[idx] = nil
+            if !fallbackOtherModHolds(idx, hid: emitted) {
+                return [(emitted, false)]
+            }
+            return []
+        }
+    }
+
+    private func fallbackProcessMacKey(keyCode: UInt16, pressed: Bool, isRepeat: Bool) -> [(UInt8, Bool)] {
+        let hid16 = MainFlutterWindow.macKeyCodeToHid(keyCode)
+        guard hid16 != 0 else { return [] }
+        let hid = UInt8(hid16)
+        if hid == 0x39 { return [] }
+        if isRepeat && hid >= 0xE0 && hid <= 0xE7 { return [] }
+        if hid >= 0xE0 && hid <= 0xE7 {
+            return fallbackProcessModifier(hid, pressed: pressed)
+        }
+        var out: [(UInt8, Bool)] = []
+        if pressed {
+            if !fallbackHeldNonMod.contains(hid) {
+                fallbackHeldNonMod.append(hid)
+            }
+            if fallbackProfile == 2 && fallbackDirection == 1 && hid == 0x2B {
+                for (modIdx, side, target) in [(3, 0, UInt8(0xE2)), (7, 1, UInt8(0xE6))] {
+                    if !fallbackSwitcherEngaged[side], let prev = fallbackHeldModEmitted[modIdx] {
+                        if prev != target {
+                            if !fallbackOtherModHolds(modIdx, hid: prev) { out.append((prev, false)) }
+                            if !fallbackOtherModHolds(modIdx, hid: target) { out.append((target, true)) }
+                            fallbackHeldModEmitted[modIdx] = target
+                        }
+                        fallbackSwitcherEngaged[side] = true
+                    }
+                }
+            }
+            out.append((hid, true))
+        } else if let pos = fallbackHeldNonMod.firstIndex(of: hid) {
+            fallbackHeldNonMod.remove(at: pos)
+            out.append((hid, false))
+        } else if let partner = fallbackFnPartner(hid), let pos = fallbackHeldNonMod.firstIndex(of: partner) {
+            fallbackHeldNonMod.remove(at: pos)
+            out.append((partner, false))
+        } else {
+            out.append((hid, false))
+        }
+        return out
+    }
+
+    private func fallbackProcessMacFlags(keyCode: UInt16, modifierFlags: UInt64) -> [(UInt8, Bool)] {
+        var out: [(UInt8, Bool)] = []
+        let nowCaps = (modifierFlags & 0x0001_0000) != 0
+        if nowCaps != fallbackCapsOn {
+            fallbackCapsOn = nowCaps
+            out.append((0x39, true))
+            out.append((0x39, false))
+        }
+        let mods: [(UInt16, UInt8, UInt64, UInt64, UInt64)] = [
+            (0x3B, 0xE0, 0x0001, 0x2000, 0x0004_0000),
+            (0x3E, 0xE4, 0x2000, 0x0001, 0x0004_0000),
+            (0x38, 0xE1, 0x0002, 0x0004, 0x0002_0000),
+            (0x3C, 0xE5, 0x0004, 0x0002, 0x0002_0000),
+            (0x3A, 0xE2, 0x0020, 0x0040, 0x0008_0000),
+            (0x3D, 0xE6, 0x0040, 0x0020, 0x0008_0000),
+            (0x37, 0xE3, 0x0008, 0x0010, 0x0010_0000),
+            (0x36, 0xE7, 0x0010, 0x0008, 0x0010_0000),
+        ]
+        for (kc, hid, devMask, peerMask, grpMask) in mods {
+            let grpOn = (modifierFlags & grpMask) != 0
+            let devOn = (modifierFlags & devMask) != 0
+            let peerOn = (modifierFlags & peerMask) != 0
+            let wasHeld = fallbackHeldModEmitted[Int(hid - 0xE0)] != nil
+            let desired: Bool
+            if !grpOn {
+                desired = false
+            } else if devOn {
+                desired = true
+            } else if peerOn {
+                desired = false
+            } else if keyCode == kc {
+                desired = true
+            } else {
+                desired = wasHeld
+            }
+            if desired != wasHeld {
+                out.append(contentsOf: fallbackProcessModifier(hid, pressed: desired))
+            }
+        }
+        return out
+    }
+
+    private func fallbackReleaseAll() -> [(UInt8, Bool)] {
+        var out: [(UInt8, Bool)] = []
+        for hid in fallbackHeldNonMod.reversed() {
+            out.append((hid, false))
+        }
+        fallbackHeldNonMod.removeAll()
+        var releasedMods = Set<UInt8>()
+        for idx in (0..<8).reversed() {
+            if let emitted = fallbackHeldModEmitted[idx] {
+                fallbackHeldModEmitted[idx] = nil
+                if releasedMods.insert(emitted).inserted {
+                    out.append((emitted, false))
+                }
+            }
+        }
+        fallbackSwitcherEngaged = [false, false]
+        return out
+    }
+}
+
 /// macOS `MainFlutterWindow` hosting a native zero-copy `AVSampleBufferDisplayLayer`
 /// directly underneath the transparent `FlutterViewController` for true 60/90/120 FPS
 /// hardware H.264 decoding (`VideoToolbox` -> `IOSurface` -> WindowServer, zero `FlutterTexture`).
@@ -138,8 +440,17 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     private var remoteAudioEnabled: Bool = true
     private var micEnabled: Bool = false
     private var lastLeftMouseDownEvent: NSEvent?
-    private var nativePressedKeyHids = Set<UInt16>()
-    private var lastCapsLockFlag: Bool = false
+    private var kbdTranslator: ZBMacKeyboardTranslator = ZBMacKeyboardTranslator(
+        profile: 2, // CmdToAltSwap (Cmd+C->Ctrl+C, Cmd+Tab->Alt+Tab, Ctrl->Win)
+        direction: 1, // MacToWin by default until hostOs confirms same-platform
+        initialCapsOn: NSEvent.modifierFlags.contains(.capsLock)
+    )
+    private var modifierProfileCode: UInt8 = 2
+    private var remapDirectionCode: UInt8 = 1
+    private var kbdEventTap: CFMachPort?
+    private var kbdEventTapSource: CFRunLoopSource?
+    private var kbdTapActive: Bool = false
+    private var localKeyMonitor: Any?
 
     // Independent per-role window geometry persistence
     private var isViewerWindow: Bool = false
@@ -151,7 +462,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     // Exact macOS CGKeyCode -> USB HID Usage Page 0x07 table so ALL physical keys (A-Z, 0-9,
     // modifiers, Ctrl/Alt/Cmd combos, F1-F15, arrows, navigation, Numpad, punctuation) reach
     // the remote host with ZERO local macOS Chinese IME interception or Flutter Focus loss!
-    private static func macKeyCodeToHid(_ keyCode: UInt16) -> UInt16 {
+    fileprivate static func macKeyCodeToHid(_ keyCode: UInt16) -> UInt16 {
         switch keyCode {
         case 0x00: return 0x04 // A
         case 0x0B: return 0x05 // B
@@ -262,13 +573,253 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         }
     }
 
-    private func releaseNativePressedKeys() {
-        guard !nativePressedKeyHids.isEmpty else { return }
-        let held = nativePressedKeyHids
-        nativePressedKeyHids.removeAll()
-        for hid in held {
-            liveClient?.sendInput(kind: 4, a: Int32(hid), b: 0)
+    private static func directionCodeForRemoteOs(_ raw: String?) -> UInt8? {
+        guard let lower = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty else {
+            return nil
         }
+        if lower.contains("mac") || lower.contains("darwin") || lower.contains("osx") {
+            return 0 // SamePlatform
+        }
+        if lower.contains("win") || lower.contains("linux") || lower.contains("ubuntu") {
+            return 1 // MacToWin
+        }
+        return nil
+    }
+
+    private func applyKeyboardConfiguration(profile: UInt8? = nil, remoteOs: String? = nil) {
+        if let p = profile {
+            modifierProfileCode = p
+        }
+        if let dir = Self.directionCodeForRemoteOs(remoteOs) {
+            remapDirectionCode = dir
+        }
+        kbdTranslator.configure(profile: modifierProfileCode, direction: remapDirectionCode)
+    }
+
+    private func syncCapsLockToHost() {
+        guard isViewerWindow, !viewOnlyMode, let client = liveClient else { return }
+        let capsOn = NSEvent.modifierFlags.contains(.capsLock)
+        kbdTranslator.syncCapsLock(capsOn)
+        // kind=10 (INPUT_SYNC_LOCK_STATE): a = lock_bits (bit 0 = CapsLock), b = valid_mask (0x01)
+        client.sendInput(kind: 10, a: capsOn ? 1 : 0, b: 1)
+    }
+
+    private func dispatchTransitions(_ transitions: [(UInt8, Bool)], to client: ZBMacLiveClient) {
+        for (hid, pressed) in transitions {
+            client.sendInput(kind: 4, a: Int32(hid), b: pressed ? 1 : 0)
+        }
+    }
+
+    private func releaseNativePressedKeys() {
+        let transitions = kbdTranslator.releaseAllHeld()
+        guard !transitions.isEmpty, let client = liveClient else { return }
+        dispatchTransitions(transitions, to: client)
+    }
+
+    private static func stripMenuKeyEquivalents(_ menu: NSMenu?) {
+        guard let menu = menu else { return }
+        for item in menu.items {
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
+            if let sub = item.submenu {
+                stripMenuKeyEquivalents(sub)
+            }
+        }
+    }
+
+    private func shouldInterceptKeyboardNow() -> Bool {
+        return isViewerWindow
+            && !viewOnlyMode
+            && liveClient != nil
+            && NSApp.isActive
+            && self.isKeyWindow
+    }
+
+    private func handleKeyboardEventCore(
+        isFlagsChanged: Bool,
+        keyCode: UInt16,
+        pressed: Bool,
+        isRepeat: Bool,
+        modifierFlags: UInt64
+    ) -> Bool {
+        guard isViewerWindow, !viewOnlyMode, let client = liveClient else {
+            return false
+        }
+        // Always leave macOS Force Quit (Cmd+Option+Esc) untouched as a local safety escape hatch.
+        if !isFlagsChanged && keyCode == 0x35
+            && (modifierFlags & 0x0010_0000) != 0
+            && (modifierFlags & 0x0008_0000) != 0 {
+            return false
+        }
+        let transitions: [(UInt8, Bool)]
+        if isFlagsChanged {
+            transitions = kbdTranslator.processMacFlags(keyCode: keyCode, modifierFlags: modifierFlags)
+            if !transitions.isEmpty {
+                dispatchTransitions(transitions, to: client)
+            }
+            return true
+        }
+        guard Self.macKeyCodeToHid(keyCode) != 0 else {
+            return false
+        }
+        transitions = kbdTranslator.processMacKey(keyCode: keyCode, pressed: pressed, isRepeat: isRepeat)
+        if !transitions.isEmpty {
+            dispatchTransitions(transitions, to: client)
+        }
+        return true
+    }
+
+    private func installViewerKeyboardInterceptorsIfNeeded() {
+        guard isViewerWindow else { return }
+        Self.stripMenuKeyEquivalents(NSApp.mainMenu)
+
+        // 1. Optional CGEventTap (requires Accessibility permission): intercepts WindowServer-level
+        //    shortcuts like Cmd+Tab, Cmd+Space, Ctrl+Arrow (Spaces), and F3/F4/F11 ONLY while this
+        //    Viewer window is active & key. Falls back seamlessly to performKeyEquivalent + sendEvent.
+        if kbdEventTap == nil && AXIsProcessTrusted() {
+            let mask: CGEventMask =
+                (1 << CGEventType.keyDown.rawValue)
+                | (1 << CGEventType.keyUp.rawValue)
+                | (1 << CGEventType.flagsChanged.rawValue)
+            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+            if let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, event, refcon in
+                    guard let refcon = refcon else {
+                        return Unmanaged.passUnretained(event)
+                    }
+                    let win = Unmanaged<MainFlutterWindow>.fromOpaque(refcon).takeUnretainedValue()
+                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                        if let t = win.kbdEventTap {
+                            CGEvent.tapEnable(tap: t, enable: true)
+                        }
+                        return Unmanaged.passUnretained(event)
+                    }
+                    guard win.shouldInterceptKeyboardNow() else {
+                        return Unmanaged.passUnretained(event)
+                    }
+                    let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode) & 0xFFFF)
+                    let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                    let flags = event.flags.rawValue
+                    let consumed: Bool
+                    switch type {
+                    case .keyDown:
+                        consumed = win.handleKeyboardEventCore(
+                            isFlagsChanged: false,
+                            keyCode: keyCode,
+                            pressed: true,
+                            isRepeat: isRepeat,
+                            modifierFlags: flags
+                        )
+                    case .keyUp:
+                        consumed = win.handleKeyboardEventCore(
+                            isFlagsChanged: false,
+                            keyCode: keyCode,
+                            pressed: false,
+                            isRepeat: false,
+                            modifierFlags: flags
+                        )
+                    case .flagsChanged:
+                        consumed = win.handleKeyboardEventCore(
+                            isFlagsChanged: true,
+                            keyCode: keyCode,
+                            pressed: false,
+                            isRepeat: false,
+                            modifierFlags: flags
+                        )
+                    default:
+                        consumed = false
+                    }
+                    return consumed ? nil : Unmanaged.passUnretained(event)
+                },
+                userInfo: userInfo
+            ) {
+                let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+                CGEvent.tapEnable(tap: tap, enable: true)
+                kbdEventTap = tap
+                kbdEventTapSource = source
+                kbdTapActive = true
+            }
+        }
+
+        // 2. AppKit local monitor ensures menu key equivalents (Cmd+C/V/X/A/Z/W/Q/H/M, Ctrl+Cmd+F)
+        //    are intercepted even when Accessibility permission has not been granted.
+        if localKeyMonitor == nil {
+            localKeyMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.keyDown, .keyUp, .flagsChanged]
+            ) { [weak self] event in
+                guard let self = self,
+                      event.window === self,
+                      self.shouldInterceptKeyboardNow() else {
+                    return event
+                }
+                if self.handleAppKitKeyEvent(event) {
+                    return nil
+                }
+                return event
+            }
+        }
+    }
+
+    private func teardownViewerKeyboardInterceptors() {
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+        if let tap = kbdEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let source = kbdEventTapSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+            kbdEventTap = nil
+            kbdEventTapSource = nil
+            kbdTapActive = false
+        }
+    }
+
+    private func handleAppKitKeyEvent(_ event: NSEvent) -> Bool {
+        let flags = UInt64(event.modifierFlags.rawValue)
+        switch event.type {
+        case .keyDown:
+            return handleKeyboardEventCore(
+                isFlagsChanged: false,
+                keyCode: event.keyCode,
+                pressed: true,
+                isRepeat: event.isARepeat,
+                modifierFlags: flags
+            )
+        case .keyUp:
+            return handleKeyboardEventCore(
+                isFlagsChanged: false,
+                keyCode: event.keyCode,
+                pressed: false,
+                isRepeat: false,
+                modifierFlags: flags
+            )
+        case .flagsChanged:
+            return handleKeyboardEventCore(
+                isFlagsChanged: true,
+                keyCode: event.keyCode,
+                pressed: false,
+                isRepeat: false,
+                modifierFlags: flags
+            )
+        default:
+            return false
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if shouldInterceptKeyboardNow(), handleAppKitKeyEvent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -278,60 +829,12 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             lastLeftMouseDownEvent = nil
         }
 
-        // Capture ALL physical keyboard states natively in Viewer window so local macOS Chinese
-        // IME, AppKit menu shortcuts, and Flutter Focus traversal NEVER eat remote keystrokes!
-        if isViewerWindow, !viewOnlyMode, let client = liveClient {
-            switch event.type {
-            case .keyDown:
-                let hid = Self.macKeyCodeToHid(event.keyCode)
-                if hid != 0 {
-                    nativePressedKeyHids.insert(hid)
-                    client.sendInput(kind: 4, a: Int32(hid), b: 1)
+        // Fallback capture when local monitor is not active (e.g., before session start)
+        if isViewerWindow, !viewOnlyMode, liveClient != nil, localKeyMonitor == nil {
+            if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged {
+                if handleAppKitKeyEvent(event) {
                     return
                 }
-            case .keyUp:
-                let hid = Self.macKeyCodeToHid(event.keyCode)
-                if hid != 0 {
-                    nativePressedKeyHids.remove(hid)
-                    client.sendInput(kind: 4, a: Int32(hid), b: 0)
-                    return
-                }
-            case .flagsChanged:
-                let kc = event.keyCode
-                let raw = event.modifierFlags.rawValue
-                if kc == 0x39 {
-                    let nowCaps = event.modifierFlags.contains(.capsLock)
-                    if nowCaps != lastCapsLockFlag {
-                        lastCapsLockFlag = nowCaps
-                        client.sendInput(kind: 4, a: 0x39, b: 1)
-                        client.sendInput(kind: 4, a: 0x39, b: 0)
-                    }
-                    return
-                }
-                let hid = Self.macKeyCodeToHid(kc)
-                if hid != 0 {
-                    let isDown: Bool
-                    switch kc {
-                    case 0x3B: isDown = (raw & 0x0001) != 0 // LCtrl
-                    case 0x38: isDown = (raw & 0x0002) != 0 // LShift
-                    case 0x3C: isDown = (raw & 0x0004) != 0 // RShift
-                    case 0x37: isDown = (raw & 0x0008) != 0 // LCmd
-                    case 0x36: isDown = (raw & 0x0010) != 0 // RCmd
-                    case 0x3A: isDown = (raw & 0x0020) != 0 // LAlt
-                    case 0x3D: isDown = (raw & 0x0040) != 0 // RAlt
-                    case 0x3E: isDown = (raw & 0x2000) != 0 // RCtrl
-                    default: isDown = false
-                    }
-                    if isDown {
-                        nativePressedKeyHids.insert(hid)
-                    } else {
-                        nativePressedKeyHids.remove(hid)
-                    }
-                    client.sendInput(kind: 4, a: Int32(hid), b: isDown ? 1 : 0)
-                    return
-                }
-            default:
-                break
             }
         }
         super.sendEvent(event)
@@ -419,7 +922,16 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         self.titleVisibility = .hidden
         self.isMovableByWindowBackground = false
         if self.isViewerWindow {
-            if let name = ProcessInfo.processInfo.environment["ZB_VIEWER_NAME"], !name.isEmpty {
+            let env = ProcessInfo.processInfo.environment
+            if let envProfile = env["ZB_MODIFIER_PROFILE"].flatMap({ UInt8($0) }) {
+                self.modifierProfileCode = envProfile
+            }
+            self.applyKeyboardConfiguration(
+                profile: self.modifierProfileCode,
+                remoteOs: env["ZB_VIEWER_REMOTE_OS"]
+            )
+            Self.stripMenuKeyEquivalents(NSApp.mainMenu)
+            if let name = env["ZB_VIEWER_NAME"], !name.isEmpty {
                 self.title = "ZeroBound · \(name)"
             } else {
                 self.title = "ZeroBound"
@@ -599,9 +1111,11 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             // Strictly read-only preflight queries — NEVER pop up system modals automatically.
             let screenOk = CGPreflightScreenCaptureAccess()
             let axOk = AXIsProcessTrusted()
+            let micOk = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             result([
                 "screenRecording": screenOk,
                 "accessibility": axOk,
+                "microphone": micOk,
             ])
 
         case "requestScreenRecording":
@@ -619,6 +1133,23 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                 NSWorkspace.shared.open(url)
             }
             result(trusted)
+
+        case "requestMicrophone":
+            let status = AVCaptureDevice.authorizationStatus(for: .audio)
+            if status == .authorized {
+                result(true)
+            } else if status == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    DispatchQueue.main.async {
+                        result(granted)
+                    }
+                }
+            } else {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+                result(false)
+            }
 
         default:
             result(FlutterMethodNotImplemented)
@@ -679,9 +1210,16 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
             let fill = (args["fill"] as? Bool) ?? false
             let topInset = CGFloat((args["topInset"] as? Double) ?? 34.0)
             let wantAudio = (args["remoteAudioEnabled"] as? Bool) ?? true
+            let remoteOsArg = args["remoteOs"] as? String
+            let profileArg = (args["modifierProfile"] as? Int).map { UInt8(max(0, min(2, $0))) }
             self.remoteAudioEnabled = wantAudio
             self.micEnabled = false
-            self.nativePressedKeyHids.removeAll()
+            self.releaseNativePressedKeys()
+            self.applyKeyboardConfiguration(
+                profile: profileArg,
+                remoteOs: remoteOsArg ?? ProcessInfo.processInfo.environment["ZB_VIEWER_REMOTE_OS"]
+            )
+            self.installViewerKeyboardInterceptorsIfNeeded()
 
             videoHostView.setTopInset(topInset)
             videoHostView.setFillViewport(fill)
@@ -707,6 +1245,9 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                 },
                 onAudioStatus: { [weak self] info in
                     DispatchQueue.main.async {
+                        if let hostOs = info["hostOs"] as? String {
+                            self?.applyKeyboardConfiguration(remoteOs: hostOs)
+                        }
                         if let denied = info["micPermissionDenied"] as? Bool, denied {
                             self?.micEnabled = false
                         }
@@ -728,12 +1269,19 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                         if let fv = self.flutterVC?.view {
                             self.makeFirstResponder(fv)
                         }
+                        self.syncCapsLockToHost()
                         result(["ok": true, "width": w, "height": h, "rttMs": rttMs])
                     } else {
                         result(["ok": false, "error": errMsg ?? "连接失败"])
                     }
                 }
             }
+
+        case "setModifierProfile":
+            let profile = UInt8(max(0, min(2, (args["profile"] as? Int) ?? 2)))
+            let remoteOs = args["remoteOs"] as? String
+            self.applyKeyboardConfiguration(profile: profile, remoteOs: remoteOs)
+            result(nil)
 
         case "setAudioConfig":
             let wantAudio = (args["remoteAudioEnabled"] as? Bool) ?? self.remoteAudioEnabled
@@ -827,6 +1375,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         case "stop":
             scheduleSaveWindowState(immediate: true)
             releaseNativePressedKeys()
+            teardownViewerKeyboardInterceptors()
             liveClient?.stop()
             liveClient = nil
             videoHostView.flushAndHide()
@@ -906,6 +1455,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         if let fv = self.flutterVC?.view {
             self.makeFirstResponder(fv)
         }
+        if isViewerWindow {
+            installViewerKeyboardInterceptorsIfNeeded()
+            syncCapsLockToHost()
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -925,8 +1478,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         scheduleSaveWindowState(immediate: true)
         releaseNativePressedKeys()
+        teardownViewerKeyboardInterceptors()
         liveClient?.stop()
         liveClient = nil
+    }
+
+    deinit {
+        teardownViewerKeyboardInterceptors()
     }
 }
 
@@ -943,6 +1501,16 @@ private final class ZBVideoHostView: NSView {
         layer?.backgroundColor = NSColor.black.cgColor
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        ) == noErr, let timebase = tb {
+            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(timebase, rate: 1.0)
+            displayLayer.controlTimebase = timebase
+        }
         fallbackLayer.contentsGravity = .resizeAspect
         fallbackLayer.backgroundColor = NSColor.clear.cgColor
         layer?.addSublayer(displayLayer)
@@ -1179,6 +1747,7 @@ private final class ZBMacClientMicCapturer {
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
+    private var configObserver: NSObjectProtocol?
     private var accum = Data()
     private var silentStreak = 31
     private let onChunk: (Data) -> Void
@@ -1195,14 +1764,23 @@ private final class ZBMacClientMicCapturer {
             lock.unlock()
             return engine != nil
         }
+        let ok = startEngineLocked()
+        lock.unlock()
+        return ok
+    }
+
+    private func startEngineLocked() -> Bool {
         let eng = AVAudioEngine()
         let input = eng.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
               let dstFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true),
               let conv = AVAudioConverter(from: hwFormat, to: dstFmt) else {
-            lock.unlock()
             return false
+        }
+        // Map channel 0 safely on multi-channel USB interfaces (e.g., 4ch/8ch audio interfaces).
+        if hwFormat.channelCount > 2 {
+            conv.channelMap = [0]
         }
         self.targetFormat = dstFmt
         self.converter = conv
@@ -1213,14 +1791,55 @@ private final class ZBMacClientMicCapturer {
         do {
             try eng.start()
             self.engine = eng
-            lock.unlock()
+            if let obs = self.configObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            self.configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: eng,
+                queue: nil
+            ) { [weak self] _ in
+                self?.recoverAfterRouteChange()
+            }
             return true
         } catch {
             input.removeTap(onBus: 0)
             self.converter = nil
             self.targetFormat = nil
-            lock.unlock()
             return false
+        }
+    }
+
+    private func recoverAfterRouteChange() {
+        // Recover seamlessly when user switches Bluetooth HFP / AirPods / USB mic mid-session.
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        let oldEng = engine
+        let oldObs = configObserver
+        engine = nil
+        configObserver = nil
+        converter = nil
+        targetFormat = nil
+        accum.removeAll(keepingCapacity: true)
+        lock.unlock()
+
+        if let obs = oldObs {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let e = oldEng {
+            e.inputNode.removeTap(onBus: 0)
+            e.stop()
+        }
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            if !self.stopped && self.engine == nil {
+                _ = self.startEngineLocked()
+            }
+            self.lock.unlock()
         }
     }
 
@@ -1293,11 +1912,16 @@ private final class ZBMacClientMicCapturer {
         lock.lock()
         stopped = true
         let eng = engine
+        let obs = configObserver
         engine = nil
+        configObserver = nil
         converter = nil
         targetFormat = nil
         accum.removeAll(keepingCapacity: false)
         lock.unlock()
+        if let o = obs {
+            NotificationCenter.default.removeObserver(o)
+        }
         if let e = eng {
             e.inputNode.removeTap(onBus: 0)
             e.stop()
@@ -1323,6 +1947,7 @@ private final class ZBMacLiveClient {
     private let fileSendQueue = DispatchQueue(label: "com.zerobound.liveclient.filesend", qos: .utility)
     private let clipQueue = DispatchQueue(label: "com.zerobound.liveclient.clip", qos: .utility)
     private let stateLock = NSLock()
+    private let clipLock = NSLock()
     private var fd: Int32 = -1
     private var stopped = false
     private var viewOnlyMode = false
@@ -1356,8 +1981,10 @@ private final class ZBMacLiveClient {
     private var activeDownload: IncomingDownloadState? = nil
 
     private var formatDesc: CMVideoFormatDescription?
-    private var lastSps: Data?
-    private var lastPps: Data?
+    private var lastSps: [UInt8]?
+    private var lastPps: [UInt8]?
+    private var avccScratch: [UInt8] = []
+    private var lastIdrRecoveryTime: CFAbsoluteTime = 0
     private var rttMs: Double = 1.0
     private var remoteW: Int = 1920
     private var remoteH: Int = 1080
@@ -1604,12 +2231,20 @@ private final class ZBMacLiveClient {
         guard data.count >= 8 else { return }
         let flagsCodec = data[0]
         if flagsCodec == 0x80 {
-            stateLock.lock()
-            hostAudioCapable = true
-            stateLock.unlock()
             let jsonData = data.subdata(in: 8..<data.count)
             if let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                let route = (obj["micRoute"] as? String) ?? ""
+                let audioSupported = (obj["audioSupported"] as? Bool) ?? true
+                if !(route == "none" && !audioSupported) {
+                    stateLock.lock()
+                    hostAudioCapable = true
+                    stateLock.unlock()
+                }
                 onAudioStatus(obj)
+            } else {
+                stateLock.lock()
+                hostAudioCapable = true
+                stateLock.unlock()
             }
             return
         }
@@ -1646,12 +2281,14 @@ private final class ZBMacLiveClient {
 
     private func startClipboardMonitor() {
         let initialCount: Int = DispatchQueue.main.sync { NSPasteboard.general.changeCount }
+        clipLock.lock()
+        clipLastChangeCount = initialCount
+        clipLock.unlock()
         stateLock.lock()
         if stopped {
             stateLock.unlock()
             return
         }
-        clipLastChangeCount = initialCount
         let timer = DispatchSource.makeTimerSource(queue: clipQueue)
         timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in
@@ -1672,20 +2309,17 @@ private final class ZBMacLiveClient {
         let maxBytes = 32 * 1024 * 1024
         // Read raw pasteboard data on main thread ONLY; perform TIFF->PNG encoding on clipQueue.
         let rawSnap: (changed: Bool, rawKind: UInt8, rawData: Data?, text: String?) = DispatchQueue.main.sync {
+            if self.isStopped() { return (false, 0, nil, nil) }
             let pb = NSPasteboard.general
             let cnt = pb.changeCount
-            self.stateLock.lock()
-            if self.stopped {
-                self.stateLock.unlock()
-                return (false, 0, nil, nil)
-            }
+            self.clipLock.lock()
             let prev = self.clipLastChangeCount
             if cnt == prev {
-                self.stateLock.unlock()
+                self.clipLock.unlock()
                 return (false, 0, nil, nil)
             }
             self.clipLastChangeCount = cnt
-            self.stateLock.unlock()
+            self.clipLock.unlock()
             if isViewOnly {
                 return (false, 0, nil, nil)
             }
@@ -1727,15 +2361,15 @@ private final class ZBMacLiveClient {
         guard finalKind != 0, let payload = finalPayload, !payload.isEmpty else { return }
 
         let h = Self.clipHash(kind: finalKind, data: payload)
-        stateLock.lock()
+        clipLock.lock()
         if h == clipLastSyncedHash {
-            stateLock.unlock()
+            clipLock.unlock()
             return
         }
         clipLastSyncedHash = h
         clipOutSeq &+= 1
         let seq = clipOutSeq
-        stateLock.unlock()
+        clipLock.unlock()
 
         sendClipboardFrame(kind: finalKind, seq: seq, payload: payload)
     }
@@ -1772,16 +2406,16 @@ private final class ZBMacLiveClient {
         let payload = data.subdata(in: 5..<data.count)
         guard !payload.isEmpty, payload.count <= 32 * 1024 * 1024 else { return }
         let h = Self.clipHash(kind: kind, data: payload)
-        stateLock.lock()
+        clipLock.lock()
         if (remoteSeq != 0 && remoteSeq == clipLastRemoteSeq) || h == clipLastSyncedHash {
-            stateLock.unlock()
+            clipLock.unlock()
             return
         }
         if remoteSeq != 0 {
             clipLastRemoteSeq = remoteSeq
         }
         clipLastSyncedHash = h
-        stateLock.unlock()
+        clipLock.unlock()
 
         // Pre-decode UTF-8 / TIFF off the AppKit main thread inside autoreleasepool so UI stays responsive.
         var decodedText: String? = nil
@@ -1809,9 +2443,9 @@ private final class ZBMacLiveClient {
             return pb.changeCount
         }
         if newCount >= 0 {
-            stateLock.lock()
+            clipLock.lock()
             clipLastChangeCount = newCount
-            stateLock.unlock()
+            clipLock.unlock()
         }
     }
 
@@ -2538,6 +3172,8 @@ private final class ZBMacLiveClient {
     private func readLoop(sock: Int32) {
         var hdr = [UInt8](repeating: 0, count: 13)
         var payloadBuf = [UInt8]()
+        payloadBuf.reserveCapacity(512 * 1024)
+        avccScratch.reserveCapacity(512 * 1024)
         while !isStopped() && readExact(sock: sock, &hdr, count: 13) {
             let ftype = hdr[0]
             let frameLen = Int(UInt32(littleEndian: hdr.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self) }))
@@ -2546,7 +3182,9 @@ private final class ZBMacLiveClient {
             if ftype == 0x06 {
                 var clipBuf = [UInt8](repeating: 0, count: frameLen)
                 guard readExact(sock: sock, &clipBuf, count: frameLen) else { break }
-                handleIncomingClipboardFrame(Data(clipBuf))
+                autoreleasepool {
+                    handleIncomingClipboardFrame(Data(clipBuf))
+                }
                 continue
             }
             if payloadBuf.count < frameLen {
@@ -2554,77 +3192,83 @@ private final class ZBMacLiveClient {
             }
             guard readExact(sock: sock, &payloadBuf, count: frameLen) else { break }
 
-            if ftype == 0x07 {
-                handleIncomingAudioDownFrame(Data(bytes: payloadBuf, count: frameLen))
-                continue
-            }
-
-            if ftype == 0x04 {
-                let rawPayload = Data(bytes: payloadBuf, count: frameLen)
-                if frameLen > 0 && payloadBuf[0] == 0x7B {
-                    // Host upload completion ACK JSON (never count toward FPS!)
-                    if let obj = try? JSONSerialization.jsonObject(with: rawPayload) as? [String: Any] {
-                        let tid = UInt32((obj["transferId"] as? NSNumber)?.uint32Value ?? 0)
-                        let ok = (obj["ok"] as? Bool) ?? false
-                        let savedPath = (obj["savedPath"] as? String) ?? ""
-                        let errMsg = (obj["error"] as? String) ?? ""
-                        stateLock.lock()
-                        let meta = transferMetaById.removeValue(forKey: tid)
-                        stateLock.unlock()
-                        onFileTransfer([
-                            "transferId": Int(tid),
-                            "name": meta?.name ?? "文件",
-                            "totalBytes": meta?.totalBytes ?? 0,
-                            "sentBytes": ok ? (meta?.totalBytes ?? 0) : 0,
-                            "isUpload": true,
-                            "completed": true,
-                            "ok": ok,
-                            "savedPath": savedPath,
-                            "error": errMsg,
-                        ])
-                    }
-                } else {
-                    // Reverse Host -> Client file download frame (never count toward FPS!)
-                    handleIncomingDownloadFrame(rawPayload)
+            autoreleasepool {
+                if ftype == 0x07 {
+                    handleIncomingAudioDownFrame(Data(bytes: payloadBuf, count: frameLen))
+                    return
                 }
-                continue
-            }
 
-            if ftype == 0x02 {
-                // Hardware H.264 Annex-B -> AVSampleBufferDisplayLayer zero-copy decode
-                let data = Data(bytes: payloadBuf, count: frameLen)
-                enqueueAnnexBH264(data)
-            } else if ftype == 0x01 {
-                // JPEG fallback -> fallbackLayer
-                let data = Data(bytes: payloadBuf, count: frameLen) as CFData
-                if let src = CGImageSourceCreateWithData(data, nil),
-                   let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                    DispatchQueue.main.async {
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        self.fallbackLayer.contents = img
-                        CATransaction.commit()
+                if ftype == 0x04 {
+                    let rawPayload = Data(bytes: payloadBuf, count: frameLen)
+                    if frameLen > 0 && payloadBuf[0] == 0x7B {
+                        // Host upload completion ACK JSON (never count toward FPS!)
+                        if let obj = try? JSONSerialization.jsonObject(with: rawPayload) as? [String: Any] {
+                            let tid = UInt32((obj["transferId"] as? NSNumber)?.uint32Value ?? 0)
+                            let ok = (obj["ok"] as? Bool) ?? false
+                            let savedPath = (obj["savedPath"] as? String) ?? ""
+                            let errMsg = (obj["error"] as? String) ?? ""
+                            stateLock.lock()
+                            let meta = transferMetaById.removeValue(forKey: tid)
+                            stateLock.unlock()
+                            onFileTransfer([
+                                "transferId": Int(tid),
+                                "name": meta?.name ?? "文件",
+                                "totalBytes": meta?.totalBytes ?? 0,
+                                "sentBytes": ok ? (meta?.totalBytes ?? 0) : 0,
+                                "isUpload": true,
+                                "completed": true,
+                                "ok": ok,
+                                "savedPath": savedPath,
+                                "error": errMsg,
+                            ])
+                        }
+                    } else {
+                        // Reverse Host -> Client file download frame (never count toward FPS!)
+                        handleIncomingDownloadFrame(rawPayload)
+                    }
+                    return
+                }
+
+                if ftype == 0x02 {
+                    // Hardware H.264 Annex-B -> AVSampleBufferDisplayLayer zero-copy decode
+                    // Scans directly over payloadBuf into reusable avccScratch (eliminates 4x copies/frame).
+                    payloadBuf.withUnsafeBufferPointer { bufPtr in
+                        if let base = bufPtr.baseAddress {
+                            enqueueAnnexBH264(base, count: frameLen)
+                        }
+                    }
+                } else if ftype == 0x01 {
+                    // JPEG fallback -> fallbackLayer
+                    let data = Data(bytes: payloadBuf, count: frameLen) as CFData
+                    if let src = CGImageSourceCreateWithData(data, nil),
+                       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                        DispatchQueue.main.async {
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            self.fallbackLayer.contents = img
+                            CATransaction.commit()
+                        }
                     }
                 }
-            }
 
-            framesInWindow += 1
-            bytesInWindow += (13 + frameLen)
-            let now = CFAbsoluteTimeGetCurrent()
-            let dt = now - windowStart
-            if dt >= 0.5 {
-                let fps = Double(framesInWindow) / dt
-                let kbps = Int((Double(bytesInWindow) * 8.0) / (dt * 1000.0))
-                onMetrics([
-                    "fps": fps,
-                    "bitrateKbps": kbps,
-                    "rttMs": rttMs,
-                    "remoteW": remoteW,
-                    "remoteH": remoteH,
-                ])
-                framesInWindow = 0
-                bytesInWindow = 0
-                windowStart = now
+                framesInWindow += 1
+                bytesInWindow += (13 + frameLen)
+                let now = CFAbsoluteTimeGetCurrent()
+                let dt = now - windowStart
+                if dt >= 0.5 {
+                    let fps = Double(framesInWindow) / dt
+                    let kbps = Int((Double(bytesInWindow) * 8.0) / (dt * 1000.0))
+                    onMetrics([
+                        "fps": fps,
+                        "bitrateKbps": kbps,
+                        "rttMs": rttMs,
+                        "remoteW": remoteW,
+                        "remoteH": remoteH,
+                    ])
+                    framesInWindow = 0
+                    bytesInWindow = 0
+                    windowStart = now
+                }
             }
         }
         if !isStopped() {
@@ -2639,29 +3283,72 @@ private final class ZBMacLiveClient {
         return v
     }
 
-    private func enqueueAnnexBH264(_ data: Data) {
-        let nalus = splitAnnexBNalus(data)
+    private func enqueueAnnexBH264(_ base: UnsafePointer<UInt8>, count: Int) {
         var spsChanged = false
-        var videoNalus: [Data] = []
+        var hasVideoNal = false
+        var isIdrFrame = false
+        avccScratch.removeAll(keepingCapacity: true)
 
-        for nal in nalus {
-            guard !nal.isEmpty else { continue }
-            let nalType = nal[0] & 0x1F
+        var i = 0
+        var nalStart = -1
+        func processNal(_ start: Int, _ end: Int) {
+            let nalLen = end - start
+            guard nalLen > 0 else { return }
+            let nalType = base[start] & 0x1F
             if nalType == 7 {
-                if lastSps != nal { lastSps = nal; spsChanged = true }
+                let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: nalLen)
+                if lastSps == nil || lastSps!.count != nalLen || !lastSps!.elementsEqual(slice) {
+                    lastSps = Array(slice)
+                    spsChanged = true
+                }
             } else if nalType == 8 {
-                if lastPps != nal { lastPps = nal; spsChanged = true }
+                let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: nalLen)
+                if lastPps == nil || lastPps!.count != nalLen || !lastPps!.elementsEqual(slice) {
+                    lastPps = Array(slice)
+                    spsChanged = true
+                }
             } else if nalType == 5 || nalType == 1 {
-                videoNalus.append(nal)
+                if nalType == 5 { isIdrFrame = true }
+                hasVideoNal = true
+                let n = UInt32(nalLen)
+                avccScratch.append(UInt8((n >> 24) & 0xFF))
+                avccScratch.append(UInt8((n >> 16) & 0xFF))
+                avccScratch.append(UInt8((n >> 8) & 0xFF))
+                avccScratch.append(UInt8(n & 0xFF))
+                let oldLen = avccScratch.count
+                avccScratch.reserveCapacity(oldLen + nalLen)
+                avccScratch.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: start), count: nalLen))
             }
+        }
+
+        while i + 2 < count {
+            var scLen = 0
+            if base[i] == 0 && base[i + 1] == 0 {
+                if i + 3 < count && base[i + 2] == 0 && base[i + 3] == 1 {
+                    scLen = 4
+                } else if base[i + 2] == 1 {
+                    scLen = 3
+                }
+            }
+            if scLen > 0 {
+                if nalStart >= 0 && i > nalStart {
+                    processNal(nalStart, i)
+                }
+                i += scLen
+                nalStart = i
+            } else {
+                i += 1
+            }
+        }
+        if nalStart >= 0 && count > nalStart {
+            processNal(nalStart, count)
         }
 
         if spsChanged, let sps = lastSps, let pps = lastPps {
             var newDesc: CMVideoFormatDescription?
-            let st: OSStatus = sps.withUnsafeBytes { spsRaw in
-                pps.withUnsafeBytes { ppsRaw in
-                    guard let spsBase = spsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                          let ppsBase = ppsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+            let st: OSStatus = sps.withUnsafeBufferPointer { spsBuf in
+                pps.withUnsafeBufferPointer { ppsBuf in
+                    guard let spsBase = spsBuf.baseAddress, let ppsBase = ppsBuf.baseAddress else {
                         return -1
                     }
                     let ptrs: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
@@ -2686,42 +3373,47 @@ private final class ZBMacLiveClient {
             }
         }
 
-        guard let desc = formatDesc, !videoNalus.isEmpty else { return }
+        guard let desc = formatDesc, hasVideoNal, !avccScratch.isEmpty else { return }
 
-        // Pack video NALUs with 4-byte big-endian AVCC length prefix
-        var totalBytes = 0
-        for n in videoNalus { totalBytes += 4 + n.count }
-        var avcc = Data(capacity: totalBytes)
-        for n in videoNalus {
-            var lenBe = UInt32(n.count).bigEndian
-            withUnsafeBytes(of: &lenBe) { avcc.append(contentsOf: $0) }
-            avcc.append(n)
+        // Recover cleanly on decoder failure OR queue saturation without piling up multi-frame latency.
+        if self.displayLayer.status == .failed || (!self.displayLayer.isReadyForMoreMediaData && isIdrFrame) {
+            self.displayLayer.flush()
+            if !isIdrFrame {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastIdrRecoveryTime >= 1.0 {
+                    lastIdrRecoveryTime = now
+                    self.sendInput(kind: 7, a: 0, b: 0)
+                }
+                return
+            }
         }
 
+        let avccLen = avccScratch.count
         var blockBuf: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: avcc.count,
+            blockLength: avccLen,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: avcc.count,
+            dataLength: avccLen,
             flags: 0,
             blockBufferOut: &blockBuf
         ) == noErr, let blk = blockBuf else { return }
 
-        let copyOk: OSStatus = avcc.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blk, offsetIntoDestination: 0, dataLength: avcc.count)
+        let copyOk: OSStatus = avccScratch.withUnsafeBytes { raw in
+            guard let srcBase = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: srcBase, blockBuffer: blk, offsetIntoDestination: 0, dataLength: avccLen)
         }
         guard copyOk == noErr else { return }
 
         var sampleBuf: CMSampleBuffer?
-        var sampleSize = avcc.count
+        var sampleSize = avccLen
+        let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: hostNow,
             decodeTimeStamp: .invalid
         )
         guard CMSampleBufferCreateReady(
@@ -2743,46 +3435,18 @@ private final class ZBMacLiveClient {
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
+            if !isIdrFrame {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
         }
 
         // Enqueue directly on ioQueue (AVSampleBufferDisplayLayer is thread-safe),
         // eliminating 2-8ms AppKit main-thread RunLoop scheduling jitter per frame!
-        if self.displayLayer.status == .failed {
-            self.displayLayer.flush()
-            self.sendInput(kind: 7, a: 0, b: 0) // Request immediate IDR recovery
-        }
         self.displayLayer.enqueue(sample)
-    }
-
-    private func splitAnnexBNalus(_ data: Data) -> [Data] {
-        var result: [Data] = []
-        let count = data.count
-        data.withUnsafeBytes { raw in
-            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            var i = 0
-            var nalStart = -1
-            while i + 2 < count {
-                var scLen = 0
-                if i + 3 < count && p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 0 && p[i + 3] == 1 {
-                    scLen = 4
-                } else if p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1 {
-                    scLen = 3
-                }
-                if scLen > 0 {
-                    if nalStart >= 0 && i > nalStart {
-                        result.append(Data(bytes: p.advanced(by: nalStart), count: i - nalStart))
-                    }
-                    i += scLen
-                    nalStart = i
-                } else {
-                    i += 1
-                }
-            }
-            if nalStart >= 0 && count > nalStart {
-                result.append(Data(bytes: p.advanced(by: nalStart), count: count - nalStart))
-            }
-        }
-        return result
     }
 
     private func connectTcp(host: String, port: UInt16, timeoutSec: Int) -> Int32 {

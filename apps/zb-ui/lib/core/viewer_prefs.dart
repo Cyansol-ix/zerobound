@@ -146,6 +146,7 @@ class ViewerPrefs {
     this.preventSleep = true,
     this.closeToTray = true,
     this.remoteAudioEnabled = true,
+    this.modifierProfile = 2,
   });
 
   final bool followHostResolution;
@@ -161,6 +162,7 @@ class ViewerPrefs {
   final bool preventSleep;
   final bool closeToTray;
   final bool remoteAudioEnabled;
+  final int modifierProfile;
 
   ViewerPrefs copyWith({
     bool? followHostResolution,
@@ -176,6 +178,7 @@ class ViewerPrefs {
     bool? preventSleep,
     bool? closeToTray,
     bool? remoteAudioEnabled,
+    int? modifierProfile,
   }) {
     return ViewerPrefs(
       followHostResolution: followHostResolution ?? this.followHostResolution,
@@ -191,6 +194,7 @@ class ViewerPrefs {
       preventSleep: preventSleep ?? this.preventSleep,
       closeToTray: closeToTray ?? this.closeToTray,
       remoteAudioEnabled: remoteAudioEnabled ?? this.remoteAudioEnabled,
+      modifierProfile: modifierProfile ?? this.modifierProfile,
     );
   }
 
@@ -208,6 +212,7 @@ class ViewerPrefs {
         'preventSleep': preventSleep,
         'closeToTray': closeToTray,
         'remoteAudioEnabled': remoteAudioEnabled,
+        'modifierProfile': modifierProfile,
       };
 
   static ViewerPrefs fromJson(Map<String, Object?> json) {
@@ -215,6 +220,7 @@ class ViewerPrefs {
     final h = ((json['height'] as num?)?.toInt() ?? 1080).clamp(480, 2160);
     final fps = ((json['fps'] as num?)?.toInt() ?? 120).clamp(15, 144);
     final q = ((json['quality'] as num?)?.toInt() ?? 85).clamp(35, 95);
+    final modProf = ((json['modifierProfile'] as num?)?.toInt() ?? 2).clamp(0, 2);
     return ViewerPrefs(
       followHostResolution: (json['followHostResolution'] as bool?) ?? true,
       width: w,
@@ -229,6 +235,7 @@ class ViewerPrefs {
       preventSleep: (json['preventSleep'] as bool?) ?? true,
       closeToTray: (json['closeToTray'] as bool?) ?? true,
       remoteAudioEnabled: (json['remoteAudioEnabled'] as bool?) ?? true,
+      modifierProfile: modProf,
     );
   }
 

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::contract::{ClientRuntimeBridge, FfiError, ZbInputEvent, ZbSessionMetrics};
 use crate::imp::session::ZbClientRuntime;
+use zb_input::{KeyboardInputTranslator, ModifierMappingProfile, RemapDirection};
 
 /// C ABI return status codes.
 pub const ZB_FFI_OK: i32 = 0;
@@ -365,6 +366,74 @@ pub unsafe extern "C" fn zb_ffi_disconnect_host(
     }
 }
 
+/// Enables or disables Client -> Host `0x02` microphone uplink transmission on `session_id`.
+///
+/// # Safety
+/// `runtime_ptr` must point to a live `ZbFfiRuntimeHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn zb_ffi_set_mic_enabled(
+    runtime_ptr: *mut ZbFfiRuntimeHandle,
+    session_id: u64,
+    enabled: u8,
+) -> i32 {
+    if runtime_ptr.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `runtime_ptr` was checked non-null and points to a live handle.
+        let handle = unsafe { &*runtime_ptr };
+        handle
+            .runtime()
+            .set_mic_enabled(session_id, enabled != 0)
+    }));
+    match result {
+        Ok(Ok(())) => ZB_FFI_OK,
+        Ok(Err(err)) => map_ffi_error(&err),
+        Err(_) => ZB_FFI_ERR_PANIC,
+    }
+}
+
+/// Pushes 48 kHz mono (`channels = 1`) or stereo (`channels = 2`) `f32` microphone PCM samples
+/// into the session's lock-free SPSC `0x02` uplink ring buffer. Returns number of frames enqueued
+/// (`>= 0`) or a negative `ZB_FFI_ERR_*` code.
+///
+/// # Safety
+/// `runtime_ptr` must point to a live `ZbFfiRuntimeHandle`, and `samples` must point to at least
+/// `sample_count` readable `f32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn zb_ffi_push_mic_pcm(
+    runtime_ptr: *mut ZbFfiRuntimeHandle,
+    session_id: u64,
+    channels: u8,
+    samples: *const f32,
+    sample_count: u32,
+) -> i32 {
+    if runtime_ptr.is_null() || (sample_count > 0 && samples.is_null()) {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    if channels != 1 && channels != 2 {
+        return ZB_FFI_ERR_INVALID_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `runtime_ptr` is non-null and guaranteed live for this call.
+        let handle = unsafe { &*runtime_ptr };
+        let slice = if sample_count == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `samples` points to `sample_count` readable `f32`s.
+            unsafe { core::slice::from_raw_parts(samples, sample_count as usize) }
+        };
+        match handle
+            .runtime()
+            .push_mic_pcm_f32(session_id, channels, slice)
+        {
+            Ok(frames) => frames as i32,
+            Err(err) => map_ffi_error(&err),
+        }
+    }));
+    result.unwrap_or(ZB_FFI_ERR_PANIC)
+}
+
 fn string_to_c_ptr(s: String) -> *mut c_char {
     match CString::new(s) {
         Ok(cs) => cs.into_raw(),
@@ -462,4 +531,238 @@ pub unsafe extern "C" fn zb_p2p_free_string(ptr: *mut c_char) {
         // SAFETY: Caller contract guarantees `ptr` came from `CString::into_raw` in this module.
         let _ = unsafe { CString::from_raw(ptr) };
     }));
+}
+
+// ============================================================================
+// Cross-platform Keyboard Translator C ABI (backed by `zb_input`)
+// ============================================================================
+
+/// Flat `#[repr(C)]` single key transition returned by `zb_kbd_translator_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ZbCKeyTransition {
+    pub hid: u8,
+    pub pressed: u8,
+}
+
+/// Opaque C ABI handle wrapping a thread-safe `KeyboardInputTranslator`.
+pub struct ZbKbdTranslatorHandle {
+    inner: std::sync::Mutex<KeyboardInputTranslator>,
+}
+
+#[inline]
+const fn decode_modifier_profile(code: u8) -> ModifierMappingProfile {
+    match code {
+        0 => ModifierMappingProfile::ProductivitySwap,
+        1 => ModifierMappingProfile::RawGamePassthrough,
+        2 => ModifierMappingProfile::CmdToAltSwap,
+        _ => ModifierMappingProfile::CmdToAltSwap,
+    }
+}
+
+#[inline]
+const fn decode_remap_direction(code: u8) -> RemapDirection {
+    match code {
+        1 => RemapDirection::MacToWin,
+        2 => RemapDirection::WinToMac,
+        _ => RemapDirection::SamePlatform,
+    }
+}
+
+unsafe fn write_transitions(
+    transitions: &[zb_input::KeyTransition],
+    out_buf: *mut ZbCKeyTransition,
+    cap: u32,
+) -> i32 {
+    if transitions.is_empty() {
+        return 0;
+    }
+    if out_buf.is_null() || cap == 0 {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let count = transitions.len().min(cap as usize);
+    for (i, &t) in transitions.iter().take(count).enumerate() {
+        // SAFETY: Caller guarantees `out_buf` points to at least `cap` writable `ZbCKeyTransition`s.
+        unsafe {
+            core::ptr::write(
+                out_buf.add(i),
+                ZbCKeyTransition {
+                    hid: t.hid.0,
+                    pressed: u8::from(t.pressed),
+                },
+            );
+        }
+    }
+    count as i32
+}
+
+/// Creates a new `ZbKbdTranslatorHandle`.
+/// - `profile`: `0 = ProductivitySwap`, `1 = RawGamePassthrough`, `2 = CmdToAltSwap`
+/// - `direction`: `0 = SamePlatform`, `1 = MacToWin`, `2 = WinToMac`
+#[no_mangle]
+pub extern "C" fn zb_kbd_translator_create(
+    profile: u8,
+    direction: u8,
+    initial_caps_on: u8,
+) -> *mut ZbKbdTranslatorHandle {
+    match catch_unwind(|| {
+        Box::into_raw(Box::new(ZbKbdTranslatorHandle {
+            inner: std::sync::Mutex::new(KeyboardInputTranslator::new(
+                decode_modifier_profile(profile),
+                decode_remap_direction(direction),
+                initial_caps_on != 0,
+            )),
+        }))
+    }) {
+        Ok(ptr) => ptr,
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Destroys a `ZbKbdTranslatorHandle`. Safely ignores null pointers.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer previously returned by `zb_kbd_translator_create`.
+#[no_mangle]
+pub unsafe extern "C" fn zb_kbd_translator_destroy(handle: *mut ZbKbdTranslatorHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `handle` is uniquely owned and allocated by `Box::into_raw`.
+        let _ = unsafe { Box::from_raw(handle) };
+    }));
+}
+
+/// Updates the active modifier mapping profile and OS direction on the translator.
+///
+/// # Safety
+/// `handle` must point to a live `ZbKbdTranslatorHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn zb_kbd_translator_configure(
+    handle: *mut ZbKbdTranslatorHandle,
+    profile: u8,
+    direction: u8,
+) -> i32 {
+    if handle.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` is non-null and guaranteed live for the duration of the call.
+        let h = unsafe { &*handle };
+        let Ok(mut tr) = h.inner.lock() else {
+            return ZB_FFI_ERR_PANIC;
+        };
+        tr.set_profile(decode_modifier_profile(profile));
+        tr.set_direction(decode_remap_direction(direction));
+        ZB_FFI_OK
+    }));
+    res.unwrap_or(ZB_FFI_ERR_PANIC)
+}
+
+/// Translates a macOS `keyDown` / `keyUp` event into normalized HID transitions.
+///
+/// # Safety
+/// `handle` must point to a live `ZbKbdTranslatorHandle`, and `out_buf` must be writable for `cap` items.
+#[no_mangle]
+pub unsafe extern "C" fn zb_kbd_translator_process_mac_key(
+    handle: *mut ZbKbdTranslatorHandle,
+    mac_keycode: u16,
+    pressed: u8,
+    is_repeat: u8,
+    out_buf: *mut ZbCKeyTransition,
+    cap: u32,
+) -> i32 {
+    if handle.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` is non-null and guaranteed live for the duration of the call.
+        let h = unsafe { &*handle };
+        let Ok(mut tr) = h.inner.lock() else {
+            return ZB_FFI_ERR_PANIC;
+        };
+        let batch = tr.process_mac_key(mac_keycode, pressed != 0, is_repeat != 0);
+        // SAFETY: Caller guarantees `out_buf` has capacity `cap` when non-null.
+        unsafe { write_transitions(batch.as_slice(), out_buf, cap) }
+    }));
+    res.unwrap_or(ZB_FFI_ERR_PANIC)
+}
+
+/// Translates a macOS `flagsChanged` event into normalized HID transitions.
+///
+/// # Safety
+/// `handle` must point to a live `ZbKbdTranslatorHandle`, and `out_buf` must be writable for `cap` items.
+#[no_mangle]
+pub unsafe extern "C" fn zb_kbd_translator_process_mac_flags(
+    handle: *mut ZbKbdTranslatorHandle,
+    mac_keycode: u16,
+    modifier_flags: u64,
+    out_buf: *mut ZbCKeyTransition,
+    cap: u32,
+) -> i32 {
+    if handle.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` is non-null and guaranteed live for the duration of the call.
+        let h = unsafe { &*handle };
+        let Ok(mut tr) = h.inner.lock() else {
+            return ZB_FFI_ERR_PANIC;
+        };
+        let batch = tr.process_mac_flags_changed(mac_keycode, modifier_flags);
+        // SAFETY: Caller guarantees `out_buf` has capacity `cap` when non-null.
+        unsafe { write_transitions(batch.as_slice(), out_buf, cap) }
+    }));
+    res.unwrap_or(ZB_FFI_ERR_PANIC)
+}
+
+/// Synchronizes internal CapsLock latch without emitting a pulse.
+///
+/// # Safety
+/// `handle` must point to a live `ZbKbdTranslatorHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn zb_kbd_translator_sync_capslock(
+    handle: *mut ZbKbdTranslatorHandle,
+    caps_lock_on: u8,
+) -> i32 {
+    if handle.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` is non-null and guaranteed live for the duration of the call.
+        let h = unsafe { &*handle };
+        let Ok(mut tr) = h.inner.lock() else {
+            return ZB_FFI_ERR_PANIC;
+        };
+        tr.sync_caps_lock(caps_lock_on != 0);
+        ZB_FFI_OK
+    }));
+    res.unwrap_or(ZB_FFI_ERR_PANIC)
+}
+
+/// Releases all held keys in strict LIFO order (non-modifiers first, remapped modifiers last).
+///
+/// # Safety
+/// `handle` must point to a live `ZbKbdTranslatorHandle`, and `out_buf` must be writable for `cap` items.
+#[no_mangle]
+pub unsafe extern "C" fn zb_kbd_translator_release_all(
+    handle: *mut ZbKbdTranslatorHandle,
+    out_buf: *mut ZbCKeyTransition,
+    cap: u32,
+) -> i32 {
+    if handle.is_null() {
+        return ZB_FFI_ERR_NULL_PTR;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` is non-null and guaranteed live for the duration of the call.
+        let h = unsafe { &*handle };
+        let Ok(mut tr) = h.inner.lock() else {
+            return ZB_FFI_ERR_PANIC;
+        };
+        let batch = tr.release_all_held();
+        // SAFETY: Caller guarantees `out_buf` has capacity `cap` when non-null.
+        unsafe { write_transitions(batch.as_slice(), out_buf, cap) }
+    }));
+    res.unwrap_or(ZB_FFI_ERR_PANIC)
 }

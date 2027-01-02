@@ -1456,3 +1456,124 @@ async fn c_abi_null_pointer_defense_clamping_and_full_session_lifecycle() {
         zb_ffi_runtime_destroy(handle_ptr);
     }
 }
+
+#[cfg(feature = "c-abi")]
+#[tokio::test]
+async fn client_to_host_encrypted_0x02_microphone_uplink_roundtrip() {
+    use zb_audio::{stereo_to_mono, AudioFrameDuration, AudioUplinkReceiver};
+    use zb_ffi::{
+        zb_ffi_disconnect_host, zb_ffi_push_mic_pcm, zb_ffi_runtime_destroy,
+        zb_ffi_set_mic_enabled, ZbFfiRuntimeHandle, ZB_FFI_OK,
+    };
+
+    let client_kp = Arc::new(LocalDeviceKeypair::generate());
+    let host_kp = LocalDeviceKeypair::generate();
+    let (client_keys, host_keys) = perform_real_noise_ik_pair(&client_kp, &host_kp);
+
+    let host_mux = SinglePortMux::bind_explicit(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        DscpClass::Cs4,
+    )
+    .expect("host mux");
+    let host_addr = host_mux.local_addr();
+
+    let runtime = Arc::new(ZbClientRuntime::with_config(ClientRuntimeConfig {
+        local_keypair: client_kp,
+        prefer_media_port_stepping: false,
+        ..ClientRuntimeConfig::default()
+    }));
+
+    let cfg = base_stream_config("127.0.0.1", host_addr.port());
+    let sid = runtime
+        .connect_host_with_keys(cfg, None, client_keys)
+        .await
+        .expect("connect established");
+    let info = runtime.get_session_info(sid).expect("session info");
+
+    let (h2c, c2h) = host_keys.build_ciphers().expect("host ciphers");
+    let mut host_crypto = MuxCryptoSession::new(
+        host_keys.session_id,
+        true,
+        0,
+        h2c,
+        c2h,
+        info.local_addr,
+    );
+
+    let handle_ptr = ZbFfiRuntimeHandle::from_arc(Arc::clone(&runtime));
+    let mut mono_440hz = vec![0.0f32; 480];
+    for (i, s) in mono_440hz.iter_mut().enumerate() {
+        *s = (std::f32::consts::TAU * 440.0 * (i as f32) / 48_000.0).sin() * 0.7;
+    }
+
+    // SAFETY: Valid opaque runtime handle and stack PCM slice for synchronous C ABI calls.
+    unsafe {
+        assert_eq!(zb_ffi_set_mic_enabled(handle_ptr, sid, 1), ZB_FFI_OK);
+        let enqueued = zb_ffi_push_mic_pcm(
+            handle_ptr,
+            sid,
+            1,
+            mono_440hz.as_ptr(),
+            mono_440hz.len() as u32,
+        );
+        assert_eq!(enqueued, 1);
+    }
+
+    // Host receives the encrypted Channel 0x02 Client -> Host mic packet and decodes it!
+    let mut rx_slot = PacketSlot::default();
+    let mut uplink_rx =
+        AudioUplinkReceiver::new(zb_proto::PathProfile::Lan { fec_ratio_pct: 5 }, AudioFrameDuration::Ms10)
+            .expect("uplink rx");
+    let mut decoded_stereo = [0.0f32; 960];
+    let mut got_mic_pkt = false;
+
+    let mut seen_events = Vec::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            host_mux.recv_dispatch_slot(&mut rx_slot, Some(&mut host_crypto)),
+        )
+        .await
+        {
+            Ok(Ok(MuxEvent::EncryptedData {
+                channel: ChannelId::AudioStream,
+                payload_len,
+                ..
+            })) => {
+                let payload = slot_payload_slice(&rx_slot).expect("payload slice");
+                let (n_samples, is_uplink) = uplink_rx
+                    .decode_uplink_packet(&payload[..payload_len], true, &mut decoded_stereo)
+                    .expect("decode uplink packet");
+                assert!(is_uplink);
+                assert_eq!(n_samples, 960);
+                let mut mono_out = [0.0f32; 480];
+                stereo_to_mono(&decoded_stereo, &mut mono_out).unwrap();
+                let rms = (mono_out.iter().map(|&x| x * x).sum::<f32>() / 480.0).sqrt();
+                assert!(rms > 0.2, "decoded uplink voice must carry non-silent 440Hz energy (rms={rms})");
+                got_mic_pkt = true;
+                break;
+            }
+            Ok(Ok(ev)) => {
+                seen_events.push(format!("Ok({ev:?})"));
+                continue;
+            }
+            other => {
+                seen_events.push(format!("{other:?}"));
+                break;
+            }
+        }
+    }
+    let sent_cnt = runtime.audio_uplink_packets_sent(sid).unwrap();
+    assert!(
+        got_mic_pkt,
+        "host must receive encrypted 0x02 microphone uplink packet (sent={sent_cnt}, events={seen_events:?})"
+    );
+    assert!(sent_cnt >= 1);
+
+    // SAFETY: Destroy handle cleanly once done.
+    unsafe {
+        let _ = zb_ffi_set_mic_enabled(handle_ptr, sid, 0);
+        assert_eq!(zb_ffi_disconnect_host(handle_ptr, sid), ZB_FFI_OK);
+        zb_ffi_runtime_destroy(handle_ptr);
+    }
+}

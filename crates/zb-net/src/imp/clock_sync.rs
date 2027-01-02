@@ -47,6 +47,7 @@ pub struct ClockSyncTracker {
     drift_head: usize,
 
     owd_history: [i64; OWD_HISTORY_SIZE],
+    owd_ts_us: [u64; OWD_HISTORY_SIZE],
     owd_count: usize,
     owd_head: usize,
     min_owd_us: Option<i64>,
@@ -78,6 +79,7 @@ impl ClockSyncTracker {
             drift_head: 0,
 
             owd_history: [0i64; OWD_HISTORY_SIZE],
+            owd_ts_us: [0u64; OWD_HISTORY_SIZE],
             owd_count: 0,
             owd_head: 0,
             min_owd_us: None,
@@ -278,13 +280,14 @@ impl ClockSyncTracker {
         };
 
         self.owd_history[self.owd_head] = owd_raw;
+        self.owd_ts_us[self.owd_head] = rx_local_us;
         self.owd_head = (self.owd_head + 1) % OWD_HISTORY_SIZE;
         if self.owd_count < OWD_HISTORY_SIZE {
             self.owd_count += 1;
         }
 
-        // Compute smoothed OWD gradient: if we have >= 2 samples, take linear trend delta
-        // per sample step across the recent window (positive => growing network queue).
+        // Compute time-normalized OWD gradient over a fixed 100 ms reference window so
+        // 60Hz, 120Hz, and 144Hz streams exhibit identical sensitivity to real queue buildup.
         let gradient_i64 = if self.owd_count >= 3 {
             self.compute_owd_window_gradient_us()
         } else if let Some(prev) = prev_owd {
@@ -298,8 +301,10 @@ impl ClockSyncTracker {
         (owd_raw, gradient)
     }
 
-    /// Returns the total OWD change across the recent sliding window (`slope * (n - 1)`).
+    /// Returns the time-normalized OWD change per 100 ms reference interval (us) across
+    /// the sliding window, falling back to step-based OLS only when timestamps are degenerate.
     fn compute_owd_window_gradient_us(&self) -> i64 {
+        const REF_WINDOW_US: f64 = 100_000.0;
         let n = self.owd_count;
         if n < 2 {
             return 0;
@@ -309,13 +314,45 @@ impl ClockSyncTracker {
         } else {
             0
         };
-        let mean_x = (n - 1) as f64 / 2.0;
+        let newest_idx = (start + n - 1) % OWD_HISTORY_SIZE;
+        let base_t = self.owd_ts_us[start];
+        let span_us = self.owd_ts_us[newest_idx].saturating_sub(base_t);
+
         let mut mean_y = 0.0f64;
         for i in 0..n {
             mean_y += self.owd_history[(start + i) % OWD_HISTORY_SIZE] as f64;
         }
         mean_y /= n as f64;
 
+        if span_us >= 1_000 {
+            let mut mean_x = 0.0f64;
+            for i in 0..n {
+                let idx = (start + i) % OWD_HISTORY_SIZE;
+                mean_x += self.owd_ts_us[idx].saturating_sub(base_t) as f64;
+            }
+            mean_x /= n as f64;
+
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for i in 0..n {
+                let idx = (start + i) % OWD_HISTORY_SIZE;
+                let dx = self.owd_ts_us[idx].saturating_sub(base_t) as f64 - mean_x;
+                let dy = self.owd_history[idx] as f64 - mean_y;
+                num += dx * dy;
+                den += dx * dx;
+            }
+            if den <= 1e-9 || !num.is_finite() || !den.is_finite() {
+                return 0;
+            }
+            let slope_us_per_us = num / den;
+            let normalized = slope_us_per_us * REF_WINDOW_US;
+            if normalized.is_finite() {
+                return normalized.round() as i64;
+            }
+            return 0;
+        }
+
+        let mean_x = (n - 1) as f64 / 2.0;
         let mut num = 0.0f64;
         let mut den = 0.0f64;
         for i in 0..n {
