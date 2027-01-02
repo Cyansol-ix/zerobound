@@ -287,10 +287,9 @@ class HostConnectionGuide {
   final String summaryLabel;
   final String tooltip;
 
-  String tooltipWithLatency(double rttHintMs) {
+  String tooltipWithRefreshHint() {
     if (mode == HostOnlineMode.offline) return tooltip;
-    final latency = formatHostLatencyLabel(isOnline: true, rttHintMs: rttHintMs);
-    return '$tooltip\n当前参考延迟：$latency（点击刷新状态）';
+    return '$tooltip（点击刷新状态）';
   }
 }
 

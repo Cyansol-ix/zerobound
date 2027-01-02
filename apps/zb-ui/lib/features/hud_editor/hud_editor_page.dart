@@ -402,8 +402,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
   Future<void> _switchToProfile(String targetProfileId) async {
     if (targetProfileId == _draft.profileId && !_hasUnsavedChanges) return;
     if (_hasUnsavedChanges) {
-      final decision = await showDialog<String>(
-        context: context,
+      final decision = await _showDarkDialog<String>(
         builder: (BuildContext ctx) => AlertDialog(
           title: const Text('当前方案有未保存改动'),
           content: Text('切换前是否先保存对「${_draft.name}」的修改？'),
@@ -535,8 +534,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
       _showToast('至少需要保留 1 套 HUD 方案，无法删除');
       return;
     }
-    final ok = await showDialog<bool>(
-      context: context,
+    final ok = await _showDarkDialog<bool>(
       builder: (BuildContext ctx) => AlertDialog(
         title: const Text('删除 HUD 方案'),
         content: Text('确定删除方案「${target.name}」吗？此操作不可撤销。'),
@@ -570,8 +568,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
   }
 
   Future<void> _resetBuiltInPresetsDialog() async {
-    final choice = await showDialog<String>(
-      context: context,
+    final choice = await _showDarkDialog<String>(
       builder: (BuildContext ctx) => AlertDialog(
         title: const Text('恢复默认预设'),
         content: const Text(
@@ -615,8 +612,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
   }
 
   Future<void> _openTemplatePickerDialog() async {
-    final selected = await showDialog<HudLayoutProfile>(
-      context: context,
+    final selected = await _showDarkDialog<HudLayoutProfile>(
       builder: (BuildContext ctx) => SimpleDialog(
         title: const Text('选择新建模板'),
         children: <Widget>[
@@ -663,8 +659,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
       textCtrl.text = '// 当前配置存在校验错误: ${err.message}';
     }
 
-    await showDialog<void>(
-      context: context,
+    await _showDarkDialog<void>(
       builder: (BuildContext ctx) {
         String? jsonError;
         return StatefulBuilder(
@@ -774,8 +769,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
   }) async {
     final textCtrl = TextEditingController(text: initialValue);
     String? error;
-    final result = await showDialog<String>(
-      context: context,
+    final result = await _showDarkDialog<String>(
       builder: (BuildContext ctx) => StatefulBuilder(
         builder: (BuildContext dialogCtx, void Function(void Function()) setLocalState) =>
             AlertDialog(
@@ -840,8 +834,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
       }
     }
 
-    return showDialog<int>(
-      context: context,
+    return _showDarkDialog<int>(
       builder: (BuildContext ctx) => StatefulBuilder(
         builder: (BuildContext dialogCtx, void Function(void Function()) setLocalState) {
           final group = HidKey.groups[activeGroupIndex];
@@ -909,8 +902,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
   }
 
   Future<int?> _showGamepadButtonPicker({required int currentBit}) {
-    return showDialog<int>(
-      context: context,
+    return _showDarkDialog<int>(
       builder: (BuildContext ctx) => AlertDialog(
         title: const Text('选择手柄按键', style: TextStyle(fontSize: 16)),
         content: SizedBox(
@@ -942,8 +934,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
   }
 
   Future<MacroStep?> _showAddMacroStepDialog() async {
-    final choice = await showDialog<String>(
-      context: context,
+    final choice = await _showDarkDialog<String>(
       builder: (BuildContext ctx) => SimpleDialog(
         title: const Text('添加宏步骤'),
         children: <Widget>[
@@ -1006,8 +997,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
       return choice == 'key_down' ? MacroKeyDown(code) : MacroKeyUp(code);
     }
     if (choice == 'mouse_down' || choice == 'mouse_up') {
-      final btn = await showDialog<int>(
-        context: context,
+      final btn = await _showDarkDialog<int>(
         builder: (BuildContext ctx) => SimpleDialog(
           title: const Text('选择鼠标按键'),
           children: <int>[
@@ -1067,8 +1057,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
 
   Future<void> _handleClose() async {
     if (_hasUnsavedChanges) {
-      final action = await showDialog<String>(
-        context: context,
+      final action = await _showDarkDialog<String>(
         builder: (BuildContext ctx) => AlertDialog(
           title: const Text('退出 HUD 编辑器'),
           content: Text('方案「${_draft.name}」有未保存修改，是否保存后退出？'),
@@ -1098,9 +1087,109 @@ class _HudEditorPageState extends State<HudEditorPage> {
     }
   }
 
+  static ThemeData _buildDarkEditorTheme() {
+    const surfaceBg = Color(0xFF101726);
+    const cardBg = Color(0xFF162033);
+    const textPrimary = Color(0xFFF1F5F9);
+    const textSecondary = Color(0xFFCBD5E1);
+    const accent = Color(0xFF3B82F6);
+    final base = ThemeData.dark(useMaterial3: true);
+    final scheme = ColorScheme.fromSeed(
+      seedColor: accent,
+      brightness: Brightness.dark,
+      surface: surfaceBg,
+      onSurface: textPrimary,
+      onSurfaceVariant: textSecondary,
+    );
+    return base.copyWith(
+      colorScheme: scheme,
+      scaffoldBackgroundColor: const Color(0xEC090D16),
+      textTheme: base.textTheme.apply(
+        bodyColor: textPrimary,
+        displayColor: textPrimary,
+      ),
+      iconTheme: const IconThemeData(color: textSecondary),
+      listTileTheme: const ListTileThemeData(
+        textColor: textPrimary,
+        subtitleTextStyle: TextStyle(color: textSecondary, fontSize: 12),
+        iconColor: textSecondary,
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: cardBg,
+        labelStyle: const TextStyle(color: textSecondary, fontSize: 12.5),
+        hintStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5),
+        helperStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Color(0x38FFFFFF)),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Color(0x30FFFFFF)),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: accent, width: 1.4),
+        ),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          foregroundColor: WidgetStateProperty.resolveWith<Color>(
+            (Set<WidgetState> states) => states.contains(WidgetState.selected)
+                ? const Color(0xFF0F172A)
+                : textPrimary,
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith<Color>(
+            (Set<WidgetState> states) => states.contains(WidgetState.selected)
+                ? const Color(0xFFE2E8F0)
+                : const Color(0xFF162033),
+          ),
+          side: WidgetStateProperty.all(const BorderSide(color: Color(0x38FFFFFF))),
+        ),
+      ),
+      chipTheme: base.chipTheme.copyWith(
+        backgroundColor: cardBg,
+        selectedColor: const Color(0xFF1D4ED8),
+        labelStyle: const TextStyle(color: textPrimary, fontSize: 12),
+        secondaryLabelStyle: const TextStyle(color: Colors.white, fontSize: 12),
+        side: const BorderSide(color: Color(0x30FFFFFF)),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: textPrimary,
+          side: const BorderSide(color: Color(0x40FFFFFF)),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(foregroundColor: const Color(0xFF93C5FD)),
+      ),
+      popupMenuTheme: const PopupMenuThemeData(
+        color: Color(0xFF111827),
+        textStyle: TextStyle(color: textPrimary, fontSize: 13),
+      ),
+    );
+  }
+
+  Future<T?> _showDarkDialog<T>({
+    required WidgetBuilder builder,
+    bool barrierDismissible = true,
+  }) {
+    return showDialog<T>(
+      context: context,
+      barrierDismissible: barrierDismissible,
+      builder: (BuildContext ctx) => Theme(
+        data: _buildDarkEditorTheme(),
+        child: builder(ctx),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return Theme(
+      data: _buildDarkEditorTheme(),
+      child: Scaffold(
       backgroundColor: const Color(0xEC090D16),
       body: SafeArea(
         child: Column(
@@ -1170,6 +1259,7 @@ class _HudEditorPageState extends State<HudEditorPage> {
             ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -1926,7 +2016,11 @@ class _HudEditorPageState extends State<HudEditorPage> {
             child: Text(
               selected.id,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFFF1F5F9),
+              ),
             ),
           ),
           IconButton(
@@ -1959,7 +2053,10 @@ class _HudEditorPageState extends State<HudEditorPage> {
           Row(
             children: <Widget>[
               const Expanded(
-                child: Text('独立透明度（覆盖全局）', style: TextStyle(fontSize: 12.5)),
+                child: Text(
+                  '独立透明度（覆盖全局）',
+                  style: TextStyle(fontSize: 12.5, color: Color(0xFFE2E8F0)),
+                ),
               ),
               Switch.adaptive(
                 value: hasCustomOpacity,
@@ -3177,7 +3274,12 @@ class _HudEditorPageState extends State<HudEditorPage> {
       children: <Widget>[
         Row(
           children: <Widget>[
-            Expanded(child: Text(label, style: const TextStyle(fontSize: 12))),
+            Expanded(
+              child: Text(
+                label,
+                style: const TextStyle(fontSize: 12, color: Color(0xFFE2E8F0)),
+              ),
+            ),
             Text(
               valueText,
               style: const TextStyle(

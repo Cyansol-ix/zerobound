@@ -778,10 +778,12 @@ class SessionController extends ChangeNotifier {
     if (!eff) {
       _onAudioNotice?.call('本机麦克风已关闭');
     } else if (_micRouteKind == 'virtual' && _micDeviceName.isNotEmpty) {
-      _onAudioNotice?.call('麦克风已开启 · 通过远端虚拟声卡 ($_micDeviceName) 传音');
-    } else if (_micRouteKind == 'speaker') {
+      _onAudioNotice?.call('麦克风已开启 · 已注入远端虚拟麦克风 ($_micDeviceName)');
+    } else if (_micRouteKind == 'none' || _micRouteKind == 'speaker') {
+      _micEnabled = false;
+      _applyNativeAudioConfig();
       _onAudioNotice?.call(
-        '麦克风已开启（直出远端扬声器；如需被远端微信/游戏识别为麦克风，可在远端安装免费 VB-Cable / BlackHole 虚拟声卡）',
+        '被控端未检测到虚拟麦克风（已禁止扬声器外放）。请在被控端安装免费 VB-Cable（Win）或 BlackHole 2ch（Mac）并在系统声音输入中选择',
       );
     }
     notifyListeners();
@@ -845,10 +847,12 @@ class SessionController extends ChangeNotifier {
     if (route.isNotEmpty) _micRouteKind = route;
     if (device.isNotEmpty) _micDeviceName = device;
 
-    if (_micEnabled && (route == 'none' || (micActive == false && micRequested == true))) {
+    if (_micEnabled && (route == 'none' || route == 'speaker' || (micActive == false && micRequested == true))) {
       _micEnabled = false;
       _applyNativeAudioConfig();
-      _onAudioNotice?.call('被控端音频输出/虚拟麦克风不可用，已自动关闭麦克风传音');
+      _onAudioNotice?.call(
+        '被控端未检测到虚拟麦克风（已禁止扬声器外放）。请在被控端安装免费 VB-Cable（Win）或 BlackHole 2ch（Mac），装完即自动识别为远端麦克风输入',
+      );
       notifyListeners();
       return;
     }
@@ -857,11 +861,7 @@ class SessionController extends ChangeNotifier {
       _onAudioNotice?.call('被控端当前系统版本不支持系统音频采集（macOS 需 13.0+）');
     } else if (_micEnabled && (prevRoute != _micRouteKind || prevDev != _micDeviceName)) {
       if (_micRouteKind == 'virtual' && _micDeviceName.isNotEmpty) {
-        _onAudioNotice?.call('麦克风已开启 · 通过远端虚拟声卡 ($_micDeviceName) 传音');
-      } else if (_micRouteKind == 'speaker') {
-        _onAudioNotice?.call(
-          '麦克风已开启（直出远端扬声器；如需被远端微信/游戏识别为麦克风，可在远端安装免费 VB-Cable / BlackHole 虚拟声卡）',
-        );
+        _onAudioNotice?.call('麦克风已开启 · 已注入远端虚拟麦克风 ($_micDeviceName)');
       }
     }
     notifyListeners();
@@ -1204,12 +1204,76 @@ class SessionController extends ChangeNotifier {
   Future<void> _restartBundledWinAgent() async {
     try {
       final exeDir = p.dirname(Platform.resolvedExecutable);
-      final candidate = p.join(exeDir, 'zb-agent.exe');
-      if (!File(candidate).existsSync()) return;
+      final svcExe = p.join(exeDir, 'zb-service.exe');
+      final agentExe = p.join(exeDir, 'zb-agent.exe');
+
+      // Prefer Session 0 `ZeroBoundService` (`NT AUTHORITY\SYSTEM`) so Windows UAC / Winlogon
+      // secure desktop prompts are captured cleanly instead of black-screening!
+      if (File(svcExe).existsSync()) {
+        final expectedBin = '"$svcExe"';
+        final qRes = await Process.run('sc.exe', const <String>['query', 'ZeroBoundService']);
+        final qOut = '${qRes.stdout}\n${qRes.stderr}';
+        final svcExists = qRes.exitCode == 0;
+        var svcRunning = svcExists && qOut.toUpperCase().contains('RUNNING');
+
+        if (!svcExists) {
+          await Process.run('sc.exe', <String>[
+            'create',
+            'ZeroBoundService',
+            'binPath=',
+            expectedBin,
+            'start=',
+            'auto',
+            'DisplayName=',
+            'ZeroBound Remote Host Service',
+          ]);
+          await Process.run('sc.exe', const <String>['start', 'ZeroBoundService']);
+        } else {
+          final qcRes = await Process.run('sc.exe', const <String>['qc', 'ZeroBoundService']);
+          final qcOut = '${qcRes.stdout}'.toLowerCase();
+          final pathMatches = qcOut.contains(svcExe.toLowerCase());
+          if (!pathMatches) {
+            await Process.run('sc.exe', const <String>['stop', 'ZeroBoundService']);
+            await Future<void>.delayed(const Duration(milliseconds: 350));
+            await Process.run('sc.exe', <String>[
+              'config',
+              'ZeroBoundService',
+              'binPath=',
+              expectedBin,
+              'start=',
+              'auto',
+            ]);
+            await Process.run('sc.exe', const <String>['start', 'ZeroBoundService']);
+          } else if (!svcRunning) {
+            await Process.run('sc.exe', const <String>['start', 'ZeroBoundService']);
+          }
+        }
+
+        for (var i = 0; i < 6; i++) {
+          final check = await Process.run('sc.exe', const <String>['query', 'ZeroBoundService']);
+          if (check.exitCode == 0 && '${check.stdout}'.toUpperCase().contains('RUNNING')) {
+            svcRunning = true;
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+
+        if (svcRunning) {
+          // NEVER taskkill a SYSTEM zb-agent.exe managed by ZeroBoundService — killing and
+          // relaunching from ZeroBound.exe would downgrade it from SYSTEM to plain Admin and
+          // break UAC secure desktop capture!
+          _agentAutoLaunchAttempted = true;
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+          return;
+        }
+      }
+
+      // Fallback when running without service privileges (e.g. non-admin dev environment).
+      if (!File(agentExe).existsSync()) return;
       await Process.run('taskkill', const <String>['/F', '/IM', 'zb-agent.exe']);
       await Future<void>.delayed(const Duration(milliseconds: 200));
       await Process.start(
-        candidate,
+        agentExe,
         const <String>[],
         mode: ProcessStartMode.detached,
       );

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v0.1.4)"
+        description: "Release tag to create or update (e.g. v0.1.5)"
         required: true
-        default: "v0.1.4"
+        default: "v0.1.5"
 
 permissions:
   contents: write
@@ -77,26 +77,12 @@ jobs:
           ## ZeroBound V__VERSION__
 
           ### 更新内容
-          - **全新三端应用图标**：全面焕新 Windows / macOS / Android 三端应用与托盘图标，统一视觉识别。
-          - **核心跨端体验与高刷稳定（Batch 1）**：
-            - 修复 Linux CI `clippy -D warnings` 跨平台告警，达成全仓零警告；
-            - 统一 macOS → Windows 全键位与修饰键组合快捷键映射（`F1–F12`、方向键、`Esc`/`Delete`/`Win`、长按连发与 `CapsLock` 同步）；
-            - 根治 120Hz 高刷规律性卡顿（微秒级 UDP Pacing + 按需 IDR / Intra-Refresh + `CVPixelBufferPool` 无锁回收 + `GCC-lite` 抗震荡）；
-            - 修复 Windows 被控端 UAC / `Winlogon` 安全桌面特定系统弹窗不可见问题，切回普通桌面即刻恢复零拷贝主链路；
-            - 打通双向语音的麦克风上行采集、Opus `0x02` 传输与被控端虚拟麦克风透传。
-          - **Android 移动端专项修复与体验升级（Batch 2）**：
-            - 修复 Android 控屏黑屏与前后台 / `SurfaceView` 生命周期切换恢复，自动触发首帧 IDR；
-            - 修复 Android 中文输入法（IME）组合输入与 `commitText` Unicode 透传；
-            - 修复底部导航栏双色块选中残留并升级为毛玻璃（Liquid Glass）视觉；
-            - 严格区分移动端设备角色（隐藏不可被控入口与桌面端专属设置项），补齐游戏虚拟 HUD 按键自定义与多方案保存。
-          - **桌面端 UI 与交互细节优化（Batch 3）**：
-            - 修复 Android 设备在列表中错误显示 Windows 图标的平台映射问题；
-            - 为在线状态圆点补充 LAN 直连 / 公网 P2P 悬浮引导，收敛同屏重复操作入口；
-            - 优化主预览卡片与左上角胶囊交互，新增设备自定义备注名、实时延迟展示与退出确认防误触保护。
-          - **极限高刷实机落地与被控端防窥模式（Batch 4）**：
-            - 实机打通 **`4K@144Hz` / `1080p@240Hz`** 超高刷采集、Multi-Slice 高吞吐硬编、微秒级 UDP Pacing 与控制端 VRR / ProMotion / `ALLOW_TEARING` 低延迟直出；
-            - 完整上线远程控制菜单「**被控端防窥模式**」4 项能力：**不启用**、**关闭显示屏**（熄灭物理屏保持虚拟屏/采集正常）、**隐私屏保**（`WDA_EXCLUDEFROMCAPTURE` / `SCContentFilter` 排除遮罩，控制端仍正常查看桌面）、**设置隐私屏保**（支持预设主题与自定义图片持久化）；
-            - 强制内置 **5 秒心跳超时** 与 **`Ctrl+Alt+Del` / 本地紧急热键（`Ctrl+Shift+Alt+Esc` / `Ctrl+Alt+P` / `Ctrl+Opt+P` / `Cmd+Opt+Ctrl+Esc`）硬看门狗**，异常或触发热键 `<= 0.5s` 自动恢复物理显示与本地输入。
+          - **修复 Windows UAC 安全桌面弹窗黑屏**：`ZeroBound.exe` 启动时自动注册并守护 Session 0 `ZeroBoundService`（`NT AUTHORITY\SYSTEM`），杜绝启动 UI 误杀降权 `zb-agent.exe`；同步修复安全桌面切换失败时继续编码 `33 fps / 0.0 Mbps` 全黑帧的问题。
+          - **修复多设备同时控屏手机黑屏**：Windows 端落地进程级单采集编码共享扇出中枢（`WinSharedH264Hub`），多台控制端共享唯一 `DXGI DuplicateOutput` 与硬件 H.264 编码器，手机后连入即刻触发 IDR 关键帧直出画面，慢客户端独立丢帧不拖累主控。
+          - **修复 Windows 自动更新与全二进制新图标**：升级脚本先停止 `ZeroBoundService` 并容错终止残留进程，改用 `.NET ZipFile` 解压与 `SHChangeNotify` 立即刷新 Explorer/任务栏图标缓存，失败自动保留旧版并弹窗提示日志；CI 强制重链 `.res` 并同步版本信息，彻底更新 `zb-agent.exe` 与任务栏图标。
+          - **麦克风全面切换为虚拟麦克风输入（严禁物理扬声器外放）**：Windows 与 macOS 被控端彻底移除物理扬声器外放回退，仅将控制端语音注入虚拟麦克风通道（支持 VB-Cable / Virtual Audio Cable / VoiceMeeter / Steam Streaming / BlackHole / Loopback 等）并支持安装后自动热接管。
+          - **升级安卓端酷安同款交互式液态玻璃底栏**：新增自定义 GLSL 折射色散着色器（`liquid_glass.frag`），支持长按拖动与横向滑动、放大透镜实景放大底栏图标、彩虹色散玻璃高光边缘、弹簧速度拉伸形变与跨项触觉反馈。
+          - **优化自定义 HUD 编辑器与主页信息展示**：为自定义虚拟按键页面及全部弹窗配置专属深色主题，根治深色背景黑字看不清问题；移除主页与设备列表的不准确延迟展示，仅保留清晰在线状态（控屏内实时性能浮窗 RTT 保持不变）。
 
           ### 安装包说明
           - **Windows x64**：下载 `ZeroBound-__VERSION__-Windows-x64.zip` 解压运行 `ZeroBound.exe`

@@ -1720,8 +1720,8 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               child: Text(
                 ctrl.micRouteKind == 'virtual' && ctrl.micDeviceName.isNotEmpty
-                    ? '远端麦克风通道：虚拟声卡 (${ctrl.micDeviceName})'
-                    : '远端直出扬声器传音；如需供远端微信/游戏识别为麦克风，可在远端安装免费 VB-Cable / BlackHole 虚拟声卡',
+                    ? '远端虚拟麦克风已就绪：${ctrl.micDeviceName}（可在远端微信/游戏声音输入中选择）'
+                    : '未检测到远端虚拟麦克风（已禁止扬声器外放）。请在被控端安装免费 VB-Cable（Win）或 BlackHole 2ch（Mac），安装后自动接入',
                 style: const TextStyle(
                   fontSize: 11,
                   height: 1.35,

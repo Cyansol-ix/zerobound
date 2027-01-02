@@ -1072,12 +1072,12 @@ private final class ZBMacHostMicPlayer {
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize) == noErr,
               dataSize > 0 else {
-            return ("speaker", "", nil)
+            return ("none", "", nil)
         }
         let devCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
         var devices = [AudioDeviceID](repeating: 0, count: devCount)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize, &devices) == noErr else {
-            return ("speaker", "", nil)
+            return ("none", "", nil)
         }
         for devId in devices {
             // Require at least 1 output stream channel
@@ -1112,11 +1112,14 @@ private final class ZBMacHostMicPlayer {
                 continue
             }
             let low = name.lowercased()
-            if low.contains("blackhole") || low.contains("vb-cable") || low.contains("cable input") || low.contains("zerobound") {
+            if low.contains("blackhole") || low.contains("vb-cable") || low.contains("cable input")
+                || low.contains("loopback") || low.contains("soundflower")
+                || low.contains("background music") || low.contains("zerobound") {
                 return ("virtual", name, devId)
             }
         }
-        return ("speaker", "系统扬声器", nil)
+        // Strictly refuse falling back to physical speakers; only virtual mic cables are allowed.
+        return ("none", "", nil)
     }
 
     init() {
@@ -1216,19 +1219,13 @@ private final class ZBMacHostMicPlayer {
             }
         }
 
-        if let devId = preferredDeviceId {
-            if tryStart(deviceId: devId) {
-                return
-            }
-            // Virtual cable failed to open: fall back cleanly to default system speaker.
-            self.routeKind = "speaker"
-            self.deviceName = "系统扬声器"
+        if let devId = preferredDeviceId, tryStart(deviceId: devId) {
+            return
         }
-        if !tryStart(deviceId: nil) {
-            self.routeKind = "none"
-            self.deviceName = ""
-            self.isStarted = false
-        }
+        // Never fall back to system physical speakers for remote microphone uplink.
+        self.routeKind = "none"
+        self.deviceName = ""
+        self.isStarted = false
     }
 
     func pushPcm16(channels: Int, data: Data) {

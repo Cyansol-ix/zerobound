@@ -2133,8 +2133,7 @@ struct ZbSecureDesktopGdiHelper {
                     ch = req_h;
                 }
                 bool ok = false;
-                (void)AttachWorkerToInputDesktop();
-                if (cw >= 64 && ch >= 64) {
+                if (AttachWorkerToInputDesktop() && cw >= 64 && ch >= 64) {
                     HDC hdc_scr = GetDC(nullptr);
                     if (hdc_scr) {
                         HDC hdc_mem = CreateCompatibleDC(hdc_scr);
@@ -3989,18 +3988,22 @@ static bool IsVirtualAudioCableName(const std::string& utf8_name) {
     }
     return low.find("cable input") != std::string::npos ||
            low.find("vb-audio") != std::string::npos ||
+           low.find("virtual audio cable") != std::string::npos ||
            low.find("voicemeeter input") != std::string::npos ||
            low.find("voicemeeter aux input") != std::string::npos ||
+           low.find("voicemeeter vaio") != std::string::npos ||
+           low.find("steam streaming") != std::string::npos ||
            low.find("zerobound") != std::string::npos;
 }
 
 static bool SelectRenderEndpoint(
     IMMDeviceEnumerator* enumerator,
     bool prefer_virtual_cable,
+    bool allow_speaker_fallback,
     ComPtr<IMMDevice>& out_dev,
     std::string& out_route_tag) {
     out_dev.Reset();
-    out_route_tag.clear();
+    out_route_tag = "none:";
     if (!enumerator) return false;
     if (prefer_virtual_cable) {
         ComPtr<IMMDeviceCollection> col;
@@ -4020,6 +4023,10 @@ static bool SelectRenderEndpoint(
                 }
             }
         }
+        if (!allow_speaker_fallback) {
+            out_route_tag = "none:";
+            return false;
+        }
     }
     if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out_dev)) && out_dev) {
         std::string name = GetMmDeviceFriendlyNameUtf8(out_dev.Get());
@@ -4032,12 +4039,12 @@ static bool SelectRenderEndpoint(
 static std::string ProbeWindowsMicRouteTag() {
     HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
-    std::string tag = "speaker:";
+    std::string tag = "none:";
     {
         ComPtr<IMMDeviceEnumerator> en;
         if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
             ComPtr<IMMDevice> dev;
-            SelectRenderEndpoint(en.Get(), true, dev, tag);
+            SelectRenderEndpoint(en.Get(), true, false, dev, tag);
         }
     }
     if (need_uninit) CoUninitialize();
@@ -4187,7 +4194,10 @@ struct ZbWasapiPcmPlayer {
             const uint32_t gen = dev_gen.load(std::memory_order_acquire);
             ComPtr<IMMDevice> dev;
             std::string chosen_tag;
-            if (!SelectRenderEndpoint(en.Get(), prefer_virtual_cable, dev, chosen_tag) || !dev) {
+            // For host microphone uplink (`prefer_virtual_cable == true`), strictly forbid
+            // falling back to physical speakers so control-side voice only enters virtual mic input.
+            const bool allow_speaker_fallback = !prefer_virtual_cable;
+            if (!SelectRenderEndpoint(en.Get(), prefer_virtual_cable, allow_speaker_fallback, dev, chosen_tag) || !dev) {
                 HANDLE wh[2] = {stop_ev, reinit_ev};
                 WaitForMultipleObjects(2, wh, FALSE, 250);
                 continue;

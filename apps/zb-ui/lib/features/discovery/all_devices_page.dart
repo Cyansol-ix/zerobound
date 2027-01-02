@@ -464,8 +464,6 @@ class _DeviceGridCard extends StatelessWidget {
     final isMobileClientOnly = isNonControllableMobileHost(host, controller);
     final note = controller.deviceNoteForHost(host);
     final title = note ?? host.displayName;
-    final rttMs = controller.effectiveRttMsForHost(host);
-    final rttLabel = formatHostLatencyLabel(isOnline: host.isOnline, rttHintMs: rttMs);
 
     return Container(
       decoration: BoxDecoration(
@@ -594,41 +592,6 @@ class _DeviceGridCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  // Bottom-right live latency indicator
-                  if (host.isOnline)
-                    Positioned(
-                      bottom: 8,
-                      right: 12,
-                      child: Tooltip(
-                        message: '参考延迟：$rttLabel（${hostLatencyQualityLabel(isOnline: host.isOnline, rttHintMs: rttMs)}）',
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.26),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              const Icon(
-                                Icons.speed_rounded,
-                                size: 11,
-                                color: Colors.white,
-                              ),
-                              const SizedBox(width: 3.5),
-                              Text(
-                                rttLabel,
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
                 ],
               ),
             ),

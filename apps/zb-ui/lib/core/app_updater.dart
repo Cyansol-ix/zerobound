@@ -360,8 +360,9 @@ class AppUpdater extends ChangeNotifier {
       }
 
       final actualLen = targetFile.lengthSync();
-      if (actualLen < 256 * 1024 || (asset.size > 0 && actualLen != asset.size)) {
-        throw StateError('安装包大小校验不完整 ($actualLen / ${asset.size} 字节)，已取消安装');
+      final expectedTotal = _totalBytes > 0 ? _totalBytes : asset.size;
+      if (actualLen < 256 * 1024 || (expectedTotal > 0 && actualLen != expectedTotal)) {
+        throw StateError('安装包大小校验不完整 ($actualLen / $expectedTotal 字节)，已取消安装');
       }
 
       downloadedFile = targetFile;
@@ -812,64 +813,148 @@ open -n "\$TARGET_APP"
     final installDir = File(Platform.resolvedExecutable).parent.path;
     final scriptFile = File(p.join(Directory.systemTemp.path, 'zb_win_upgrade_$pid.ps1'));
     final stageDir = p.join(Directory.systemTemp.path, 'zb_win_stage_$pid');
-
     final logFile = p.join(Directory.systemTemp.path, 'zb_win_upgrade.log');
+    final psExe = p.join(
+      Platform.environment['SystemRoot'] ?? r'C:\Windows',
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    );
+    final psExecutable = File(psExe).existsSync() ? psExe : 'powershell.exe';
+
     final ps = '''
 \$ErrorActionPreference = "Stop"
 \$ParentPid = $pid
 \$ZipPath = ${_psQuote(zipFile.path)}
-\$InstallDir = ${_psQuote(installDir)}
-\$StageDir = ${_psQuote(stageDir)}
+\$InstallDir = (${_psQuote(installDir)}).TrimEnd('\\')
+\$StageDir = (${_psQuote(stageDir)}).TrimEnd('\\')
 \$LogPath = ${_psQuote(logFile)}
+\$HadServiceRunning = \$false
 
 function Write-Log(\$msg) {
   try { Add-Content -LiteralPath \$LogPath -Value ("[\$(Get-Date -Format 'HH:mm:ss')] " + \$msg) -Encoding UTF8 } catch {}
 }
 
+function Notify-ShellIcons() {
+  try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ZbShellNotify {
+  [DllImport("shell32.dll")]
+  public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+    [ZbShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+  } catch {}
+}
+
+function Show-UpgradeError(\$detail) {
+  try {
+    Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue
+    [System.Windows.MessageBox]::Show(
+      "ZeroBound 自动升级失败，已保留旧版本并尝试重新启动。`n`n原因：\$detail`n日志：\$LogPath",
+      "ZeroBound 更新失败",
+      [System.Windows.MessageBoxButton]::OK,
+      [System.Windows.MessageBoxImage]::Warning
+    ) | Out-Null
+  } catch {}
+}
+
 try {
-  Write-Log "Starting Windows upgrade to \$InstallDir"
+  Write-Log "Starting Windows upgrade to \$InstallDir (zip=\$ZipPath)"
   for (\$i = 0; \$i -lt 30; \$i++) {
     if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 250
   }
-  # Stop all ZeroBound & zb-agent instances so DLLs (flutter_windows.dll / zb_live_h264.dll) unlock cleanly
-  Get-Process -Name "ZeroBound","zb-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 500
 
+  # 1. Stop Session 0 ZeroBoundService FIRST so it cannot respawn SYSTEM zb-agent.exe during copy
+  try {
+    \$svc = Get-Service -Name "ZeroBoundService" -ErrorAction SilentlyContinue
+    if (\$svc -and \$svc.Status -ne "Stopped") {
+      \$HadServiceRunning = \$true
+      Write-Log "Stopping ZeroBoundService..."
+      Stop-Service -Name "ZeroBoundService" -Force -ErrorAction SilentlyContinue
+      & sc.exe stop ZeroBoundService | Out-Null
+      for (\$w = 0; \$w -lt 20; \$w++) {
+        \$cur = Get-Service -Name "ZeroBoundService" -ErrorAction SilentlyContinue
+        if (-not \$cur -or \$cur.Status -eq "Stopped") { break }
+        Start-Sleep -Milliseconds 250
+      }
+    }
+  } catch {}
+
+  # 2. Force-terminate any lingering ZeroBound / zb-agent / zb-service processes so DLL handles release
+  try {
+    \$ErrorActionPreference = "Continue"
+    Get-Process -Name "ZeroBound","zb-agent","zb-service" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    & taskkill.exe /F /IM zb-service.exe /IM zb-agent.exe /IM ZeroBound.exe 2>\$null | Out-Null
+    & sc.exe stop ZeroBoundService 2>\$null | Out-Null
+  } catch {}
+  \$ErrorActionPreference = "Stop"
+  Start-Sleep -Milliseconds 700
+
+  # 3. Extract using .NET ZipFile (far more resilient than PS 5.1 Expand-Archive on long paths & AV locks)
   if (Test-Path -LiteralPath \$StageDir) { Remove-Item -LiteralPath \$StageDir -Recurse -Force }
-  Expand-Archive -LiteralPath \$ZipPath -DestinationPath \$StageDir -Force
+  New-Item -ItemType Directory -Path \$StageDir -Force | Out-Null
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory(\$ZipPath, \$StageDir)
 
   \$exeHit = Get-ChildItem -LiteralPath \$StageDir -Filter "ZeroBound.exe" -Recurse | Select-Object -First 1
   if (-not \$exeHit) { throw "ZeroBound.exe not found in update archive" }
-  \$sourceRoot = \$exeHit.Directory.FullName
+  \$sourceRoot = \$exeHit.Directory.FullName.TrimEnd('\\')
   Write-Log "Extracted source root: \$sourceRoot"
 
+  # 4. Copy updated runtime with robocopy + -LiteralPath fallback (safe with brackets/CJK paths)
   \$copied = \$false
   if (Get-Command robocopy.exe -ErrorAction SilentlyContinue) {
-    & robocopy.exe \$sourceRoot \$InstallDir /E /IS /IT /R:6 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+    & robocopy.exe \$sourceRoot \$InstallDir /E /IS /IT /R:8 /W:1 /NFL /NDL /NJH /NJS | Out-Null
     if (\$LASTEXITCODE -lt 8) { \$copied = \$true }
     Write-Log "robocopy exit=\$LASTEXITCODE copied=\$copied"
   }
   if (-not \$copied) {
-    for (\$attempt = 0; \$attempt -lt 6; \$attempt++) {
+    for (\$attempt = 0; \$attempt -lt 8; \$attempt++) {
       try {
-        Copy-Item -Path (Join-Path \$sourceRoot "*") -Destination \$InstallDir -Recurse -Force
+        Get-ChildItem -LiteralPath \$sourceRoot -Force | ForEach-Object {
+          Copy-Item -LiteralPath \$_.FullName -Destination \$InstallDir -Recurse -Force
+        }
         \$copied = \$true
         break
       } catch {
-        if (\$attempt -eq 5) { throw }
-        Start-Sleep -Milliseconds 600
+        if (\$attempt -eq 7) { throw }
+        Start-Sleep -Milliseconds 700
       }
     }
   }
 
+  # 5. Flush Explorer/Taskbar IconCache and restart ZeroBoundService if it was active before upgrade
+  Notify-ShellIcons
+  if (\$HadServiceRunning) {
+    try {
+      Write-Log "Restarting ZeroBoundService..."
+      Start-Service -Name "ZeroBoundService" -ErrorAction SilentlyContinue
+    } catch {}
+  }
+
   Start-Process -FilePath (Join-Path \$InstallDir "ZeroBound.exe") -WorkingDirectory \$InstallDir
   Write-Log "Relaunched ZeroBound.exe successfully"
+  Remove-Item -LiteralPath \$ZipPath -Force -ErrorAction SilentlyContinue
 } catch {
-  Write-Log ("UPGRADE_ERROR: " + \$_.Exception.Message)
+  \$errMsg = \$_.Exception.Message
+  Write-Log ("UPGRADE_ERROR: " + \$errMsg)
+  if (\$HadServiceRunning) {
+    try { Start-Service -Name "ZeroBoundService" -ErrorAction SilentlyContinue } catch {}
+  }
+  Show-UpgradeError \$errMsg
+  try {
+    \$oldExe = Join-Path \$InstallDir "ZeroBound.exe"
+    if (Test-Path -LiteralPath \$oldExe) {
+      Start-Process -FilePath \$oldExe -WorkingDirectory \$InstallDir
+    }
+  } catch {}
 } finally {
   Remove-Item -LiteralPath \$StageDir -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath \$ZipPath -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }
 ''';
@@ -879,9 +964,10 @@ try {
     final bomBytes = <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(ps)];
     scriptFile.writeAsBytesSync(bomBytes, flush: true);
     await Process.start(
-      'powershell.exe',
+      psExecutable,
       <String>[
         '-NoProfile',
+        '-NonInteractive',
         '-ExecutionPolicy',
         'Bypass',
         '-WindowStyle',
@@ -891,6 +977,7 @@ try {
       ],
       mode: ProcessStartMode.detached,
     );
+    await Future<void>.delayed(const Duration(milliseconds: 180));
 
     if (onBeforeExit != null) {
       await onBeforeExit();

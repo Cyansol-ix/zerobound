@@ -48,16 +48,46 @@ jobs:
           fi
 
       - name: Build Windows Rust release binaries (zb-service, zb-agent, zb-ffi) with embedded ZeroBound icon
-        shell: cmd
+        shell: pwsh
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%i"
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
-          if not exist target mkdir target
-          rc /nologo /i apps\zb-ui\windows\runner /fo "%CD%\target\zb_agent.res" apps\zb-ui\windows\runner\zerobound_agent.rc || exit /b 1
-          rc /nologo /i apps\zb-ui\windows\runner /fo "%CD%\target\zb_service.res" apps\zb-ui\windows\runner\zerobound_service.rc || exit /b 1
-          cargo rustc --release --target x86_64-pc-windows-msvc -p zb-daemon --bin zb-agent -- -C link-arg="%CD%\target\zb_agent.res" || exit /b 1
-          cargo rustc --release --target x86_64-pc-windows-msvc -p zb-daemon --bin zb-service -- -C link-arg="%CD%\target\zb_service.res" || exit /b 1
+          $ErrorActionPreference = "Stop"
+          $pubspec = Get-Content -Raw "apps/zb-ui/pubspec.yaml"
+          $verM = [regex]::Match($pubspec, '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)')
+          $vComma = if ($verM.Success) { "$($verM.Groups[1].Value),$($verM.Groups[2].Value),$($verM.Groups[3].Value),0" } else { "0,1,5,0" }
+          $vDot   = if ($verM.Success) { "$($verM.Groups[1].Value).$($verM.Groups[2].Value).$($verM.Groups[3].Value).0" } else { "0.1.5.0" }
+          foreach ($rcFile in @("apps/zb-ui/windows/runner/zerobound_agent.rc", "apps/zb-ui/windows/runner/zerobound_service.rc")) {
+            $rc = Get-Content -Raw $rcFile
+            $rc = $rc -replace 'FILEVERSION\s+\d+,\d+,\d+,\d+', "FILEVERSION $vComma"
+            $rc = $rc -replace 'PRODUCTVERSION\s+\d+,\d+,\d+,\d+', "PRODUCTVERSION $vComma"
+            $rc = $rc -replace 'VALUE "FileVersion", "[^"]*"', "VALUE `"FileVersion`", `"$vDot`""
+            $rc = $rc -replace 'VALUE "ProductVersion", "[^"]*"', "VALUE `"ProductVersion`", `"$vDot`""
+            Set-Content -NoNewline -Path $rcFile -Value $rc
+          }
+          # Always purge cached .exe & .res so Swatinem/rust-cache never skips re-linking an updated app_icon.ico!
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            "target/zb_agent.res", "target/zb_service.res", `
+            "target/x86_64-pc-windows-msvc/release/zb-agent.exe", `
+            "target/x86_64-pc-windows-msvc/release/zb-service.exe", `
+            "target/x86_64-pc-windows-msvc/release/deps/zb_agent*.exe", `
+            "target/x86_64-pc-windows-msvc/release/deps/zb_service*.exe"
+          New-Item -ItemType Directory -Force -Path "target" | Out-Null
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $pwdWin = (Get-Location).Path
+          $buildScript = @"
+          @echo off
+          call "$vsPath\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          rc /nologo /i apps\zb-ui\windows\runner /fo "$pwdWin\target\zb_agent.res" apps\zb-ui\windows\runner\zerobound_agent.rc || exit /b 1
+          rc /nologo /i apps\zb-ui\windows\runner /fo "$pwdWin\target\zb_service.res" apps\zb-ui\windows\runner\zerobound_service.rc || exit /b 1
+          cargo rustc --release --target x86_64-pc-windows-msvc -p zb-daemon --bin zb-agent -- -C link-arg="$pwdWin\target\zb_agent.res" || exit /b 1
+          cargo rustc --release --target x86_64-pc-windows-msvc -p zb-daemon --bin zb-service -- -C link-arg="$pwdWin\target\zb_service.res" || exit /b 1
           cargo build --release --target x86_64-pc-windows-msvc -p zb-ffi || exit /b 1
+          "@
+          $buildCmdPath = Join-Path $pwdWin "target\build_win_rust.cmd"
+          $buildScript -replace '(?m)^          ', '' | Set-Content -Path $buildCmdPath -Encoding ASCII
+          cmd /c "$buildCmdPath"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build Windows Rust release binaries" }
+          Remove-Item -Force -ErrorAction SilentlyContinue $buildCmdPath
 
       - name: Run Clippy on Windows daemon & FFI crates
         shell: pwsh

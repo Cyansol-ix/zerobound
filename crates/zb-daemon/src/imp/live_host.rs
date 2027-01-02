@@ -997,12 +997,10 @@ async fn handle_live_client(
             frame_tx.clone(),
         )
     } else {
-        None
+        false
     };
 
-    if let Some(h264_handle) = started_h264 {
-        capture_handles.push(h264_handle);
-    } else {
+    if !started_h264 {
         let worker_count: usize = if cfg!(target_os = "windows") { 4 } else { 2 };
         for idx in 0..worker_count {
             let cap_stop = Arc::clone(&stop_flag);
@@ -2420,8 +2418,8 @@ mod platform {
         _force_idr: Arc<std::sync::atomic::AtomicBool>,
         _next_seq: Arc<std::sync::atomic::AtomicU64>,
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
-    ) -> Option<std::thread::JoinHandle<()>> {
-        None
+    ) -> bool {
+        false
     }
 
     pub fn active_drop_directory() -> Option<std::path::PathBuf> {
@@ -3908,6 +3906,32 @@ mod platform {
         ((u64::from(base) * scale_pct) / 100).clamp(8_000_000, 120_000_000) as u32
     }
 
+    struct WinH264Subscriber {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        target_w: Arc<std::sync::atomic::AtomicU32>,
+        target_h: Arc<std::sync::atomic::AtomicU32>,
+        target_fps: Arc<std::sync::atomic::AtomicU32>,
+        target_q: Arc<std::sync::atomic::AtomicU32>,
+        super_screen: Arc<std::sync::atomic::AtomicBool>,
+        force_idr: Arc<std::sync::atomic::AtomicBool>,
+        next_seq: Arc<std::sync::atomic::AtomicU64>,
+        tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
+        waiting_for_idr: bool,
+        last_drop_idr: Instant,
+        pending_deferred_idr: bool,
+    }
+
+    struct WinSharedH264Hub {
+        subscribers: std::sync::Mutex<Vec<WinH264Subscriber>>,
+        force_idr_global: std::sync::atomic::AtomicBool,
+    }
+
+    fn shared_h264_hub_slot() -> &'static std::sync::Mutex<Option<Arc<WinSharedH264Hub>>> {
+        static HUB: std::sync::OnceLock<std::sync::Mutex<Option<Arc<WinSharedH264Hub>>>> =
+            std::sync::OnceLock::new();
+        HUB.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_spawn_h264_capture(
         stop: Arc<std::sync::atomic::AtomicBool>,
@@ -3919,13 +3943,55 @@ mod platform {
         force_idr: Arc<std::sync::atomic::AtomicBool>,
         next_seq: Arc<std::sync::atomic::AtomicU64>,
         tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
-    ) -> Option<std::thread::JoinHandle<()>> {
+    ) -> bool {
+        let init_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
+        let init_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
+        let init_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 240);
+        let init_q = target_q.load(std::sync::atomic::Ordering::Relaxed);
+        let init_br = quality_to_bitrate_bps(init_q, init_w, init_h, init_fps);
+        let init_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
+
+        let subscriber = WinH264Subscriber {
+            stop,
+            target_w,
+            target_h,
+            target_fps,
+            target_q,
+            super_screen,
+            force_idr,
+            next_seq,
+            tx,
+            waiting_for_idr: true,
+            last_drop_idr: Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .unwrap_or_else(Instant::now),
+            pending_deferred_idr: false,
+        };
+
+        // Fast path: if a single DXGI hardware H.264 encoder hub is already running for another
+        // connected controller (e.g., Mac + Android phone simultaneously), attach to the shared
+        // fan-out hub and request an immediate IDR so the second device never hits DXGI
+        // `DuplicateOutput` `E_INVALIDARG` or falls back to JPEG black-screen!
+        let mut hub_guard = match shared_h264_hub_slot().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(existing_hub) = hub_guard.as_ref() {
+            if let Ok(mut subs) = existing_hub.subscribers.lock() {
+                subs.push(subscriber);
+                existing_hub
+                    .force_idr_global
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return true;
+            }
+        }
+
         // Dynamically load zb_live_h264.dll on demand (zero eager GPU DLL imports during standby).
         // SAFETY: Standard Win32 LoadLibraryA/GetProcAddress for our bundled DLL next to zb-agent.exe.
         let (create_ex_fn, get_rect_fn, step_fn, set_br_fn, pace_us_fn, destroy_fn) = unsafe {
             let hmod = LoadLibraryA(c"zb_live_h264.dll".as_ptr().cast::<u8>());
             if hmod.is_null() {
-                return None;
+                return false;
             }
             let p_create = GetProcAddress(hmod, c"zb_win_h264_enc_create_ex".as_ptr().cast::<u8>());
             let p_rect = GetProcAddress(hmod, c"zb_win_h264_enc_get_capture_rect".as_ptr().cast::<u8>());
@@ -3939,7 +4005,7 @@ mod platform {
                 || p_br.is_null()
                 || p_destroy.is_null()
             {
-                return None;
+                return false;
             }
             let pace_opt: Option<EncPaceUsFn> = if p_pace.is_null() {
                 None
@@ -3956,16 +4022,10 @@ mod platform {
             )
         };
 
-        let init_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
-        let init_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
-        let init_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 240);
-        let init_q = target_q.load(std::sync::atomic::Ordering::Relaxed);
-        let init_br = quality_to_bitrate_bps(init_q, init_w, init_h, init_fps);
-        let init_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: Valid function pointer from zb_live_h264.dll.
         let initial_enc = unsafe { create_ex_fn(init_w, init_h, init_fps, init_br, i32::from(init_super)) };
         if initial_enc.is_null() {
-            return None;
+            return false;
         }
         let mut rx = 0i32;
         let mut ry = 0i32;
@@ -3981,9 +4041,18 @@ mod platform {
         CAP_HEIGHT.store(rh, std::sync::atomic::Ordering::Relaxed);
         let initial_enc_addr = initial_enc as usize;
 
-        std::thread::Builder::new()
+        let hub = Arc::new(WinSharedH264Hub {
+            subscribers: std::sync::Mutex::new(vec![subscriber]),
+            force_idr_global: std::sync::atomic::AtomicBool::new(true),
+        });
+        *hub_guard = Some(Arc::clone(&hub));
+        drop(hub_guard);
+
+        let hub_for_thread = Arc::clone(&hub);
+        let spawned = std::thread::Builder::new()
             .name("zb-win-dxgi-h264".to_string())
             .spawn(move || {
+                let hub = hub_for_thread;
                 let mut enc = initial_enc_addr as *mut c_void;
                 let mut cur_w = init_w;
                 let mut cur_h = init_h;
@@ -3991,11 +4060,6 @@ mod platform {
                 let mut cur_br = init_br;
                 let mut cur_super = init_super;
                 let mut out_buf = vec![0u8; 4 * 1024 * 1024];
-                let mut last_drop_idr = Instant::now()
-                    .checked_sub(Duration::from_secs(2))
-                    .unwrap_or_else(Instant::now);
-                let mut waiting_for_recovery_idr = false;
-                let mut pending_deferred_idr = false;
                 let pace_epoch = Instant::now();
                 let mut next_deadline_ns: u64 = 0;
                 let mut fps_rem_acc: u64 = 0;
@@ -4027,26 +4091,116 @@ mod platform {
                     false
                 };
 
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                loop {
                     let frame_start = Instant::now();
-                    let want_w = target_w.load(std::sync::atomic::Ordering::Relaxed);
-                    let want_h = target_h.load(std::sync::atomic::Ordering::Relaxed);
-                    let want_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(15, 240);
-                    let want_br = quality_to_bitrate_bps(
-                        target_q.load(std::sync::atomic::Ordering::Relaxed),
-                        want_w,
-                        want_h,
-                        want_fps,
-                    );
-                    let want_super = super_screen.load(std::sync::atomic::Ordering::Relaxed);
 
-                    if want_w != cur_w || want_h != cur_h || want_fps != cur_fps || want_super != cur_super {
+                    // 1. Prune closed subscribers and aggregate active stream targets across all clients.
+                    let (want_w, want_h, want_fps, want_q, want_super, mut need_idr) = {
+                        let mut subs = match hub.subscribers.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        subs.retain(|s| {
+                            !s.stop.load(std::sync::atomic::Ordering::Relaxed) && !s.tx.is_closed()
+                        });
+                        if subs.is_empty() {
+                            drop(subs);
+                            // Atomically detach hub only if still empty to avoid racing a new joiner.
+                            let mut slot = match shared_h264_hub_slot().lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            let still_empty = hub
+                                .subscribers
+                                .lock()
+                                .map(|g| g.is_empty())
+                                .unwrap_or(true);
+                            if still_empty {
+                                // Destroy the DXGI encoder WHILE still holding `slot` so a
+                                // rapidly reconnecting client cannot race `create_ex_fn` against
+                                // an unreleased `IDXGIOutputDuplication` handle!
+                                CAP_ORIGIN_X.store(0, std::sync::atomic::Ordering::Relaxed);
+                                CAP_ORIGIN_Y.store(0, std::sync::atomic::Ordering::Relaxed);
+                                CAP_WIDTH.store(0, std::sync::atomic::Ordering::Relaxed);
+                                CAP_HEIGHT.store(0, std::sync::atomic::Ordering::Relaxed);
+                                // SAFETY: Free native DXGI/MF encoder before releasing hub slot.
+                                unsafe {
+                                    if !enc.is_null() {
+                                        destroy_fn(enc);
+                                        enc = std::ptr::null_mut();
+                                    }
+                                }
+                                if let Some(cur_hub) = slot.as_ref() {
+                                    if Arc::ptr_eq(cur_hub, &hub) {
+                                        *slot = None;
+                                    }
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        let mut max_w = 0u32;
+                        let mut max_h = 0u32;
+                        let mut max_fps = 15u32;
+                        let mut max_q = 35u32;
+                        let mut any_super = false;
+                        let mut any_idr = hub
+                            .force_idr_global
+                            .swap(false, std::sync::atomic::Ordering::AcqRel);
+                        for s in subs.iter_mut() {
+                            let sw = s.target_w.load(std::sync::atomic::Ordering::Relaxed);
+                            let sh = s.target_h.load(std::sync::atomic::Ordering::Relaxed);
+                            let sfps = s
+                                .target_fps
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                .clamp(15, 240);
+                            let sq = s.target_q.load(std::sync::atomic::Ordering::Relaxed);
+                            if sw > max_w || (sw == max_w && sh > max_h) {
+                                max_w = sw;
+                                max_h = sh;
+                            }
+                            if sfps > max_fps {
+                                max_fps = sfps;
+                            }
+                            if sq > max_q {
+                                max_q = sq;
+                            }
+                            if s.super_screen.load(std::sync::atomic::Ordering::Relaxed) {
+                                any_super = true;
+                            }
+                            if s.force_idr.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                                any_idr = true;
+                            }
+                            if s.pending_deferred_idr
+                                && s.last_drop_idr.elapsed() >= Duration::from_secs(1)
+                            {
+                                s.pending_deferred_idr = false;
+                                s.last_drop_idr = Instant::now();
+                                any_idr = true;
+                            }
+                        }
+                        (max_w, max_h, max_fps, max_q, any_super, any_idr)
+                    };
+
+                    let want_br = quality_to_bitrate_bps(want_q, want_w, want_h, want_fps);
+
+                    if want_w != cur_w
+                        || want_h != cur_h
+                        || want_fps != cur_fps
+                        || want_super != cur_super
+                    {
                         // SAFETY: Rebuild encoder & Super Screen cleanly on resolution/FPS/VDD change.
                         unsafe {
                             if !enc.is_null() {
                                 destroy_fn(enc);
                             }
-                            enc = create_ex_fn(want_w, want_h, want_fps, want_br, i32::from(want_super));
+                            enc = create_ex_fn(
+                                want_w,
+                                want_h,
+                                want_fps,
+                                want_br,
+                                i32::from(want_super),
+                            );
                         }
                         if enc.is_null() {
                             break;
@@ -4069,7 +4223,14 @@ mod platform {
                         cur_fps = want_fps;
                         cur_br = want_br;
                         cur_super = want_super;
-                        force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if let Ok(mut subs) = hub.subscribers.lock() {
+                            for s in subs.iter_mut() {
+                                s.waiting_for_idr = true;
+                            }
+                        }
+                        hub.force_idr_global
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        need_idr = true;
                     } else if want_br != cur_br {
                         // SAFETY: Live bitrate adjustment on active encoder handle.
                         unsafe {
@@ -4078,12 +4239,6 @@ mod platform {
                         cur_br = want_br;
                     }
 
-                    if pending_deferred_idr && last_drop_idr.elapsed() >= Duration::from_secs(1) {
-                        pending_deferred_idr = false;
-                        last_drop_idr = Instant::now();
-                        force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let need_idr = force_idr.swap(false, std::sync::atomic::Ordering::Relaxed);
                     let timeout_ms = (1000 / cur_fps).clamp(2, 33);
                     // SAFETY: `enc` is non-null and `out_buf` has `out_buf.len()` writable bytes.
                     let n = unsafe {
@@ -4097,42 +4252,55 @@ mod platform {
                     };
                     if n > 0 {
                         let frame_slice = &out_buf[..n as usize];
-                        let frame_is_idr = need_idr || is_annexb_idr(frame_slice);
-                        if waiting_for_recovery_idr && !frame_is_idr {
-                            // Never forward orphaned P-frames after a queue drop against a 5-min GOP;
-                            // wait cleanly until the debounced recovery IDR is produced.
-                            if !pending_deferred_idr && last_drop_idr.elapsed() >= Duration::from_secs(1) {
-                                last_drop_idr = Instant::now();
-                                force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        } else {
-                            let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                            let payload = frame_slice.to_vec();
-                            match tx.try_send((seq, FRAME_TYPE_H264, payload)) {
-                                Ok(()) => {
-                                    if frame_is_idr {
-                                        waiting_for_recovery_idr = false;
-                                        pending_deferred_idr = false;
+                        let frame_is_idr = is_annexb_idr(frame_slice);
+                        if need_idr && !frame_is_idr {
+                            hub.force_idr_global
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if let Ok(mut subs) = hub.subscribers.lock() {
+                            for s in subs.iter_mut() {
+                                if s.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if s.waiting_for_idr && !frame_is_idr {
+                                    if !s.pending_deferred_idr
+                                        && s.last_drop_idr.elapsed() >= Duration::from_secs(1)
+                                    {
+                                        s.last_drop_idr = Instant::now();
+                                        hub.force_idr_global
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    continue;
+                                }
+                                let seq = s
+                                    .next_seq
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                match s.tx.try_send((seq, FRAME_TYPE_H264, frame_slice.to_vec())) {
+                                    Ok(()) => {
+                                        if frame_is_idr {
+                                            s.waiting_for_idr = false;
+                                            s.pending_deferred_idr = false;
+                                        }
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        s.waiting_for_idr = true;
+                                        if s.last_drop_idr.elapsed() >= Duration::from_secs(1) {
+                                            s.last_drop_idr = Instant::now();
+                                            s.pending_deferred_idr = false;
+                                            hub.force_idr_global
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                        } else {
+                                            s.pending_deferred_idr = true;
+                                        }
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        s.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                                     }
                                 }
-                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                    // Always gate subsequent P-frames until a recovery IDR succeeds,
-                                    // while debouncing IDR emission to >= 1.0s to prevent stutter storms.
-                                    waiting_for_recovery_idr = true;
-                                    if last_drop_idr.elapsed() >= Duration::from_secs(1) {
-                                        last_drop_idr = Instant::now();
-                                        pending_deferred_idr = false;
-                                        force_idr.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    } else {
-                                        pending_deferred_idr = true;
-                                    }
-                                }
-                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                             }
                         }
-                        // Exact Bresenham nanosecond cadence (e.g. 8_333_333.33 ns at 120Hz)
-                        // anchored to a monotonic schedule rather than post-VBlank relative sleep
-                        // to eliminate periodic beat-frequency frame drops.
+                        // Exact Bresenham nanosecond cadence anchored to a monotonic schedule.
                         let fps64 = u64::from(cur_fps.max(15));
                         let base_ns = 1_000_000_000u64 / fps64;
                         let rem_ns = 1_000_000_000u64 % fps64;
@@ -4145,7 +4313,9 @@ mod platform {
                         };
                         let step_ns = base_ns + extra_ns;
                         let now_ns = pace_epoch.elapsed().as_nanos() as u64;
-                        if next_deadline_ns == 0 || now_ns > next_deadline_ns.saturating_add(step_ns * 2) {
+                        if next_deadline_ns == 0
+                            || now_ns > next_deadline_ns.saturating_add(step_ns * 2)
+                        {
                             next_deadline_ns = now_ns.saturating_add(step_ns);
                         } else {
                             next_deadline_ns = next_deadline_ns.saturating_add(step_ns);
@@ -4163,22 +4333,32 @@ mod platform {
                                 }
                             }
                         }
-                    } else if n < 0 {
-                        std::thread::sleep(Duration::from_millis(10));
-                    } else if frame_start.elapsed() < Duration::from_millis(1) {
-                        // Kernel hi-res timer sleep (1ms, ~0% CPU, never 15.6ms) when screen is idle.
-                        if let Some(pace_fn) = pace_us_fn {
-                            // SAFETY: High-resolution 1ms waitable timer sleep (no busy-spin).
-                            unsafe {
-                                pace_fn(1000);
+                    } else {
+                        if need_idr {
+                            hub.force_idr_global
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if n < 0 {
+                            std::thread::sleep(Duration::from_millis(10));
+                        } else if frame_start.elapsed() < Duration::from_millis(1) {
+                            if let Some(pace_fn) = pace_us_fn {
+                                // SAFETY: High-resolution 1ms waitable timer sleep (no busy-spin).
+                                unsafe {
+                                    pace_fn(1000);
+                                }
+                            } else {
+                                std::thread::sleep(Duration::from_millis(1));
                             }
-                        } else {
-                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                 }
 
-                // Reset capture bounds and destroy encoder (triggers Super Screen automatic rollback!).
+                // Fallback cleanup if the loop exited due to encoder rebuild failure:
+                // destroy DXGI handle before clearing hub slot so reconnects never race.
+                let mut slot = match shared_h264_hub_slot().lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
                 CAP_ORIGIN_X.store(0, std::sync::atomic::Ordering::Relaxed);
                 CAP_ORIGIN_Y.store(0, std::sync::atomic::Ordering::Relaxed);
                 CAP_WIDTH.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -4189,8 +4369,30 @@ mod platform {
                         destroy_fn(enc);
                     }
                 }
+                if let Some(cur_hub) = slot.as_ref() {
+                    if Arc::ptr_eq(cur_hub, &hub) {
+                        *slot = None;
+                    }
+                }
+                drop(slot);
             })
-            .ok()
+            .is_ok();
+
+        if !spawned {
+            if let Ok(mut slot) = shared_h264_hub_slot().lock() {
+                if let Some(cur_hub) = slot.as_ref() {
+                    if Arc::ptr_eq(cur_hub, &hub) {
+                        *slot = None;
+                    }
+                }
+            }
+            // SAFETY: Clean up native encoder handle if spawning the hub thread failed.
+            unsafe {
+                destroy_fn(initial_enc_addr as *mut c_void);
+            }
+            return false;
+        }
+        true
     }
 
     /// Triggers Windows `SendSAS(FALSE)` (`Ctrl+Alt+Del`) directly when running privileged, or
@@ -4355,8 +4557,8 @@ mod platform {
         _force_idr: Arc<std::sync::atomic::AtomicBool>,
         _next_seq: Arc<std::sync::atomic::AtomicU64>,
         _tx: tokio::sync::mpsc::Sender<(u64, u8, Vec<u8>)>,
-    ) -> Option<std::thread::JoinHandle<()>> {
-        None
+    ) -> bool {
+        false
     }
 
     pub fn active_drop_directory() -> Option<std::path::PathBuf> {

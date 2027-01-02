@@ -1234,8 +1234,6 @@ class _SidebarDeviceTile extends StatelessWidget {
       isCloudPeer: host.isCloudPeer,
     );
     final displayTitle = controller.resolvedDisplayName(host);
-    final rttMs = controller.effectiveRttMsForHost(host);
-    final rttLabel = formatHostLatencyLabel(isOnline: host.isOnline, rttHintMs: rttMs);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
@@ -1294,17 +1292,6 @@ class _SidebarDeviceTile extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (host.isOnline) ...<Widget>[
-                  const SizedBox(width: 4),
-                  Text(
-                    rttLabel,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: hostLatencyColor(isOnline: host.isOnline, rttHintMs: rttMs),
-                    ),
-                  ),
-                ],
               ],
             ),
           ),
@@ -1397,10 +1384,6 @@ class _UuDeviceDetailPane extends StatelessWidget {
     final isMobileClientOnly = isNonControllableMobileHost(host, controller);
     final customNote = controller.deviceNoteForHost(host);
     final resolvedTitle = customNote ?? host.displayName;
-    final rttMs = controller.effectiveRttMsForHost(host);
-    final rttLabel = formatHostLatencyLabel(isOnline: host.isOnline, rttHintMs: rttMs);
-    final rttQuality = hostLatencyQualityLabel(isOnline: host.isOnline, rttHintMs: rttMs);
-    final rttColor = hostLatencyColor(isOnline: host.isOnline, rttHintMs: rttMs);
     final presetSummary =
         '${controller.followHostResolution ? '跟随被控端' : '${controller.streamConfig.width}×${controller.streamConfig.height}'} · ${controller.streamConfig.fps} FPS';
     final endpointText = host.isCloudPeer
@@ -1427,7 +1410,7 @@ class _UuDeviceDetailPane extends StatelessWidget {
                 children: <Widget>[
                   // Top-left interactive status capsule with Tooltip & comfortable padding
                   Tooltip(
-                    message: guide.tooltipWithLatency(rttMs),
+                    message: guide.tooltipWithRefreshHint(),
                     child: Material(
                       color: const Color(0xFF111827),
                       borderRadius: BorderRadius.circular(20),
@@ -1537,7 +1520,7 @@ class _UuDeviceDetailPane extends StatelessWidget {
                   ),
                   // Single consolidated refresh status button (always flush-right)
                   Tooltip(
-                    message: '刷新设备在线状态与延迟',
+                    message: '刷新设备在线状态',
                     child: OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
                         foregroundColor: const Color(0xFF1E293B),
@@ -1644,14 +1627,12 @@ class _UuDeviceDetailPane extends StatelessWidget {
                                   ),
                                 ),
                               ),
-                              // Top-right live latency indicator pill
+                              // Top-right online status pill (home page shows online state only)
                               Positioned(
                                 top: 14,
                                 right: 16,
                                 child: Tooltip(
-                                  message: host.isOnline
-                                      ? '实时参考延迟：$rttLabel（$rttQuality）'
-                                      : '设备当前离线，暂无延迟数据',
+                                  message: guide.tooltip,
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                                     decoration: BoxDecoration(
@@ -1663,15 +1644,13 @@ class _UuDeviceDetailPane extends StatelessWidget {
                                       mainAxisSize: MainAxisSize.min,
                                       children: <Widget>[
                                         Icon(
-                                          Icons.speed_rounded,
-                                          size: 13.5,
-                                          color: host.isOnline
-                                              ? guide.darkSurfaceDotColor
-                                              : const Color(0xFFCBD5E1),
+                                          Icons.circle,
+                                          size: 8,
+                                          color: guide.darkSurfaceDotColor,
                                         ),
-                                        const SizedBox(width: 5),
+                                        const SizedBox(width: 6),
                                         Text(
-                                          host.isOnline ? '$rttLabel · $rttQuality' : '离线',
+                                          guide.shortLabel,
                                           style: const TextStyle(
                                             color: Colors.white,
                                             fontSize: 11.5,
@@ -1974,33 +1953,32 @@ class _UuDeviceDetailPane extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             const Text(
-                              '参考延迟',
+                              '在线状态',
                               style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                             ),
                             const SizedBox(height: 4),
                             Row(
                               children: <Widget>[
-                                Text(
-                                  rttLabel,
-                                  style: TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: rttColor,
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: guide.dotColor,
+                                    shape: BoxShape.circle,
                                   ),
                                 ),
                                 const SizedBox(width: 6),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                                  decoration: BoxDecoration(
-                                    color: rttColor.withValues(alpha: 0.12),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
+                                Flexible(
                                   child: Text(
-                                    rttQuality,
+                                    guide.summaryLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: rttColor,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: host.isOnline
+                                          ? const Color(0xFF0F172A)
+                                          : const Color(0xFF64748B),
                                     ),
                                   ),
                                 ),

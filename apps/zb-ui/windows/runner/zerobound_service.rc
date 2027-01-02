@@ -5,8 +5,8 @@
 IDI_APP_ICON ICON "resources\\app_icon.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,1,5,0
+ PRODUCTVERSION 0,1,5,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ZeroBound"
             VALUE "FileDescription", "ZeroBound Service"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.1.5.0"
             VALUE "InternalName", "zb-service"
             VALUE "LegalCopyright", "Copyright (C) ZeroBound"
             VALUE "OriginalFilename", "zb-service.exe"
             VALUE "ProductName", "ZeroBound"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.1.5.0"
         END
     END
     BLOCK "VarFileInfo"
