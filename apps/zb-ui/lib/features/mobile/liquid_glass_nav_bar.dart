@@ -21,17 +21,22 @@ class LiquidGlassNavItem {
   final bool showBadge;
 }
 
-/// Interactive CoolApk / iOS 26 style Liquid Glass floating bottom navigation bar.
+/// Interactive iOS 26 / CoolApk style Liquid Glass floating bottom navigation bar.
 ///
 /// Key optical & tactile properties:
-/// - Translucent frosted floating glass dock (`BackdropFilter` + subtle specular rim).
-/// - Press-and-hold (long press) or horizontal swipe lifts a crystal-clear magnifying
-///   glass droplet (`1.0 -> 1.18x`) that smoothly tracks the finger across all tabs with
-///   velocity-driven liquid stretch/squish, spring settle physics, and selection haptics.
-/// - Magnifies the underlying icons & labels directly inside the moving glass lens,
-///   framed by a custom GLSL `FragmentShader` (`assets/shaders/liquid_glass.frag`)
-///   rendering Fresnel specular arcs & prismatic cyan/mint/gold/violet chromatic dispersion
-///   (with a pure-Canvas prismatic fallback when shaders are unavailable).
+/// - Translucent frosted floating glass dock (`BackdropFilter` + subtle specular rim) so
+///   scrolling cards and colors softly bleed through the glass bar.
+/// - Always-alive refractive crystal glass droplet powered by Impeller's
+///   `ui.ImageFilter.shader` (`assets/shaders/liquid_glass.frag`) which samples the real
+///   backdrop (`sampler2D uTexture`) with Snell curved-bevel lens refraction, convex
+///   magnification, and true 3-channel RGB chromatic dispersion (with a clean blur +
+///   prismatic Canvas fallback when shader image filters are unavailable).
+/// - Underdamped iOS 26 Q-弹 jelly spring physics:
+///   - Press-down tactile squash (`_jellyController`),
+///   - Elastic release swell & vertical/horizontal wobble (`damping: 10.5`),
+///   - Bouncy underdamped horizontal glide with overshoot & velocity stretch (`damping: 14.0`),
+///   - Full long-press and horizontal swipe drag across tabs with rubber-band edge resist
+///     and crisp selection haptics.
 /// - Preserves strict single-selection mutual exclusion (only one glass droplet exists).
 class LiquidGlassNavBar extends StatefulWidget {
   const LiquidGlassNavBar({
@@ -65,6 +70,7 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   late final AnimationController _posController;
   late final AnimationController _liftController;
   late final AnimationController _velocityController;
+  late final AnimationController _jellyController;
 
   ui.FragmentProgram? _program;
   bool _isDragging = false;
@@ -73,10 +79,26 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   double _lastDragLocalDx = 0.0;
   double _dockInnerWidth = 1.0;
 
+  // Underdamped iOS 26 Q-弹 spring curves (noticeable bouncy overshoot & jelly settle)
   static const SpringDescription _slideSpring = SpringDescription(
-    mass: 0.9,
-    stiffness: 340.0,
-    damping: 24.0,
+    mass: 1.0,
+    stiffness: 380.0,
+    damping: 14.0,
+  );
+  static const SpringDescription _liftSpring = SpringDescription(
+    mass: 0.95,
+    stiffness: 420.0,
+    damping: 13.5,
+  );
+  static const SpringDescription _jellySpring = SpringDescription(
+    mass: 0.85,
+    stiffness: 520.0,
+    damping: 10.5,
+  );
+  static const SpringDescription _velocityDecaySpring = SpringDescription(
+    mass: 1.0,
+    stiffness: 240.0,
+    damping: 13.0,
   );
 
   int get _clampedSelectedIndex {
@@ -93,12 +115,15 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
       vsync: this,
       value: initIdx.toDouble(),
     );
-    _liftController = AnimationController(
+    _liftController = AnimationController.unbounded(
       vsync: this,
-      duration: const Duration(milliseconds: 220),
-      reverseDuration: const Duration(milliseconds: 260),
+      value: 0.0,
     );
     _velocityController = AnimationController.unbounded(
+      vsync: this,
+      value: 0.0,
+    );
+    _jellyController = AnimationController.unbounded(
       vsync: this,
       value: 0.0,
     );
@@ -127,7 +152,10 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   void didUpdateWidget(covariant LiquidGlassNavBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!_isDragging && oldWidget.selectedIndex != widget.selectedIndex) {
-      _animateToIndex(_clampedSelectedIndex);
+      final nextIdx = _clampedSelectedIndex;
+      final delta = nextIdx.toDouble() - _posController.value;
+      _animateToIndex(nextIdx, velocityTabsPerSec: (delta * 2.4).clamp(-6.0, 6.0));
+      _kickJelly(velocity: 5.5);
     }
     if (widget.items.isNotEmpty && _posController.value > widget.items.length - 1) {
       _posController.value = (widget.items.length - 1).toDouble();
@@ -139,46 +167,83 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     _posController.dispose();
     _liftController.dispose();
     _velocityController.dispose();
+    _jellyController.dispose();
     super.dispose();
+  }
+
+  void _springLiftTo(double target, {double velocity = 0.0}) {
+    final sim = SpringSimulation(
+      _liftSpring,
+      _liftController.value,
+      target,
+      velocity,
+    );
+    unawaited(_liftController.animateWith(sim));
+  }
+
+  void _kickJelly({double? from, double target = 0.0, double velocity = 0.0}) {
+    final start = from ?? _jellyController.value;
+    final sim = SpringSimulation(
+      _jellySpring,
+      start,
+      target,
+      velocity,
+    );
+    unawaited(_jellyController.animateWith(sim));
   }
 
   void _animateToIndex(int targetIndex, {double velocityTabsPerSec = 0.0}) {
     final target = targetIndex.toDouble();
+    final delta = target - _posController.value;
     final sim = SpringSimulation(
       _slideSpring,
       _posController.value,
       target,
-      velocityTabsPerSec.clamp(-10.0, 10.0),
+      velocityTabsPerSec.clamp(-12.0, 12.0),
     );
     unawaited(_posController.animateWith(sim));
-    _decayVelocity();
-  }
 
-  void _decayVelocity() {
+    // Inject horizontal stretch impulse along travel direction so taps stretch like liquid!
+    final travelImpulse = (delta.clamp(-2.0, 2.0) * 0.45 + velocityTabsPerSec * 0.08)
+        .clamp(-1.0, 1.0);
     _dragVelocity = 0.0;
-    final sim = SpringSimulation(
-      const SpringDescription(mass: 1.0, stiffness: 260.0, damping: 18.0),
-      _velocityController.value,
+    final velSim = SpringSimulation(
+      _velocityDecaySpring,
+      travelImpulse,
       0.0,
       0.0,
     );
-    unawaited(_velocityController.animateWith(sim));
+    unawaited(_velocityController.animateWith(velSim));
   }
 
   double _dxToFloatIndex(double localDx) {
     final count = widget.items.length;
     if (count <= 1 || _dockInnerWidth <= 1.0) return 0.0;
     final itemW = _dockInnerWidth / count;
-    // Allow subtle rubber-band overscroll (0.18 tab) at outer edges, matching CoolApk feel.
+    // Rubber-band overscroll at outer edges for authentic iOS / CoolApk elasticity.
     final raw = (localDx - itemW * 0.5) / itemW;
     final maxIdx = (count - 1).toDouble();
     if (raw < 0.0) {
-      return raw * 0.25;
+      return raw * 0.28;
     }
     if (raw > maxIdx) {
-      return maxIdx + (raw - maxIdx) * 0.25;
+      return maxIdx + (raw - maxIdx) * 0.28;
     }
     return raw;
+  }
+
+  void _handleTapDown(double localDx) {
+    if (widget.items.isEmpty) return;
+    // Tactile press-down squash & instant glass swell anticipation.
+    _kickJelly(target: -0.26, velocity: -4.5);
+    _springLiftTo(0.55, velocity: 4.5);
+  }
+
+  void _handleTapCancel() {
+    if (!_isDragging) {
+      _springLiftTo(0.0, velocity: -2.0);
+      _kickJelly(target: 0.0, velocity: 4.0);
+    }
   }
 
   void _beginInteractiveDrag(double localDx) {
@@ -188,11 +253,14 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     _posController.stop();
     _velocityController.stop();
     final target = _dxToFloatIndex(localDx);
-    _posController.value = target;
+    final sim = SpringSimulation(_slideSpring, _posController.value, target, 0.0);
+    unawaited(_posController.animateWith(sim));
     final idx = target.round().clamp(0, widget.items.length - 1);
     _lastHapticIndex = idx;
     unawaited(HapticFeedback.lightImpact());
-    unawaited(_liftController.animateTo(1.0, curve: Curves.easeOutBack));
+    // Lush Q-弹 pop into lifted magnifying glass droplet
+    _springLiftTo(1.0, velocity: 6.0);
+    _kickJelly(target: 0.0, velocity: 5.5);
   }
 
   void _updateInteractiveDrag(double localDx, {double? explicitDeltaDx}) {
@@ -200,16 +268,19 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     final deltaDx = explicitDeltaDx ?? (localDx - _lastDragLocalDx);
     _lastDragLocalDx = localDx;
     final nextPos = _dxToFloatIndex(localDx);
+    _posController.stop();
     _posController.value = nextPos;
     final itemW = (_dockInnerWidth / widget.items.length).clamp(24.0, 400.0);
-    final instantNormVel = (deltaDx / itemW * 6.5).clamp(-1.0, 1.0);
-    _dragVelocity = _dragVelocity * 0.55 + instantNormVel * 0.45;
+    final instantNormVel = (deltaDx / itemW * 7.5).clamp(-1.0, 1.0);
+    _dragVelocity = _dragVelocity * 0.52 + instantNormVel * 0.48;
     _velocityController.value = _dragVelocity;
 
     final nearest = nextPos.round().clamp(0, widget.items.length - 1);
     if (nearest != _lastHapticIndex) {
       _lastHapticIndex = nearest;
       unawaited(HapticFeedback.selectionClick());
+      // Subtle jelly ripple each time the droplet glides over a new tab!
+      _kickJelly(target: 0.0, velocity: 3.2);
     }
   }
 
@@ -220,10 +291,11 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     final itemW = (_dockInnerWidth / count).clamp(24.0, 400.0);
     final tabsPerSec = pxPerSec / itemW;
     // Project slightly along flick direction so quick flicks advance cleanly.
-    final projected = _posController.value + (tabsPerSec * 0.06).clamp(-0.45, 0.45);
+    final projected = _posController.value + (tabsPerSec * 0.065).clamp(-0.48, 0.48);
     final targetIdx = projected.round().clamp(0, count - 1);
 
-    unawaited(_liftController.animateTo(0.0, curve: Curves.easeOutCubic));
+    _springLiftTo(0.0, velocity: -3.0);
+    _kickJelly(target: 0.0, velocity: -6.2);
     _animateToIndex(targetIdx, velocityTabsPerSec: tabsPerSec);
 
     if (targetIdx != _clampedSelectedIndex) {
@@ -237,19 +309,38 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     final count = widget.items.length;
     final itemW = (_dockInnerWidth / count).clamp(1.0, 1000.0);
     final idx = (localDx / itemW).floor().clamp(0, count - 1);
+    final travel = idx.toDouble() - _posController.value;
     unawaited(HapticFeedback.selectionClick());
-    // Trigger a brief subtle glass swell pulse even on taps.
-    unawaited(
-      _liftController.animateTo(0.45, duration: const Duration(milliseconds: 110)).then((_) {
-        if (mounted && !_isDragging) {
-          unawaited(_liftController.animateTo(0.0, curve: Curves.easeOutCubic));
-        }
-      }),
-    );
-    _animateToIndex(idx);
+
+    // Authentic iOS 26 Q-弹 pop: elastic upward swell + bouncy settle!
+    _springLiftTo(0.0, velocity: 7.5);
+    _kickJelly(target: 0.0, velocity: 6.8);
+    _animateToIndex(idx, velocityTabsPerSec: (travel * 2.8).clamp(-7.5, 7.5));
     if (idx != _clampedSelectedIndex) {
       widget.onSelected(idx);
     }
+  }
+
+  ui.ImageFilter _buildDropletBackdropFilter({
+    required double lift,
+    required double velocity,
+    required double radiusRatio,
+  }) {
+    final prog = _program;
+    if (prog != null && ui.ImageFilter.isShaderFilterSupported) {
+      final shader = prog.fragmentShader();
+      // Indices 0..1 (uSize) and sampler 0 (uTexture) are auto-populated by Impeller.
+      shader
+        ..setFloat(2, lift.clamp(0.0, 1.25))
+        ..setFloat(3, velocity.clamp(-1.0, 1.0))
+        ..setFloat(4, radiusRatio.clamp(0.08, 0.5))
+        ..setFloat(5, widget.accentColor.r)
+        ..setFloat(6, widget.accentColor.g)
+        ..setFloat(7, widget.accentColor.b);
+      return ui.ImageFilter.shader(shader);
+    }
+    final sigma = 1.8 + lift.clamp(0.0, 1.0) * 2.4;
+    return ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma);
   }
 
   @override
@@ -262,6 +353,8 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     final innerRadius = rawInner < 14.0
         ? (widget.borderRadius < 14.0 ? widget.borderRadius : 14.0)
         : rawInner;
+    final bool useRealShaderRefraction =
+        _program != null && ui.ImageFilter.isShaderFilterSupported;
 
     return MediaQuery.withClampedTextScaling(
       minScaleFactor: 0.85,
@@ -276,6 +369,10 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
 
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
+            onTapDown: (TapDownDetails details) {
+              _handleTapDown(details.localPosition.dx - dockPadding);
+            },
+            onTapCancel: _handleTapCancel,
             onTapUp: (TapUpDetails details) {
               _handleTapAt(details.localPosition.dx - dockPadding);
             },
@@ -306,51 +403,60 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                 _posController,
                 _liftController,
                 _velocityController,
+                _jellyController,
               ]),
               builder: (BuildContext context, Widget? child) {
                 final pos = _posController.value;
-                final lift = _liftController.value.clamp(0.0, 1.25);
+                final rawLift = _liftController.value;
+                final lift = rawLift.clamp(-0.08, 1.35);
+                final liftPos = lift.clamp(0.0, 1.25);
                 final vel = _velocityController.value.clamp(-1.0, 1.0);
                 final speed = vel.abs();
+                final jelly = _jellyController.value.clamp(-0.45, 0.45);
 
-                // Active visual index follows the glass droplet live while dragging.
+                // Active visual index follows the glass droplet live while gliding/dragging.
                 final activeVisualIdx = pos.round().clamp(0, widget.items.length - 1);
 
-                // CoolApk-style magnifying glass droplet geometry:
-                // swells smoothly on press/drag (overflowing dock slightly) and stretches
-                // horizontally with swipe velocity before springing back.
-                final stretchX = 1.0 + lift * 0.14 + speed * 0.12;
-                final stretchY = 1.0 + lift * 0.24 - speed * 0.06;
+                // Authentic iOS 26 Q-弹 volume-preserving squash-and-stretch geometry:
+                // - Negative jelly (press down) widens X and flattens Y;
+                // - Positive jelly (release bounce) swells Y and tightens X;
+                // - Horizontal swipe velocity stretches X and slims Y like liquid mercury;
+                // - Lift swells the crystal droplet beyond the dock edges!
+                final stretchX =
+                    (1.0 + liftPos * 0.16 + speed * 0.17 - jelly * 0.16).clamp(0.84, 1.42);
+                final stretchY =
+                    (1.0 + liftPos * 0.28 - speed * 0.09 + jelly * 0.22).clamp(0.80, 1.46);
                 final dropletW = itemWidth * stretchX;
                 final dropletH = innerHeight * stretchY;
                 final dropletCenterX = dockPadding + (pos + 0.5) * itemWidth;
                 final dropletLeft = dropletCenterX - dropletW * 0.5;
                 final dropletTop = (widget.height - dropletH) * 0.5;
-                final dropletRadius = math.min(dropletH * 0.5, innerRadius + lift * 6.0);
+                final dropletRadius = math.min(dropletH * 0.5, innerRadius + liftPos * 6.5);
+                final radiusRatio = dropletRadius / math.max(1.0, dropletH);
 
-                // Optical magnification factor inside the glass lens (1.0 resting -> 1.18 dragged)
-                final lensMag = 1.0 + lift * 0.18;
+                // Fallback optical magnification factor when shader filter is unavailable
+                final fallbackLensMag = 1.0 + 0.04 + liftPos * 0.16 + jelly * 0.05;
 
                 return SizedBox(
                   height: widget.height,
                   child: Stack(
                     clipBehavior: Clip.none,
                     children: <Widget>[
-                      // 1. Translucent Frosted Floating Dock Base
+                      // 1. Clearer Translucent Frosted Floating Dock Base
                       Positioned.fill(
                         child: DecoratedBox(
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(widget.borderRadius),
                             boxShadow: <BoxShadow>[
                               BoxShadow(
-                                color: const Color(0xFF0F172A).withValues(alpha: 0.10),
+                                color: const Color(0xFF0F172A).withValues(alpha: 0.11),
                                 blurRadius: 28,
                                 spreadRadius: -2,
                                 offset: const Offset(0, 10),
                               ),
                               BoxShadow(
-                                color: widget.accentColor.withValues(alpha: 0.06),
-                                blurRadius: 12,
+                                color: widget.accentColor.withValues(alpha: 0.07),
+                                blurRadius: 14,
                                 offset: const Offset(0, 2),
                               ),
                             ],
@@ -358,7 +464,7 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(widget.borderRadius),
                             child: BackdropFilter(
-                              filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                              filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
                               child: CustomPaint(
                                 foregroundPainter: _LiquidGlassDockRimPainter(
                                   radius: widget.borderRadius,
@@ -370,9 +476,9 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                                       begin: Alignment.topCenter,
                                       end: Alignment.bottomCenter,
                                       colors: <Color>[
-                                        Colors.white.withValues(alpha: 0.78),
-                                        const Color(0xFFF8FAFF).withValues(alpha: 0.64),
-                                        const Color(0xFFEEF4FC).withValues(alpha: 0.72),
+                                        Colors.white.withValues(alpha: 0.64),
+                                        const Color(0xFFF6FAFF).withValues(alpha: 0.50),
+                                        const Color(0xFFECF3FC).withValues(alpha: 0.60),
                                       ],
                                       stops: const <double>[0.0, 0.52, 1.0],
                                     ),
@@ -384,16 +490,17 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                         ),
                       ),
 
-                      // 2. Resting subtle pill backing (fades out cleanly as the crystal lens lifts)
-                      if (lift < 0.85)
+                      // 2. Subtle Resting Accent Glow Under Active Tab (fades smoothly as glass lifts)
+                      if (liftPos < 0.75)
                         Positioned(
-                          left: dockPadding + pos.clamp(0.0, (widget.items.length - 1).toDouble()) * itemWidth,
+                          left: dockPadding +
+                              pos.clamp(0.0, (widget.items.length - 1).toDouble()) * itemWidth,
                           top: dockPadding,
                           width: itemWidth,
                           height: innerHeight,
                           child: IgnorePointer(
                             child: Opacity(
-                              opacity: (1.0 - lift * 1.15).clamp(0.0, 1.0),
+                              opacity: (1.0 - liftPos * 1.25).clamp(0.0, 1.0),
                               child: DecoratedBox(
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(innerRadius),
@@ -401,13 +508,9 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                                     begin: Alignment.topLeft,
                                     end: Alignment.bottomRight,
                                     colors: <Color>[
-                                      widget.accentColor.withValues(alpha: 0.14),
-                                      widget.accentColor.withValues(alpha: 0.08),
+                                      widget.accentColor.withValues(alpha: 0.12),
+                                      widget.accentColor.withValues(alpha: 0.05),
                                     ],
-                                  ),
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.85),
-                                    width: 0.9,
                                   ),
                                 ),
                               ),
@@ -415,7 +518,8 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                           ),
                         ),
 
-                      // 3. Base Tab Row (cleanly rendered over frosted dock)
+                      // 3. Base Tab Row (painted underneath the droplet so Impeller ImageFilter.shader
+                      //    captures and optically refracts/magnifies these live icons & labels!)
                       Positioned(
                         left: dockPadding,
                         right: dockPadding,
@@ -427,83 +531,99 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                         ),
                       ),
 
-                      // 4. Interactive Magnifying Liquid Glass Droplet (CoolApk lens + chromatic rim)
-                      if (lift > 0.01)
-                        Positioned(
-                          left: dropletLeft,
-                          top: dropletTop,
-                          width: dropletW,
-                          height: dropletH,
-                          child: IgnorePointer(
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(dropletRadius),
-                                boxShadow: <BoxShadow>[
-                                  BoxShadow(
-                                    color: const Color(0xFF0F172A).withValues(alpha: 0.16 * lift.clamp(0.0, 1.0)),
-                                    blurRadius: 18 * lift + 6,
-                                    spreadRadius: -1,
-                                    offset: Offset(vel * 3.0, 6 * lift + 2),
+                      // 4. Always-Alive Real Optical Refraction Liquid Glass Droplet
+                      Positioned(
+                        left: dropletLeft,
+                        top: dropletTop,
+                        width: dropletW,
+                        height: dropletH,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(dropletRadius),
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: const Color(0xFF0F172A).withValues(
+                                    alpha: 0.06 + 0.14 * liftPos.clamp(0.0, 1.0),
                                   ),
-                                  BoxShadow(
-                                    color: widget.accentColor.withValues(alpha: 0.18 * lift.clamp(0.0, 1.0)),
-                                    blurRadius: 14,
-                                    offset: const Offset(0, 2),
-                                  ),
-                                ],
-                              ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(dropletRadius),
-                                child: Stack(
-                                  children: <Widget>[
-                                    // Subtle refractive backdrop blur inside the droplet
-                                    Positioned.fill(
-                                      child: BackdropFilter(
-                                        filter: ui.ImageFilter.blur(
-                                          sigmaX: 2.5 + lift * 2.0,
-                                          sigmaY: 2.5 + lift * 2.0,
-                                        ),
-                                        child: ColoredBox(
-                                          color: Colors.white.withValues(alpha: 0.18),
-                                        ),
-                                      ),
-                                    ),
-                                    // Magnified copy of the underlying tab row aligned to the droplet's center
-                                    Positioned(
-                                      left: dockPadding - dropletLeft,
-                                      top: dockPadding - dropletTop,
-                                      width: innerW,
-                                      height: innerHeight,
-                                      child: Transform(
-                                        alignment: Alignment(
-                                          ((dropletCenterX - dockPadding) / innerW) * 2.0 - 1.0,
-                                          0.0,
-                                        ),
-                                        transform: Matrix4.diagonal3Values(lensMag, lensMag, 1.0),
-                                        child: _buildTabRow(
-                                          activeVisualIdx: activeVisualIdx,
-                                          inLens: true,
-                                        ),
-                                      ),
-                                    ),
-                                    // GLSL Fresnel + chromatic dispersion rainbow rim overlay
-                                    Positioned.fill(
-                                      child: CustomPaint(
-                                        painter: _LiquidGlassDropletOpticalPainter(
-                                          program: _program,
-                                          lift: lift.clamp(0.0, 1.0),
-                                          velocity: vel,
-                                          radius: dropletRadius,
-                                          accentColor: widget.accentColor,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
+                                  blurRadius: 10 + 16 * liftPos,
+                                  spreadRadius: -1,
+                                  offset: Offset(vel * 3.5, 3 + 6 * liftPos),
                                 ),
-                              ),
+                                BoxShadow(
+                                  color: widget.accentColor.withValues(
+                                    alpha: 0.08 + 0.16 * liftPos.clamp(0.0, 1.0),
+                                  ),
+                                  blurRadius: 14,
+                                  offset: const Offset(0, 2),
+                                ),
+                              ],
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(dropletRadius),
+                              child: useRealShaderRefraction
+                                  // Impeller Real Optical Snell Refraction + RGB Dispersion Filter
+                                  ? BackdropFilter(
+                                      filter: _buildDropletBackdropFilter(
+                                        lift: liftPos,
+                                        velocity: vel,
+                                        radiusRatio: radiusRatio,
+                                      ),
+                                      child: const SizedBox.expand(),
+                                    )
+                                  // Non-Impeller graceful fallback: frosted lens + magnified tab row + prism rim
+                                  : Stack(
+                                      children: <Widget>[
+                                        Positioned.fill(
+                                          child: BackdropFilter(
+                                            filter: _buildDropletBackdropFilter(
+                                              lift: liftPos,
+                                              velocity: vel,
+                                              radiusRatio: radiusRatio,
+                                            ),
+                                            child: ColoredBox(
+                                              color: Colors.white.withValues(
+                                                alpha: 0.14 + 0.08 * liftPos.clamp(0.0, 1.0),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        Positioned(
+                                          left: dockPadding - dropletLeft,
+                                          top: dockPadding - dropletTop,
+                                          width: innerW,
+                                          height: innerHeight,
+                                          child: Transform(
+                                            alignment: Alignment(
+                                              ((dropletCenterX - dockPadding) / innerW) * 2.0 -
+                                                  1.0,
+                                              0.0,
+                                            ),
+                                            transform: Matrix4.diagonal3Values(
+                                              fallbackLensMag,
+                                              fallbackLensMag,
+                                              1.0,
+                                            ),
+                                            child: _buildTabRow(
+                                              activeVisualIdx: activeVisualIdx,
+                                              inLens: true,
+                                            ),
+                                          ),
+                                        ),
+                                        Positioned.fill(
+                                          child: CustomPaint(
+                                            painter: _LiquidGlassFallbackRimPainter(
+                                              lift: (0.28 + liftPos * 0.72).clamp(0.0, 1.0),
+                                              radius: dropletRadius,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                             ),
                           ),
                         ),
+                      ),
                     ],
                   ),
                 );
@@ -607,48 +727,24 @@ class _LiquidGlassTabItem extends StatelessWidget {
   }
 }
 
-/// Paints the optical Fresnel + prismatic chromatic-dispersion glass droplet using
-/// our GLSL `FragmentShader` (`assets/shaders/liquid_glass.frag`), with a rich
-/// multi-layer Canvas prismatic fallback if the shader program is unavailable.
-class _LiquidGlassDropletOpticalPainter extends CustomPainter {
-  const _LiquidGlassDropletOpticalPainter({
-    required this.program,
+/// Pure-Canvas prismatic chromatic dispersion + specular glass fallback when
+/// `ui.ImageFilter.isShaderFilterSupported` is unavailable (non-Impeller backends).
+class _LiquidGlassFallbackRimPainter extends CustomPainter {
+  const _LiquidGlassFallbackRimPainter({
     required this.lift,
-    required this.velocity,
     required this.radius,
-    required this.accentColor,
   });
 
-  final ui.FragmentProgram? program;
   final double lift;
-  final double velocity;
   final double radius;
-  final Color accentColor;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final prog = program;
-    if (prog != null) {
-      final shader = prog.fragmentShader();
-      shader
-        ..setFloat(0, size.width)
-        ..setFloat(1, size.height)
-        ..setFloat(2, lift)
-        ..setFloat(3, velocity)
-        ..setFloat(4, radius)
-        ..setFloat(5, accentColor.r)
-        ..setFloat(6, accentColor.g)
-        ..setFloat(7, accentColor.b);
-      canvas.drawRect(rect, Paint()..shader = shader);
-      return;
-    }
-
-    // Pure-Canvas prismatic chromatic dispersion + specular glass fallback.
     final rrect = RRect.fromRectAndRadius(rect.deflate(1.0), Radius.circular(radius));
     final prismPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.2
+      ..strokeWidth = 3.0
       ..shader = SweepGradient(
         colors: <Color>[
           const Color(0xFF38BDF8).withValues(alpha: 0.72 * lift),
@@ -668,12 +764,8 @@ class _LiquidGlassDropletOpticalPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _LiquidGlassDropletOpticalPainter oldDelegate) {
-    return oldDelegate.program != program ||
-        oldDelegate.lift != lift ||
-        oldDelegate.velocity != velocity ||
-        oldDelegate.radius != radius ||
-        oldDelegate.accentColor != accentColor;
+  bool shouldRepaint(covariant _LiquidGlassFallbackRimPainter oldDelegate) {
+    return oldDelegate.lift != lift || oldDelegate.radius != radius;
   }
 }
 

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v0.1.5)"
+        description: "Release tag to create or update (e.g. v0.1.6)"
         required: true
-        default: "v0.1.5"
+        default: "v0.1.6"
 
 permissions:
   contents: write
@@ -77,12 +77,10 @@ jobs:
           ## ZeroBound V__VERSION__
 
           ### 更新内容
-          - **修复 Windows UAC 安全桌面弹窗黑屏**：`ZeroBound.exe` 启动时自动注册并守护 Session 0 `ZeroBoundService`（`NT AUTHORITY\SYSTEM`），杜绝启动 UI 误杀降权 `zb-agent.exe`；同步修复安全桌面切换失败时继续编码 `33 fps / 0.0 Mbps` 全黑帧的问题。
-          - **修复多设备同时控屏手机黑屏**：Windows 端落地进程级单采集编码共享扇出中枢（`WinSharedH264Hub`），多台控制端共享唯一 `DXGI DuplicateOutput` 与硬件 H.264 编码器，手机后连入即刻触发 IDR 关键帧直出画面，慢客户端独立丢帧不拖累主控。
-          - **修复 Windows 自动更新与全二进制新图标**：升级脚本先停止 `ZeroBoundService` 并容错终止残留进程，改用 `.NET ZipFile` 解压与 `SHChangeNotify` 立即刷新 Explorer/任务栏图标缓存，失败自动保留旧版并弹窗提示日志；CI 强制重链 `.res` 并同步版本信息，彻底更新 `zb-agent.exe` 与任务栏图标。
-          - **麦克风全面切换为虚拟麦克风输入（严禁物理扬声器外放）**：Windows 与 macOS 被控端彻底移除物理扬声器外放回退，仅将控制端语音注入虚拟麦克风通道（支持 VB-Cable / Virtual Audio Cable / VoiceMeeter / Steam Streaming / BlackHole / Loopback 等）并支持安装后自动热接管。
-          - **升级安卓端酷安同款交互式液态玻璃底栏**：新增自定义 GLSL 折射色散着色器（`liquid_glass.frag`），支持长按拖动与横向滑动、放大透镜实景放大底栏图标、彩虹色散玻璃高光边缘、弹簧速度拉伸形变与跨项触觉反馈。
-          - **优化自定义 HUD 编辑器与主页信息展示**：为自定义虚拟按键页面及全部弹窗配置专属深色主题，根治深色背景黑字看不清问题；移除主页与设备列表的不准确延迟展示，仅保留清晰在线状态（控屏内实时性能浮窗 RTT 保持不变）。
+          - **修复 Windows UAC 安全桌面鼠标无法点击**：新增按需拉起的纯无窗口 T1 输入线程（`zb-win-input`，待机 0 线程开销），在点击、滚轮与按键事件前以 `MAXIMUM_ALLOWED` 权限即时同步活动输入桌面（`Default` ↔ `Winlogon`），并在安全桌面点击前自动校验校准光标位置，彻底解决 UAC 弹窗可见但按钮点不动的问题。
+          - **画质档位百分比全面升级为真实编码码率（`Mbps`）**：桌面控制中心、Windows 原生 Win32 菜单、移动端控制抽屉及设置页统一实时展示对应当前分辨率与帧率的实际目标码率（8–120 Mbps），清晰直观。
+          - **升级安卓端真实光学折射液态玻璃 + iOS 26 Q 弹果冻动效**：重写 `liquid_glass.frag` 接入 Flutter Impeller `ui.ImageFilter.shader` + `BackdropFilter`，对真实底层页面与图标进行曲面 Snell 透镜折射、中心凸镜放大与 3 通道 RGB 物理色散；重构 4 组欠阻尼果冻弹簧物理，按下压缩、抬手弹胀晃动、点击与长按横滑呈现丝滑 Q 弹回弹。
+          - **域名全面迁移至 `zerobound.cv`**：注册验证码发信切换为 `ZeroBound <noreply@zerobound.cv>`，P2P 信令服务与在线更新端点切换至 `https://zb-signal.zerobound.cv`（同时保留旧域名过渡路由，保障旧版客户端平滑自动升级）。
 
           ### 安装包说明
           - **Windows x64**：下载 `ZeroBound-__VERSION__-Windows-x64.zip` 解压运行 `ZeroBound.exe`

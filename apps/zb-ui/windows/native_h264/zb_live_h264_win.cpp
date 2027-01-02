@@ -6358,11 +6358,32 @@ struct ZbWinNativeViewer {
         AppendMenuW(sub_res, MF_STRING | (!super_screen_on && !follow_host_res && cur_w == 2560 ? MF_CHECKED : 0), 104, L"2K 清晰 (2560 × 1440 · 超物理屏自动开超级屏)");
         AppendMenuW(sub_res, MF_STRING | (!super_screen_on && !follow_host_res && cur_w == 3840 ? MF_CHECKED : 0), 105, L"4K 原生 (3840 × 2160 · 超物理屏自动开超级屏)");
 
-        // 3. 画质与帧率
-        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 90 ? MF_CHECKED : 0), 201, L"原画清晰 (95%)");
-        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 80 && cur_q < 90 ? MF_CHECKED : 0), 202, L"超清清晰 (85%)");
-        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 65 && cur_q < 80 ? MF_CHECKED : 0), 203, L"高清均衡 (72%)");
-        AppendMenuW(sub_qual, MF_STRING | (cur_q < 65 ? MF_CHECKED : 0), 204, L"流畅省流 (55%)");
+        // 3. 画质与帧率（显示实际目标码率 Mbps，与被控端 quality_to_bitrate_bps 对齐）
+        const int32_t eff_w = (!super_screen_on && follow_host_res && rem_w > 0) ? rem_w : cur_w;
+        const int32_t eff_h = (!super_screen_on && follow_host_res && rem_h > 0) ? rem_h : cur_h;
+        auto calc_mbps = [&](int32_t q) -> int32_t {
+            const bool is_4k = (eff_w >= 3840 || eff_h >= 2160);
+            const bool is_ultra_fps = (cur_fps >= 200);
+            const bool is_high_fps = (cur_fps >= 120);
+            int32_t base_mbps = 32;
+            if (is_4k && is_high_fps) base_mbps = 110;
+            else if (is_4k) base_mbps = 68;
+            else if (is_ultra_fps) base_mbps = 65;
+            else if (is_high_fps) base_mbps = 50;
+            const int32_t scale_pct = (q >= 90) ? 110 : (q >= 80) ? 90 : (q >= 65) ? 65 : 42;
+            int32_t mbps = (base_mbps * scale_pct + 50) / 100;
+            if (mbps < 8) mbps = 8;
+            if (mbps > 120) mbps = 120;
+            return mbps;
+        };
+        const std::wstring q95_lbl = L"原画清晰 (" + std::to_wstring(calc_mbps(95)) + L" Mbps)";
+        const std::wstring q85_lbl = L"超清清晰 (" + std::to_wstring(calc_mbps(85)) + L" Mbps)";
+        const std::wstring q72_lbl = L"高清均衡 (" + std::to_wstring(calc_mbps(72)) + L" Mbps)";
+        const std::wstring q55_lbl = L"流畅省流 (" + std::to_wstring(calc_mbps(55)) + L" Mbps)";
+        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 90 ? MF_CHECKED : 0), 201, q95_lbl.c_str());
+        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 80 && cur_q < 90 ? MF_CHECKED : 0), 202, q85_lbl.c_str());
+        AppendMenuW(sub_qual, MF_STRING | (cur_q >= 65 && cur_q < 80 ? MF_CHECKED : 0), 203, q72_lbl.c_str());
+        AppendMenuW(sub_qual, MF_STRING | (cur_q < 65 ? MF_CHECKED : 0), 204, q55_lbl.c_str());
         AppendMenuW(sub_qual, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 240 ? MF_CHECKED : 0), 216, L"240 帧（极限高刷 · 1080p）");
         AppendMenuW(sub_qual, MF_STRING | (cur_fps == 144 ? MF_CHECKED : 0), 215, L"144 帧（电竞高刷 · 支持 4K）");

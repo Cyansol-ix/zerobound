@@ -20,7 +20,7 @@ import 'p2p_ffi.dart';
 import 'viewer_prefs.dart';
 
 /// Built-in default ZeroBound cross-network signaling endpoint (zero R2, Workers + SQLite DO).
-const String kDefaultCloudSignalUrl = 'https://zb-signal.168211.xyz';
+const String kDefaultCloudSignalUrl = 'https://zb-signal.zerobound.cv';
 
 /// Dual-STUN defaults combining fast Mainland China and global RFC 5389 endpoints (probed concurrently).
 const List<String> kDefaultStunServers = <String>[

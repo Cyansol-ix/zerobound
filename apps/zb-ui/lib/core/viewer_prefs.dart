@@ -3,6 +3,42 @@ import 'dart:io' show Directory, File, Platform, pid;
 
 import 'package:path/path.dart' as p;
 
+/// Estimates the live H.264 target bitrate in Mbps for a given quality preset (`55/72/85/95`),
+/// matching the host encoder's `quality_to_bitrate_bps` curve (`8..120 Mbps`).
+int estimateQualityBitrateMbps({
+  required int quality,
+  int width = 1920,
+  int height = 1080,
+  int fps = 60,
+}) {
+  final is4k = width >= 3840 || height >= 2160;
+  final isUltraFps = fps >= 200;
+  final isHighFps = fps >= 120;
+  final int baseMbps;
+  if (is4k && isHighFps) {
+    baseMbps = 110;
+  } else if (is4k) {
+    baseMbps = 68;
+  } else if (isUltraFps) {
+    baseMbps = 65;
+  } else if (isHighFps) {
+    baseMbps = 50;
+  } else {
+    baseMbps = 32;
+  }
+  final int scalePct;
+  if (quality >= 90) {
+    scalePct = 110;
+  } else if (quality >= 80) {
+    scalePct = 90;
+  } else if (quality >= 65) {
+    scalePct = 65;
+  } else {
+    scalePct = 42;
+  }
+  return ((baseMbps * scalePct) / 100.0).round().clamp(8, 120);
+}
+
 /// Lightweight record of a recently connected remote device for mobile/desktop quick reconnect.
 class RecentConnectionEntry {
   const RecentConnectionEntry({

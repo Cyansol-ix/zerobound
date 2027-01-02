@@ -131,6 +131,24 @@ pub(crate) fn encode_unicode_scalar_utf16_pure(raw_scalar: u32) -> Option<([u16;
     Some((buf, len))
 }
 
+/// Returns `true` when a UTF-16 `GetUserObjectInformationW(UOI_NAME)` desktop name
+/// equals `"Default"` (ASCII case-insensitive, ignoring trailing NULs).
+/// Any non-empty other name (such as `"Winlogon"` during UAC / lock screen) returns `false`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_win_desktop_name_default(units: &[u16]) -> bool {
+    let mut end = units.len();
+    while end > 0 && units[end - 1] == 0 {
+        end -= 1;
+    }
+    const DEFAULT_ASCII: &[u8] = b"default";
+    if end != DEFAULT_ASCII.len() {
+        return false;
+    }
+    units[..end].iter().zip(DEFAULT_ASCII.iter()).all(|(&u, &b)| {
+        u <= 0x7F && (u as u8).to_ascii_lowercase() == b
+    })
+}
+
 #[cfg(target_os = "windows")]
 const HOST_OS_NAME: &str = "windows";
 #[cfg(target_os = "macos")]
@@ -2605,7 +2623,9 @@ mod platform {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
+        fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
         fn GlobalSize(hmem: *mut c_void) -> usize;
@@ -2902,6 +2922,8 @@ mod platform {
 
     thread_local! {
         static OWNED_INPUT_DESKTOP: ThreadOwnedDesktop = const { ThreadOwnedDesktop::new() };
+        static LAST_DESKTOP_SYNC_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static LAST_DESKTOP_IS_SECURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn read_desktop_name(hdesk: *mut c_void) -> Option<([u16; 128], usize)> {
@@ -2928,24 +2950,43 @@ mod platform {
         Some((buf, units))
     }
 
-    fn sync_thread_to_input_desktop() {
-        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)
-        const ACCESS: u32 = 0x0181;
+    /// Synchronizes the calling windowless thread to the active interactive input desktop
+    /// (e.g. `WinSta0\Default` or `WinSta0\Winlogon` during UAC / lock screen) and returns
+    /// `true` when the active input desktop is a non-`Default` secure desktop.
+    fn sync_thread_to_input_desktop() -> bool {
+        // Prefer MAXIMUM_ALLOWED so SYSTEM threads receive full DESKTOP_ALL_ACCESS needed for
+        // `SendInput` on `WinSta0\Winlogon`; fall back to narrower masks if constrained.
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        const DESKTOP_INPUT_RIGHTS: u32 = 0x01FF;
+        const DESKTOP_MIN_RIGHTS: u32 = 0x0181;
         // SAFETY: Opens the active interactive WinSta0 input desktop; compares UOI_NAME against
         // the calling thread's current desktop so `CloseDesktop` is never called on an in-use
         // handle (zero HDESK kernel handle leak per AGENTS.md §2.3).
         unsafe {
-            let hdesk = OpenInputDesktop(0, 0, ACCESS);
+            let mut hdesk = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
             if hdesk.is_null() {
-                return;
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_INPUT_RIGHTS);
             }
+            if hdesk.is_null() {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_MIN_RIGHTS);
+            }
+            if hdesk.is_null() {
+                return LAST_DESKTOP_IS_SECURE.with(|c| c.get());
+            }
+            let new_name = read_desktop_name(hdesk);
+            let is_secure = new_name
+                .as_ref()
+                .map(|(buf, len)| !is_win_desktop_name_default(&buf[..*len]))
+                .unwrap_or(false);
+            LAST_DESKTOP_IS_SECURE.with(|c| c.set(is_secure));
+            LAST_DESKTOP_SYNC_US.with(|c| c.set(mono_now_us()));
+
             let cur = GetThreadDesktop(GetCurrentThreadId());
-            if let (Some((a_buf, a_len)), Some((b_buf, b_len))) =
-                (read_desktop_name(cur), read_desktop_name(hdesk))
+            if let (Some((a_buf, a_len)), Some((b_buf, b_len))) = (read_desktop_name(cur), new_name)
             {
                 if a_len == b_len && a_buf[..a_len] == b_buf[..b_len] {
                     let _ = CloseDesktop(hdesk);
-                    return;
+                    return is_secure;
                 }
             }
             if SetThreadDesktop(hdesk) != 0 {
@@ -2953,7 +2994,71 @@ mod platform {
             } else {
                 let _ = CloseDesktop(hdesk);
             }
+            is_secure
         }
+    }
+
+    fn sync_thread_to_input_desktop_throttled(force: bool) -> bool {
+        let now_us = mono_now_us();
+        let prev_secure = LAST_DESKTOP_IS_SECURE.with(|c| c.get());
+        let last_us = LAST_DESKTOP_SYNC_US.with(|c| c.get());
+        let interval_us = if prev_secure { 20_000 } else { 35_000 };
+        if force || now_us.saturating_sub(last_us) >= interval_us {
+            sync_thread_to_input_desktop()
+        } else {
+            prev_secure
+        }
+    }
+
+    enum WinInputCmd {
+        Inject {
+            kind: u8,
+            a: i32,
+            b: i32,
+            scr_w: u32,
+            scr_h: u32,
+        },
+        ReleaseAll,
+    }
+
+    /// Lazily spawns a single clean, windowless Win32 input thread (`zb-win-input`) on the first
+    /// active remote input event (zero threads in standby per AGENTS.md §1.4).
+    ///
+    /// Why dedicated & windowless:
+    /// 1. `SetThreadDesktop` fails with `ERROR_BUSY` if a thread has ever created windows/hooks
+    ///    or called `AttachThreadInput`. Keeping this thread pure guarantees seamless desktop
+    ///    re-attachment between `WinSta0\Default` and `WinSta0\Winlogon` (UAC / lock screen).
+    /// 2. Serializes mouse moves and button clicks on one OS thread so Tokio worker hopping
+    ///    never sends a click on a stale desktop handle.
+    fn win_input_worker_tx() -> &'static std::sync::mpsc::SyncSender<WinInputCmd> {
+        static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<WinInputCmd>> =
+            std::sync::OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WinInputCmd>(512);
+            let _ = std::thread::Builder::new()
+                .name("zb-win-input".to_string())
+                .spawn(move || {
+                    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+                    // SAFETY: Boosts this dedicated T1 input thread per AGENTS.md §3.4.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                    }
+                    let _ = sync_thread_to_input_desktop();
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            WinInputCmd::Inject {
+                                kind,
+                                a,
+                                b,
+                                scr_w,
+                                scr_h,
+                            } => inject_input_on_worker(kind, a, b, scr_w, scr_h),
+                            WinInputCmd::ReleaseAll => release_held_inputs_on_worker(),
+                        }
+                    }
+                });
+            tx
+        })
     }
 
     fn build_win_key_input(mapping: zb_input::WinKeyMapping, pressed: bool) -> WinInput {
@@ -3008,6 +3113,11 @@ mod platform {
     }
 
     pub fn release_held_inputs() {
+        let _ = win_input_worker_tx().send(WinInputCmd::ReleaseAll);
+    }
+
+    fn release_held_inputs_on_worker() {
+        let _ = sync_thread_to_input_desktop();
         const INPUT_MOUSE: u32 = 0;
         const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
         const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
@@ -3065,9 +3175,60 @@ mod platform {
     }
 
     pub fn inject_input(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
+        if kind == INPUT_SYNC_LOCK_STATE {
+            // Query foreground CapsLock on the caller thread so `zb-win-input` never calls
+            // `AttachThreadInput` and stays 100% windowless for `SetThreadDesktop`.
+            let lock_bits = (a & 0xFF) as u8;
+            let valid_mask = (b & 0xFF) as u8;
+            if (valid_mask & zb_input::LOCK_KEY_CAPS_LOCK) != 0 {
+                let desired_caps = (lock_bits & zb_input::LOCK_KEY_CAPS_LOCK) != 0;
+                let host_caps = query_win_caps_lock_on();
+                if let Some(pulse) = zb_input::reconcile_caps_lock_state(desired_caps, host_caps) {
+                    let tx = win_input_worker_tx();
+                    let hid = i32::from(zb_input::hid::CAPS_LOCK.0);
+                    let _ = tx.send(WinInputCmd::Inject {
+                        kind: INPUT_KEY,
+                        a: hid,
+                        b: if pulse[0].pressed { 1 } else { 0 },
+                        scr_w,
+                        scr_h,
+                    });
+                    let _ = tx.send(WinInputCmd::Inject {
+                        kind: INPUT_KEY,
+                        a: hid,
+                        b: if pulse[1].pressed { 1 } else { 0 },
+                        scr_w,
+                        scr_h,
+                    });
+                }
+            }
+            return;
+        }
+        let cmd = WinInputCmd::Inject {
+            kind,
+            a,
+            b,
+            scr_w,
+            scr_h,
+        };
+        let tx = win_input_worker_tx();
+        if kind == INPUT_MOUSE_ABS {
+            // High-frequency pointer moves may coalesce under transient backpressure; clicks & keys never drop.
+            let _ = tx.try_send(cmd);
+        } else {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    fn inject_input_on_worker(kind: u8, a: i32, b: i32, scr_w: u32, scr_h: u32) {
         use std::sync::atomic::{AtomicI32, Ordering};
         static LAST_TARGET_X: AtomicI32 = AtomicI32::new(i32::MIN);
         static LAST_TARGET_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+
+        // CRITICAL (V0.1.6): `SendInput` returns `1` (NOT `0`) even when called from a thread
+        // still attached to the inactive `Default` desktop during a UAC (`Winlogon`) prompt!
+        // Always sync desktop unconditionally on clicks/wheel/keys, and every 20-35ms on moves.
+        let on_secure_desktop = sync_thread_to_input_desktop_throttled(kind != INPUT_MOUSE_ABS);
 
         let origin_x = CAP_ORIGIN_X.load(Ordering::Relaxed);
         let origin_y = CAP_ORIGIN_Y.load(Ordering::Relaxed);
@@ -3166,7 +3327,7 @@ mod platform {
                 Err(_) => (WinMouseMoveTier::SendInputPrimary, false),
             };
             if reattach {
-                sync_thread_to_input_desktop();
+                let _ = sync_thread_to_input_desktop();
             }
 
             let sent_ok = match tier {
@@ -3221,7 +3382,7 @@ mod platform {
             };
 
             if !sent_ok {
-                sync_thread_to_input_desktop();
+                let _ = sync_thread_to_input_desktop();
                 // Immediate fallback so this exact move event is never lost on SendInput()==0.
                 // SAFETY: Standard Win32 cursor positioning API.
                 unsafe {
@@ -3288,9 +3449,9 @@ mod platform {
                     Err(_) => (WinMouseMoveTier::SendInputPrimary, false),
                 };
                 if reattach {
-                    sync_thread_to_input_desktop();
+                    let _ = sync_thread_to_input_desktop();
                 }
-                if tier == WinMouseMoveTier::SetCursorPosFallback {
+                if on_secure_desktop || tier == WinMouseMoveTier::SetCursorPosFallback {
                     let tx = LAST_TARGET_X.load(Ordering::Relaxed);
                     let ty = LAST_TARGET_Y.load(Ordering::Relaxed);
                     if tx != i32::MIN && ty != i32::MIN {
@@ -3298,7 +3459,8 @@ mod platform {
                             .map(|(cx, cy)| (cx - tx).abs() > 2 || (cy - ty).abs() > 2)
                             .unwrap_or(true);
                         if drifted {
-                            // SAFETY: Fallback positioning when SendInput movement was proven blocked.
+                            // SAFETY: Ensures cursor sits squarely on target button on UAC secure
+                            // desktop (Winlogon) or when SendInput movement was proven blocked.
                             unsafe {
                                 let _ = SetCursorPos(tx, ty);
                             }
@@ -3331,7 +3493,7 @@ mod platform {
                 // SAFETY: `btn_inp` is a properly initialized Win32 `INPUT` struct.
                 unsafe {
                     if SendInput(1, &btn_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
-                        sync_thread_to_input_desktop();
+                        let _ = sync_thread_to_input_desktop();
                         if SendInput(1, &btn_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
                             mouse_event(btn_flag, 0, 0, mdata, 0);
                         }
@@ -3357,7 +3519,7 @@ mod platform {
                     // SAFETY: `v_inp` is a properly initialized Win32 `INPUT` struct.
                     unsafe {
                         if SendInput(1, &v_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
-                            sync_thread_to_input_desktop();
+                            let _ = sync_thread_to_input_desktop();
                             mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (b.saturating_mul(120)) as u32, 0);
                         }
                     }
@@ -3379,7 +3541,7 @@ mod platform {
                     // SAFETY: `h_inp` is a properly initialized Win32 `INPUT` struct.
                     unsafe {
                         if SendInput(1, &h_inp, std::mem::size_of::<WinInput>() as i32) == 0 {
-                            sync_thread_to_input_desktop();
+                            let _ = sync_thread_to_input_desktop();
                             mouse_event(
                                 MOUSEEVENTF_HWHEEL,
                                 0,
@@ -3407,39 +3569,6 @@ mod platform {
                     }
                 }
                 build_win_key_input(mapping, b != 0)
-            }
-            INPUT_SYNC_LOCK_STATE => {
-                let lock_bits = (a & 0xFF) as u8;
-                let valid_mask = (b & 0xFF) as u8;
-                if (valid_mask & zb_input::LOCK_KEY_CAPS_LOCK) != 0 {
-                    let desired_caps = (lock_bits & zb_input::LOCK_KEY_CAPS_LOCK) != 0;
-                    let host_caps = query_win_caps_lock_on();
-                    if let Some(pulse) = zb_input::reconcile_caps_lock_state(desired_caps, host_caps) {
-                        if let Some(caps_map) = zb_input::hid_to_win_key(zb_input::hid::CAPS_LOCK) {
-                            let inputs = [
-                                build_win_key_input(caps_map, pulse[0].pressed),
-                                build_win_key_input(caps_map, pulse[1].pressed),
-                            ];
-                            // SAFETY: `inputs` is a 2-element initialized Win32 `INPUT` array.
-                            unsafe {
-                                if SendInput(
-                                    2,
-                                    inputs.as_ptr(),
-                                    std::mem::size_of::<WinInput>() as i32,
-                                ) == 0
-                                {
-                                    sync_thread_to_input_desktop();
-                                    let _ = SendInput(
-                                        2,
-                                        inputs.as_ptr(),
-                                        std::mem::size_of::<WinInput>() as i32,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                return;
             }
             INPUT_UNICODE_CHAR => {
                 const INPUT_KEYBOARD: u32 = 1;
@@ -3475,7 +3604,7 @@ mod platform {
                     // SAFETY: `inputs` is a 2-element initialized Win32 `INPUT` array.
                     unsafe {
                         if SendInput(2, inputs.as_ptr(), cb_size) == 0 {
-                            sync_thread_to_input_desktop();
+                            let _ = sync_thread_to_input_desktop();
                             let _ = SendInput(2, inputs.as_ptr(), cb_size);
                         }
                     }
@@ -3489,7 +3618,7 @@ mod platform {
                     // SAFETY: `inputs` is a 4-element initialized Win32 `INPUT` array for a UTF-16 surrogate pair.
                     unsafe {
                         if SendInput(4, inputs.as_ptr(), cb_size) == 0 {
-                            sync_thread_to_input_desktop();
+                            let _ = sync_thread_to_input_desktop();
                             let _ = SendInput(4, inputs.as_ptr(), cb_size);
                         }
                     }
@@ -3501,7 +3630,7 @@ mod platform {
         // SAFETY: `inp` is a properly initialized Win32 `INPUT` struct.
         unsafe {
             if SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32) == 0 {
-                sync_thread_to_input_desktop();
+                let _ = sync_thread_to_input_desktop();
                 let _ = SendInput(1, &inp, std::mem::size_of::<WinInput>() as i32);
             }
         }
@@ -4789,6 +4918,19 @@ mod file_transfer_tests {
         // 3. After 4s idle (no buttons down), probes Tier 0 again so transient UIPI self-heals!
         let (healed_tier, _) = t.evaluate_before_input(Some((450, 450)), 5_000_000, false);
         assert_eq!(healed_tier, WinMouseMoveTier::SendInputPrimary);
+    }
+
+    #[test]
+    fn win_desktop_name_default_distinguishes_default_and_winlogon() {
+        let def: Vec<u16> = "Default\0".encode_utf16().collect();
+        let def_lower: Vec<u16> = "default".encode_utf16().collect();
+        let winlogon: Vec<u16> = "Winlogon\0".encode_utf16().collect();
+        let screensaver: Vec<u16> = "Screen-saver\0".encode_utf16().collect();
+        assert!(is_win_desktop_name_default(&def));
+        assert!(is_win_desktop_name_default(&def_lower));
+        assert!(!is_win_desktop_name_default(&winlogon));
+        assert!(!is_win_desktop_name_default(&screensaver));
+        assert!(!is_win_desktop_name_default(&[]));
     }
 
     #[test]

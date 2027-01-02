@@ -11,6 +11,7 @@ import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
 import '../../core/privacy_mode_prefs.dart';
 import '../../core/session_controller.dart';
+import '../../core/viewer_prefs.dart';
 import 'privacy_screensaver_dialog.dart';
 
 class _DisplayTargetOption {
@@ -1584,22 +1585,26 @@ class _ViewerOverlayPageState extends State<ViewerOverlayPage> {
             ),
           ] else if (submenu == 'quality') ...<Widget>[
             _buildUuCheckRow(
-              label: '原画清晰 (95%)',
+              label:
+                  '原画清晰 (${estimateQualityBitrateMbps(quality: 95, width: ctrl.followHostResolution ? ctrl.remoteScreenWidth : cfg.width, height: ctrl.followHostResolution ? ctrl.remoteScreenHeight : cfg.height, fps: cfg.fps)} Mbps)',
               checked: ctrl.jpegQuality >= 90,
               onTap: () => ctrl.setJpegQuality(95),
             ),
             _buildUuCheckRow(
-              label: '超清清晰 (85%)',
+              label:
+                  '超清清晰 (${estimateQualityBitrateMbps(quality: 85, width: ctrl.followHostResolution ? ctrl.remoteScreenWidth : cfg.width, height: ctrl.followHostResolution ? ctrl.remoteScreenHeight : cfg.height, fps: cfg.fps)} Mbps)',
               checked: ctrl.jpegQuality >= 80 && ctrl.jpegQuality < 90,
               onTap: () => ctrl.setJpegQuality(85),
             ),
             _buildUuCheckRow(
-              label: '高清均衡 (72%)',
+              label:
+                  '高清均衡 (${estimateQualityBitrateMbps(quality: 72, width: ctrl.followHostResolution ? ctrl.remoteScreenWidth : cfg.width, height: ctrl.followHostResolution ? ctrl.remoteScreenHeight : cfg.height, fps: cfg.fps)} Mbps)',
               checked: ctrl.jpegQuality >= 65 && ctrl.jpegQuality < 80,
               onTap: () => ctrl.setJpegQuality(72),
             ),
             _buildUuCheckRow(
-              label: '流畅省流 (55%)',
+              label:
+                  '流畅省流 (${estimateQualityBitrateMbps(quality: 55, width: ctrl.followHostResolution ? ctrl.remoteScreenWidth : cfg.width, height: ctrl.followHostResolution ? ctrl.remoteScreenHeight : cfg.height, fps: cfg.fps)} Mbps)',
               checked: ctrl.jpegQuality < 65,
               onTap: () => ctrl.setJpegQuality(55),
             ),

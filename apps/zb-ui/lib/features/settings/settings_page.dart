@@ -4,6 +4,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 
 import '../../core/session_controller.dart';
+import '../../core/viewer_prefs.dart';
 
 /// Clean UU Remote light-theme general & OS integration settings tab:
 /// Auto-start at login, Prevent system sleep, and Custom main-window close behavior
@@ -134,8 +135,8 @@ class SettingsPage extends StatelessWidget {
           padding: EdgeInsets.all(isMobile ? 16 : 22),
           children: <Widget>[
             const _SectionHeader(
-              title: '画质清晰度',
-              subtitle: '实时调整远端画面编码质量（自动保存），数值越高文字越锐利',
+              title: '画质与编码码率',
+              subtitle: '实时调整远端画面编码码率（自动保存），码率越高文字与动态细节越锐利',
             ),
             const SizedBox(height: 10),
             _OptionCard(
@@ -147,22 +148,26 @@ class SettingsPage extends StatelessWidget {
                     runSpacing: 8,
                     children: <Widget>[
                       _SelectPill(
-                        label: '流畅 (55%)',
+                        label:
+                            '流畅 (${estimateQualityBitrateMbps(quality: 55, width: cfg.width, height: cfg.height, fps: cfg.fps)} Mbps)',
                         selected: quality <= 60,
                         onTap: () => controller.setJpegQuality(55),
                       ),
                       _SelectPill(
-                        label: '高清 (72%)',
+                        label:
+                            '高清 (${estimateQualityBitrateMbps(quality: 72, width: cfg.width, height: cfg.height, fps: cfg.fps)} Mbps)',
                         selected: quality > 60 && quality <= 78,
                         onTap: () => controller.setJpegQuality(72),
                       ),
                       _SelectPill(
-                        label: '超清 (85%)',
+                        label:
+                            '超清 (${estimateQualityBitrateMbps(quality: 85, width: cfg.width, height: cfg.height, fps: cfg.fps)} Mbps)',
                         selected: quality > 78 && quality <= 90,
                         onTap: () => controller.setJpegQuality(85),
                       ),
                       _SelectPill(
-                        label: '原画 (95%)',
+                        label:
+                            '原画 (${estimateQualityBitrateMbps(quality: 95, width: cfg.width, height: cfg.height, fps: cfg.fps)} Mbps)',
                         selected: quality > 90,
                         onTap: () => controller.setJpegQuality(95),
                       ),
@@ -172,7 +177,7 @@ class SettingsPage extends StatelessWidget {
                   Row(
                     children: <Widget>[
                       Text(
-                        '自定义清晰度: $quality%',
+                        '目标编码码率: ${estimateQualityBitrateMbps(quality: quality, width: cfg.width, height: cfg.height, fps: cfg.fps)} Mbps',
                         style: const TextStyle(fontSize: 12.5, color: Color(0xFF475569)),
                       ),
                       Expanded(

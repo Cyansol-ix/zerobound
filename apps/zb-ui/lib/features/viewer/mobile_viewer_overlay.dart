@@ -10,6 +10,7 @@ import '../../core/ffi_bridge.dart';
 import '../../core/hud_models.dart';
 import '../../core/privacy_mode_prefs.dart';
 import '../../core/session_controller.dart';
+import '../../core/viewer_prefs.dart';
 import '../hud_editor/hud_editor_page.dart';
 import 'privacy_screensaver_dialog.dart';
 
@@ -1840,7 +1841,7 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
               .toList(growable: false),
         ),
         const SizedBox(height: 14),
-        const Text('画质档位', style: TextStyle(color: Color(0x99FFFFFF), fontSize: 12)),
+        const Text('画质与码率', style: TextStyle(color: Color(0x99FFFFFF), fontSize: 12)),
         const SizedBox(height: 8),
         Wrap(
           spacing: 8,
@@ -1860,7 +1861,8 @@ class _MobileViewerOverlayState extends State<MobileViewerOverlay>
           )]
               .map(
                 ((String, int) item) => _DrawerChoiceChip(
-                  label: item.$1,
+                  label:
+                      '${item.$1} · ${estimateQualityBitrateMbps(quality: item.$2, width: ctrl.followHostResolution ? ctrl.remoteScreenWidth : cfg.width, height: ctrl.followHostResolution ? ctrl.remoteScreenHeight : cfg.height, fps: cfg.fps)} Mbps',
                   selected: (ctrl.jpegQuality - item.$2).abs() <= 5,
                   onTap: () => ctrl.setJpegQuality(item.$2),
                 ),
